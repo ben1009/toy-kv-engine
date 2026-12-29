@@ -559,9 +559,66 @@ impl Drop for DirectTokioSequencerLeaderGuard {
     }
 }
 
+#[cfg(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    target_arch = "powerpc64"
+))]
+pub(crate) const MVCC_CACHE_LINE_PAD: usize = 128;
+#[cfg(not(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    target_arch = "powerpc64"
+)))]
+pub(crate) const MVCC_CACHE_LINE_PAD: usize = 64;
+
+/// Cache-line padding wrapper matching `crossbeam_utils::CachePadded` alignment
+/// (128 B on `x86_64`/`aarch64`/`powerpc64` to avoid adjacent-line prefetcher
+/// false sharing, 64 B elsewhere) without adding a crate dependency.
+#[cfg_attr(
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "powerpc64"
+    ),
+    repr(align(128))
+)]
+#[cfg_attr(
+    not(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "powerpc64"
+    )),
+    repr(align(64))
+)]
+#[derive(Debug, Default)]
+pub(crate) struct CachePadded<T>(T);
+
+impl<T> CachePadded<T> {
+    pub(crate) const fn new(value: T) -> Self {
+        Self(value)
+    }
+}
+
+impl<T> std::ops::Deref for CachePadded<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T> std::ops::DerefMut for CachePadded<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+const _: () = assert!(std::mem::align_of::<CachePadded<u8>>() == MVCC_CACHE_LINE_PAD);
+
 pub(crate) struct LsmMvccInner {
     instance_id: u64,
-    pub(crate) write_lock: crate::wal::mutex_diagnostics::SequencerLock,
+    pub(crate) write_lock: CachePadded<crate::wal::mutex_diagnostics::SequencerLock>,
     /// Fairly serialize native preparation without holding the sequencer lock
     /// across buffer backpressure. Release before durability or publication so
     /// multiple admitted groups remain in flight.
@@ -578,15 +635,15 @@ pub(crate) struct LsmMvccInner {
     fail_next_pitr_recorded_at: std::sync::atomic::AtomicUsize,
     pub(crate) commit_lock: Mutex<()>,
     pub(crate) reader_lock: RwLock<()>,
-    pub(crate) current_ts: AtomicU64,
-    next_commit_ts: AtomicU64,
+    pub(crate) current_ts: CachePadded<AtomicU64>,
+    next_commit_ts: CachePadded<AtomicU64>,
     #[allow(dead_code)]
-    recorded_at_high_water_ns: AtomicU64,
+    recorded_at_high_water_ns: CachePadded<AtomicU64>,
     #[allow(dead_code)]
     recorded_at_high_water: Mutex<Option<crate::pitr::RecordedAt>>,
-    publication: Mutex<PublicationState>,
+    publication: CachePadded<Mutex<PublicationState>>,
     publication_condvar: Condvar,
-    async_publication_changed: tokio::sync::Notify,
+    async_publication_changed: CachePadded<tokio::sync::Notify>,
     /// Mirror of `publication.{admission_open, poisoned_at}`, so the write path
     /// can reject a reservation without taking the publication lock.
     ///
@@ -596,15 +653,15 @@ pub(crate) struct LsmMvccInner {
     /// drain exact: if a writer's second read still sees the gate open, its
     /// allocation is ordered before the barrier's target read and the barrier
     /// waits for it; otherwise the writer undoes the allocation.
-    commit_gate: AtomicBool,
+    commit_gate: CachePadded<AtomicBool>,
     /// Mirror of `publication.next_to_publish`, stored under the publication
     /// lock and read by waiters without it. See `await_publication`.
-    frontier: AtomicU64,
+    frontier: CachePadded<AtomicU64>,
     /// Live commit reservations. A ready timestamp may already be visible
     /// while its original publisher is still returning; that reservation stays
     /// counted until the publisher completes. Barriers conservatively wait
     /// for every earlier attempt to finish publication or retire.
-    in_flight: AtomicU64,
+    in_flight: CachePadded<AtomicU64>,
     /// Opt-in, bounded diagnostics for synchronous MVCC publication. These
     /// are kept on the sequencer so the benchmark samples the real lock and
     /// wait paths without changing the production API.
@@ -1086,7 +1143,7 @@ impl LsmMvccInner {
 
         Self {
             instance_id,
-            write_lock: crate::wal::mutex_diagnostics::SequencerLock::new(),
+            write_lock: CachePadded::new(crate::wal::mutex_diagnostics::SequencerLock::new()),
             native_preparation: Arc::new(tokio::sync::Semaphore::new(1)),
             v8_native_preparation: Arc::new(tokio::sync::Semaphore::new(
                 v8_native_preparation_permits,
@@ -1099,11 +1156,11 @@ impl LsmMvccInner {
             fail_next_pitr_recorded_at: std::sync::atomic::AtomicUsize::new(0),
             commit_lock: Mutex::new(()),
             reader_lock: RwLock::new(()),
-            current_ts: AtomicU64::new(initial_ts),
-            next_commit_ts: AtomicU64::new(initial_ts.saturating_add(1)),
-            recorded_at_high_water_ns: AtomicU64::new(0),
+            current_ts: CachePadded::new(AtomicU64::new(initial_ts)),
+            next_commit_ts: CachePadded::new(AtomicU64::new(initial_ts.saturating_add(1))),
+            recorded_at_high_water_ns: CachePadded::new(AtomicU64::new(0)),
             recorded_at_high_water: Mutex::new(None),
-            publication: Mutex::new(PublicationState {
+            publication: CachePadded::new(Mutex::new(PublicationState {
                 admission_open: true,
                 fence_generation: 0,
                 next_to_publish: initial_ts.saturating_add(1),
@@ -1112,12 +1169,12 @@ impl LsmMvccInner {
                 poisoned_at: None,
                 waiters: 0,
                 parked_publishers: BTreeMap::new(),
-            }),
-            commit_gate: AtomicBool::new(false),
-            frontier: AtomicU64::new(initial_ts.saturating_add(1)),
-            in_flight: AtomicU64::new(0),
+            })),
+            commit_gate: CachePadded::new(AtomicBool::new(false)),
+            frontier: CachePadded::new(AtomicU64::new(initial_ts.saturating_add(1))),
+            in_flight: CachePadded::new(AtomicU64::new(0)),
             publication_condvar: Condvar::new(),
-            async_publication_changed: tokio::sync::Notify::new(),
+            async_publication_changed: CachePadded::new(tokio::sync::Notify::new()),
             #[cfg(feature = "bench")]
             publication_diagnostics: PublicationDiagnostics::default(),
             watermark: Watermark::new(),
@@ -1316,7 +1373,7 @@ impl LsmMvccInner {
             .as_ref()
             .map(|_| crate::wal::v8::digest::thread_cpu_time_ns());
         let (mut publication_lock_timer, mut publication) = crate::wal::mutex_diagnostics::lock(
-            &self.publication,
+            &*self.publication,
             crate::wal::mutex_diagnostics::MutexLockKind::MvccPublication,
         );
         #[cfg(feature = "bench")]
@@ -1388,7 +1445,7 @@ impl LsmMvccInner {
                 .as_ref()
                 .map(|_| crate::wal::v8::digest::thread_cpu_time_ns());
             let (timer, guard) = crate::wal::mutex_diagnostics::lock(
-                &self.publication,
+                &*self.publication,
                 crate::wal::mutex_diagnostics::MutexLockKind::MvccPublication,
             );
             publication_lock_timer = timer;
@@ -1834,7 +1891,7 @@ impl LsmMvccInner {
             .as_ref()
             .map(|_| crate::wal::v8::digest::thread_cpu_time_ns());
         let (publication_lock_timer, mut publication) = crate::wal::mutex_diagnostics::lock(
-            &self.publication,
+            &*self.publication,
             crate::wal::mutex_diagnostics::MutexLockKind::MvccPublication,
         );
         #[cfg(feature = "bench")]
@@ -1928,7 +1985,7 @@ impl LsmMvccInner {
                 .as_ref()
                 .map(|_| crate::wal::v8::digest::thread_cpu_time_ns());
             let (timer, guard) = crate::wal::mutex_diagnostics::lock(
-                &self.publication,
+                &*self.publication,
                 crate::wal::mutex_diagnostics::MutexLockKind::MvccPublication,
             );
             reacquired_publication_lock_timer = Some(timer);
@@ -7390,5 +7447,100 @@ mod v8_native_async_tests {
 
         multi.close_all()?;
         Ok(())
+    }
+
+    #[test]
+    fn mvcc_hot_fields_are_cache_line_isolated() {
+        let mvcc = super::LsmMvccInner::new(0);
+        let pad = super::MVCC_CACHE_LINE_PAD;
+
+        let hot_fields: [(&str, usize, usize); 9] = [
+            (
+                "write_lock",
+                std::mem::offset_of!(super::LsmMvccInner, write_lock),
+                std::mem::size_of_val(&mvcc.write_lock),
+            ),
+            (
+                "current_ts",
+                std::mem::offset_of!(super::LsmMvccInner, current_ts),
+                std::mem::size_of_val(&mvcc.current_ts),
+            ),
+            (
+                "next_commit_ts",
+                std::mem::offset_of!(super::LsmMvccInner, next_commit_ts),
+                std::mem::size_of_val(&mvcc.next_commit_ts),
+            ),
+            (
+                "recorded_at_high_water_ns",
+                std::mem::offset_of!(super::LsmMvccInner, recorded_at_high_water_ns),
+                std::mem::size_of_val(&mvcc.recorded_at_high_water_ns),
+            ),
+            (
+                "publication",
+                std::mem::offset_of!(super::LsmMvccInner, publication),
+                std::mem::size_of_val(&mvcc.publication),
+            ),
+            (
+                "async_publication_changed",
+                std::mem::offset_of!(super::LsmMvccInner, async_publication_changed),
+                std::mem::size_of_val(&mvcc.async_publication_changed),
+            ),
+            (
+                "commit_gate",
+                std::mem::offset_of!(super::LsmMvccInner, commit_gate),
+                std::mem::size_of_val(&mvcc.commit_gate),
+            ),
+            (
+                "frontier",
+                std::mem::offset_of!(super::LsmMvccInner, frontier),
+                std::mem::size_of_val(&mvcc.frontier),
+            ),
+            (
+                "in_flight",
+                std::mem::offset_of!(super::LsmMvccInner, in_flight),
+                std::mem::size_of_val(&mvcc.in_flight),
+            ),
+        ];
+
+        for &(name, offset, size) in &hot_fields {
+            assert!(size > 0, "{name} must be non-empty");
+            assert_eq!(
+                offset % pad,
+                0,
+                "{name} offset {offset} must be aligned to {pad} bytes"
+            );
+        }
+
+        let ranges_disjoint = |(offset_a, size_a): (usize, usize),
+                               (offset_b, size_b): (usize, usize)| {
+            let start_a = offset_a / pad;
+            let end_a = (offset_a + size_a - 1) / pad;
+            let start_b = offset_b / pad;
+            let end_b = (offset_b + size_b - 1) / pad;
+            end_a < start_b || end_b < start_a
+        };
+
+        for i in 0..hot_fields.len() {
+            let (name_a, offset_a, size_a) = hot_fields[i];
+            for &(name_b, offset_b, size_b) in &hot_fields[i + 1..] {
+                assert!(
+                    ranges_disjoint((offset_a, size_a), (offset_b, size_b)),
+                    "hot fields {name_a} ([{offset_a}, {})) and {name_b} ([{offset_b}, {})) share a {pad}-byte cache-line group",
+                    offset_a + size_a,
+                    offset_b + size_b
+                );
+            }
+        }
+
+        let v8_prep = (
+            std::mem::offset_of!(super::LsmMvccInner, v8_native_preparation),
+            std::mem::size_of_val(&mvcc.v8_native_preparation),
+        );
+        for &(name, offset, size) in &hot_fields {
+            assert!(
+                ranges_disjoint((offset, size), v8_prep),
+                "read-mostly v8_native_preparation shares a {pad}-byte cache-line group with {name}"
+            );
+        }
     }
 }
