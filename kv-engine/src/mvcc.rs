@@ -3561,7 +3561,15 @@ impl LsmMvccInner {
                 let write_profile = memtable.write_profile();
                 #[cfg(feature = "bench")]
                 let mut cpu_attribution = write_profile.begin_wal_cpu_attribution_sample(8, 1);
+                #[cfg(feature = "bench")]
+                let lane_wait_timer = WalCpuPhaseTimer::start(cpu_attribution.is_some());
                 let lane_guard = multi_lane.lock_admission(lane_id)?;
+                #[cfg(feature = "bench")]
+                if let Some(sample) = cpu_attribution.as_mut() {
+                    let (wall_ns, cpu_ns) = lane_wait_timer.finish();
+                    sample.observation.lane_admission_wait_wall_ns = wall_ns;
+                    sample.observation.lane_admission_wait_cpu_ns = cpu_ns;
+                }
                 #[cfg(feature = "bench")]
                 let seq_wait_timer = WalCpuPhaseTimer::start(cpu_attribution.is_some());
                 let write_lock_guard = self.write_lock.lock();
@@ -7075,16 +7083,185 @@ mod v8_native_async_tests {
         Ok(())
     }
 
+    #[test]
+    fn multi_lane_same_lane_cannot_overtake_reserved_timestamp() -> anyhow::Result<()> {
+        use crate::pitr::LIVE_WAL_V5_LIMITS;
+        use crate::wal::v8::{
+            install::{recover_and_install_active, replay_installed_active_batches},
+            multi_lane::LaneAvailability,
+        };
+        use std::{
+            sync::{Arc, atomic::Ordering, mpsc},
+            time::{Duration, Instant},
+        };
+        let dir = tempfile::tempdir()?;
+        let (mt, lanes) = open_test_multi_lane_memtable(dir.path(), 2)?;
+        let mvcc = Arc::new(super::LsmMvccInner::new(0));
+        let multi = mt.v8_multi_lane().unwrap();
+        let initial = multi.active_boundaries()?;
+        multi.set_lane_availability(1, LaneAvailability::Rotating)?;
+        let (paused, reserved) = mpsc::channel();
+        let (resume, go) = mpsc::channel();
+        let limit = Duration::from_secs(5);
+        let first = {
+            let mvcc = mvcc.clone();
+            let mt = mt.clone();
+            std::thread::spawn(move || {
+                mvcc.write_v8_multi_lane_point_blocking_inner(
+                    b"first",
+                    b"one",
+                    &mt,
+                    |_| {},
+                    |lane| {
+                        paused.send(lane).unwrap();
+                        go.recv_timeout(limit).unwrap();
+                    },
+                )
+            })
+        };
+        assert_eq!(reserved.recv_timeout(limit)?, 0);
+        let second = {
+            let mvcc = mvcc.clone();
+            let mt = mt.clone();
+            std::thread::spawn(move || {
+                mvcc.write_v8_multi_lane_point_blocking(b"second", b"two", &mt)
+            })
+        };
+        let deadline = Instant::now() + limit;
+        while multi.admission_contentions(0)? == 0 {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert_eq!(mvcc.next_commit_ts.load(Ordering::SeqCst), 2);
+        assert_eq!(multi.lane(0)?.next_ticket(), 0);
+        resume.send(())?;
+        assert_eq!(first.join().unwrap()?, 1);
+        assert_eq!(second.join().unwrap()?, 2);
+        multi.sync_all()?;
+        let boundaries = multi.active_boundaries()?;
+        assert_eq!(boundaries[&0].ticket_end, 2);
+        assert_eq!(boundaries[&1].ticket_end, 0);
+        multi.close_all()?;
+        let (path, header) = &lanes[0];
+        let installed = recover_and_install_active(
+            path,
+            std::slice::from_ref(&initial[&0]),
+            header.predecessor,
+            LIVE_WAL_V5_LIMITS,
+            16 * 1024 * 1024,
+        )?;
+        let mut replay = Vec::new();
+        replay_installed_active_batches(path, &installed, LIVE_WAL_V5_LIMITS, |batch| {
+            replay.push((batch.commit_ts, batch.recorded_at));
+            Ok(())
+        })?;
+        assert_eq!(replay.len(), 2);
+        assert_eq!((replay[0].0, replay[1].0), (1, 2));
+        assert!(replay[0].1 <= replay[1].1);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn multi_lane_reserved_gap_allows_other_lane_but_blocks_visibility_and_drain()
     -> anyhow::Result<()> {
-        use crate::wal::v8::multi_lane::{LaneAvailability, LaneSelector};
-        use std::sync::{Arc, atomic::Ordering, mpsc};
-        use std::time::Duration;
-
         let dir = tempfile::tempdir()?;
         let (mt, _) = open_test_multi_lane_memtable(dir.path(), 2)?;
-        let mvcc = Arc::new(super::LsmMvccInner::new(0));
+        let mvcc = std::sync::Arc::new(super::LsmMvccInner::new(0));
+        exercise_reserved_gap(mt.clone(), mvcc, || Ok(())).await?;
+        mt.v8_multi_lane().unwrap().close_all()
+    }
+
+    #[tokio::test]
+    async fn multi_lane_crash_recovers_durable_successor_across_unadmitted_gap()
+    -> anyhow::Result<()> {
+        use crate::lsm_storage::{KvEngine, LsmStorageOptions};
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("db");
+        let crash_db = dir.path().join("crash_db");
+        let repo = dir.path().join("repo");
+
+        let opts = LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo.clone()),
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            wal_v8_lane_count: 2,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let engine = match KvEngine::open_with_wal_io_mode(
+            &db,
+            opts.clone(),
+            crate::wal::WalIoMode::Parallel,
+        ) {
+            Ok(engine) => engine,
+            Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                eprintln!(
+                    "skipping multi-lane unclean-crash test (io_uring unavailable): {error:#}"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        engine.enable_pitr(crate::pitr::api::PitrOptions {
+            repository: repo,
+            config: crate::pitr::api::PersistedPitrConfig {
+                archive_interval: std::time::Duration::from_secs(3600),
+                max_segment_bytes: 4 * 1024 * 1024,
+                max_unarchived_bytes: 16 * 1024 * 1024,
+                max_source_spool_bytes: 32 * 1024 * 1024,
+            },
+            runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+        })?;
+
+        engine.put(b"acked", b"kept")?;
+        let mvcc = engine.inner.mvcc.as_ref().unwrap().clone();
+        let base = mvcc.latest_commit_ts();
+        let mt = engine.inner.state.load().memtable.clone();
+        exercise_reserved_gap(mt, mvcc, || {
+            // Capture the files while the earlier reservation has no ticket and
+            // the later write has reached the ordered publication queue.
+            std::fs::create_dir_all(&crash_db)?;
+            for entry in std::fs::read_dir(&db)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                if name == ".wal-v7-open.lock" {
+                    continue;
+                }
+                let src = entry.path();
+                let dst = crash_db.join(&name);
+                if src.is_file() {
+                    std::fs::copy(&src, &dst)?;
+                } else if src.is_dir() {
+                    std::fs::create_dir_all(&dst)?;
+                }
+            }
+
+            Ok(())
+        })
+        .await?;
+        engine.close()?;
+        let reopened =
+            KvEngine::open_with_wal_io_mode(&crash_db, opts, crate::wal::WalIoMode::Parallel)?;
+        let recovered = reopened.inner.mvcc.as_ref().unwrap();
+        assert_eq!(reopened.get(b"acked")?.as_deref(), Some(b"kept".as_slice()));
+        assert!(reopened.get(b"first")?.is_none());
+        assert_eq!(reopened.get(b"second")?.as_deref(), Some([2u8].as_slice()));
+        assert_eq!(recovered.latest_commit_ts(), base + 2);
+        reopened.put_async(b"next", b"new").await?;
+        assert!(recovered.latest_commit_ts() > base + 2);
+        reopened.close()?;
+        Ok(())
+    }
+
+    async fn exercise_reserved_gap(
+        mt: std::sync::Arc<crate::mem_table::MemTable>,
+        mvcc: std::sync::Arc<super::LsmMvccInner>,
+        snapshot: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let base = mvcc.latest_commit_ts();
+        use crate::wal::v8::multi_lane::{LaneAvailability, LaneSelector};
+        use std::sync::{atomic::Ordering, mpsc};
+        use std::time::Duration;
+
         let multi = mt.v8_multi_lane().unwrap();
         // The current-thread runtime keeps the second writer on its preferred lane.
         let second = (LaneSelector.preferred_lane() % 2) as u8;
@@ -7124,14 +7301,15 @@ mod v8_native_async_tests {
                     result = &mut later => panic!("premature completion {result:?}"),
                     () = tokio::task::yield_now() => {}
                 }
-                if mvcc.publication.lock().ready.contains(&2) {
+                if mvcc.publication.lock().ready.contains(&(base + 2)) {
                     break;
                 }
             }
         })
         .await?;
-        assert_eq!(mvcc.latest_commit_ts(), 0);
+        assert_eq!(mvcc.latest_commit_ts(), base);
         assert_eq!(mvcc.in_flight.load(Ordering::SeqCst), 2);
+        snapshot()?;
         let drain = {
             let mvcc = mvcc.clone();
             std::thread::spawn(move || mvcc.stop_commit_admission_and_capture())
@@ -7144,12 +7322,12 @@ mod v8_native_async_tests {
         .await?;
         assert!(!drain.is_finished());
         resume.send(())?;
-        assert_eq!(tokio::time::timeout(limit, later).await??, 2);
+        assert_eq!(tokio::time::timeout(limit, later).await??, base + 2);
         assert!(!multi.admission_locked(paused_lane)?);
-        assert_eq!(first.join().unwrap()?, 1);
-        assert_eq!(drain.join().unwrap()?, Some(2));
-        assert_eq!(mvcc.latest_commit_ts(), 2);
-        multi.close_all()?;
+        assert_eq!(first.join().unwrap()?, base + 1);
+        assert_eq!(drain.join().unwrap()?, Some(base + 2));
+        assert_eq!(mvcc.latest_commit_ts(), base + 2);
+        mvcc.resume_commit_admission();
         Ok(())
     }
 

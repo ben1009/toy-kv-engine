@@ -1098,6 +1098,9 @@ pub struct WalCpuAttributionObservation {
     pub preflight_cpu_ns: u64,
     pub point_buffer_preallocation_wall_ns: u64,
     pub point_buffer_preallocation_cpu_ns: u64,
+    /// Multi-lane async point admission mutex acquisition, before the global sequencer.
+    pub lane_admission_wait_wall_ns: u64,
+    pub lane_admission_wait_cpu_ns: u64,
     pub sequencer_wait_wall_ns: u64,
     pub sequencer_wait_cpu_ns: u64,
     pub sequencer_hold_wall_ns: u64,

@@ -198,6 +198,8 @@ struct LaneSlot {
     lane_id: u8,
     availability: AtomicU8,
     admission: parking_lot::Mutex<()>,
+    #[cfg(test)]
+    contended: AtomicUsize,
     owner: Arc<WalV8ParallelOwner>,
 }
 
@@ -268,6 +270,8 @@ impl MultiLaneV8Wal {
             slots.push(LaneSlot {
                 lane_id: expected_lane_id,
                 admission: parking_lot::Mutex::new(()),
+                #[cfg(test)]
+                contended: AtomicUsize::new(0),
                 availability: AtomicU8::new(LaneAvailability::Active as u8),
                 owner,
             });
@@ -283,7 +287,17 @@ impl MultiLaneV8Wal {
     /// Acquire before the MVCC sequencer. Keep through lane ticket assignment,
     /// never through frame preparation, durability waits or publication.
     pub(crate) fn lock_admission(&self, lane_id: u8) -> Result<parking_lot::MutexGuard<'_, ()>> {
-        Ok(self.slot(lane_id)?.admission.lock())
+        let slot = self.slot(lane_id)?;
+        #[cfg(test)]
+        if slot.admission.is_locked() {
+            slot.contended.fetch_add(1, Ordering::Release);
+        }
+        Ok(slot.admission.lock())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn admission_contentions(&self, lane_id: u8) -> Result<usize> {
+        Ok(self.slot(lane_id)?.contended.load(Ordering::Acquire))
     }
 
     #[cfg(test)]
