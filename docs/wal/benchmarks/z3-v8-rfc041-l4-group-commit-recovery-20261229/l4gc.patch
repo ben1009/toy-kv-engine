@@ -1,0 +1,171 @@
+diff --git a/kv-engine/src/bin/write-perf.rs b/kv-engine/src/bin/write-perf.rs
+index 8ce5170b12f3e23179fcdf3b97dc060776d4ca63..7c983ed4956f49a1921861e6f0f301f5c300908c 100644
+--- a/kv-engine/src/bin/write-perf.rs
++++ b/kv-engine/src/bin/write-perf.rs
+@@ -799,6 +799,9 @@ mod cli_args {
+         /// lanes).
+         #[arg(long, requires = "pitr")]
+         pub(super) pitr_max_unarchived_bytes: Option<u64>,
++        /// Comma-separated per-lane directories for multi-lane V8 WAL placement.
++        #[arg(long, value_delimiter = ',', requires = "pitr")]
++        pub(super) wal_v8_lane_dirs: Vec<PathBuf>,
+         /// Run `wal_async_point` in fixed-window timed steady-state mode using `--warmup-secs` and
+         /// `--measurement-secs`, separating in-window ops from post-deadline drain.
+         #[arg(long)]
+@@ -901,6 +904,7 @@ struct HarnessConfig {
+     pitr_format: Option<PitrFormatArg>,
+     pitr_max_segment_bytes: Option<u64>,
+     pitr_max_unarchived_bytes: Option<u64>,
++    wal_v8_lane_dirs: Vec<PathBuf>,
+     timed_steady: bool,
+     clients: usize,
+     warmup_secs: u64,
+@@ -1038,6 +1042,7 @@ impl HarnessConfig {
+             pitr_format: args.pitr_format,
+             pitr_max_segment_bytes: args.pitr_max_segment_bytes,
+             pitr_max_unarchived_bytes: args.pitr_max_unarchived_bytes,
++            wal_v8_lane_dirs: args.wal_v8_lane_dirs,
+             timed_steady: args.timed_steady,
+             clients: args.clients.unwrap_or(clients),
+             warmup_secs: args.warmup_secs.unwrap_or(warmup_secs),
+@@ -1130,6 +1135,7 @@ impl HarnessConfig {
+             block_cache_capacity: self.cache_capacity,
+             enable_cache_backfill: true,
+             prefix_bloom: PrefixBloomOptions::default(),
++            wal_v8_lane_dirs: self.wal_v8_lane_dirs.clone(),
+             ..Default::default()
+         }
+     }
+@@ -16475,6 +16481,7 @@ mod tests {
+             wal_io_mode: WalIoModeArg::Leader,
+             wal_io_mode_explicit: false,
+             expected_v8_data_backend: None,
++            wal_v8_lane_dirs: Vec::new(),
+             wal_sync_diagnostics: false,
+             wal_durability_cycle_trace: false,
+             wal_durability_cycle_client_sample_every: 16,
+@@ -19431,6 +19438,7 @@ mod tests {
+             wal_io_mode: WalIoModeArg::Leader,
+             wal_io_mode_explicit: false,
+             expected_v8_data_backend: None,
++            wal_v8_lane_dirs: Vec::new(),
+             wal_sync_diagnostics: false,
+             wal_durability_cycle_trace: false,
+             wal_durability_cycle_client_sample_every: 16,
+diff --git a/kv-engine/src/wal/v8/leader.rs b/kv-engine/src/wal/v8/leader.rs
+index 162dc148895e877d884500a98b698d8f50d8f54a..018902240ff7540586bef06443bc85279f96baa8 100644
+--- a/kv-engine/src/wal/v8/leader.rs
++++ b/kv-engine/src/wal/v8/leader.rs
+@@ -1417,6 +1417,21 @@ impl WalV8CoalesceTargetPolicy {
+                 );
+                 Ok(Some(Self::PointOnly(8)))
+             }
++            other if other.starts_with("point-target") => {
++                let raw = &other["point-target".len()..];
++                let target = raw.parse::<usize>().with_context(|| {
++                    format!("invalid TOYKV_WAL_V8_COALESCING {other:?}; expected `dynamic` or `point-target<1..=64>`")
++                })?;
++                ensure!(
++                    (1..=64).contains(&target),
++                    "invalid TOYKV_WAL_V8_COALESCING {other:?}; expected target in 1..=64"
++                );
++                ensure!(
++                    progress_mode == WalV8ProgressMode::Cursor && direct_completion_enabled,
++                    "TOYKV_WAL_V8_COALESCING={other} requires Cursor progress mode and direct completion"
++                );
++                Ok(Some(Self::PointOnly(target)))
++            }
+             _ => anyhow::bail!(
+                 "invalid TOYKV_WAL_V8_COALESCING {value:?}; expected `dynamic` or `point-target8`"
+             ),
+@@ -2415,6 +2430,10 @@ pub(crate) enum WalV8WorkerCoalesceMode {
+     Fixed50Us,
+     #[cfg(feature = "bench")]
+     Fixed100Us,
++    FixedUs {
++        us: u64,
++        unconditional: bool,
++    },
+ }
+ 
+ impl WalV8WorkerCoalesceMode {
+@@ -2468,6 +2487,7 @@ impl WalV8WorkerCoalesceMode {
+             Self::Fixed50Us => Duration::from_micros(50),
+             #[cfg(feature = "bench")]
+             Self::Fixed100Us => Duration::from_micros(100),
++            Self::FixedUs { us, .. } => Duration::from_micros(us),
+         }
+     }
+ 
+@@ -2482,6 +2502,7 @@ impl WalV8WorkerCoalesceMode {
+             Self::Fixed25Us => "25us",
+             Self::Fixed50Us => "50us",
+             Self::Fixed100Us => "100us",
++            Self::FixedUs { .. } => "fixed_us",
+         }
+     }
+ }
+@@ -3036,6 +3057,27 @@ fn resolve_durability_settings_from_values(
+     } else {
+         base.worker_coalesce_mode
+     };
++    let worker_coalesce_mode = if let Some(raw_us) =
++        std::env::var_os("TOYKV_WAL_V8_WORKER_COALESCE_US")
++    {
++        let text = raw_us
++            .to_str()
++            .context("TOYKV_WAL_V8_WORKER_COALESCE_US must be valid UTF-8")?;
++        let us = text
++            .parse::<u64>()
++            .context("invalid TOYKV_WAL_V8_WORKER_COALESCE_US")?;
++        ensure!(
++            us <= 1_000,
++            "TOYKV_WAL_V8_WORKER_COALESCE_US must be in 0..=1000, got {us}"
++        );
++        let unconditional = match std::env::var_os("TOYKV_WAL_V8_WORKER_COALESCE_UNCONDITIONAL") {
++            Some(v) => matches!(v.to_str(), Some("1" | "true" | "TRUE")),
++            None => false,
++        };
++        WalV8WorkerCoalesceMode::FixedUs { us, unconditional }
++    } else {
++        worker_coalesce_mode
++    };
+     #[cfg(feature = "bench")]
+     let worker_coordinator_retry_us =
+         if std::env::var_os(WAL_V8_WORKER_COORDINATOR_RETRY_US_ENV).is_some() {
+@@ -12899,9 +12941,16 @@ impl WalV8DurabilityStateMachine {
+                 WalV8CoalesceTargetPolicy::Always(target) => ready_len >= target,
+                 WalV8CoalesceTargetPolicy::PointOnly(target) => !has_batch && ready_len >= target,
+             };
++            let unconditional = matches!(
++                worker_coalesce_mode,
++                WalV8WorkerCoalesceMode::FixedUs {
++                    unconditional: true,
++                    ..
++                }
++            );
+             if now < deadline
+                 && !target_reached
+-                && has_more_admitted
++                && (unconditional || has_more_admitted)
+                 && (!inflight_aware || inflight_data_sqes > 0)
+             {
+                 return Ok(DurabilityNextOp::None);
+@@ -12947,9 +12996,16 @@ impl WalV8DurabilityStateMachine {
+                 WalV8CoalesceTargetPolicy::PointOnly(target) => !has_batch && ready_len >= target,
+             };
+             let coalesce_budget = worker_coalesce_mode.budget(last_sync_latency, has_batch);
++            let unconditional = matches!(
++                worker_coalesce_mode,
++                WalV8WorkerCoalesceMode::FixedUs {
++                    unconditional: true,
++                    ..
++                }
++            );
+             let should_coalesce = !coalesce_budget.is_zero()
+                 && !target_reached
+-                && has_more_admitted
++                && (unconditional || has_more_admitted)
+                 && (!inflight_aware || inflight_data_sqes > 0);
+             if should_coalesce {
+                 self.enter_coalescing(now + coalesce_budget)?;
