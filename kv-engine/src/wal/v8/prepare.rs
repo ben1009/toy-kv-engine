@@ -432,6 +432,20 @@ impl<'a, R> PreparedWalV8Batch<'a, R> {
         self.admit_with_metadata(commit_ts, recorded_at, publisher)
     }
 
+    pub(crate) fn admission_plan_template(&self) -> WalV8AdmissionPlan {
+        WalV8AdmissionPlan {
+            commit_ts: 0,
+            recorded_at: RecordedAt { secs: 0, nanos: 0 },
+            write_class: self.write_class,
+            logical_batch_bytes: self.logical_batch_bytes,
+            #[cfg(feature = "bench")]
+            operation_count: self.operation_count,
+            fragment_count: self.fragment_count,
+            frame_buffer_bytes: self.frame_buffer_bytes,
+            holds_preparation_bytes: self.preparation_buffer_bytes > 0,
+        }
+    }
+
     pub(crate) fn admission_plan(
         &self,
         commit_ts: u64,

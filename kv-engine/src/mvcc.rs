@@ -1462,6 +1462,15 @@ impl LsmMvccInner {
         &self,
         now: std::time::SystemTime,
     ) -> anyhow::Result<crate::pitr::RecordedAt> {
+        let sampled = crate::pitr::RecordedAt::from_system_time(now)?;
+        self.next_pitr_recorded_at_sampled(sampled)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn next_pitr_recorded_at_sampled(
+        &self,
+        sampled: crate::pitr::RecordedAt,
+    ) -> anyhow::Result<crate::pitr::RecordedAt> {
         #[cfg(test)]
         if self
             .fail_next_pitr_recorded_at
@@ -1470,15 +1479,18 @@ impl LsmMvccInner {
         {
             anyhow::bail!("injected pitr recorded_at failure");
         }
-        let sampled = crate::pitr::RecordedAt::from_system_time(now)?;
-        if let Some(ns) = Self::recorded_at_to_fast_ns(sampled)
-            && self.recorded_at_high_water_ns.load(Ordering::Acquire) != u64::MAX
-        {
-            let prev = self
-                .recorded_at_high_water_ns
-                .fetch_max(ns, Ordering::AcqRel);
-            if prev != u64::MAX {
-                return Ok(Self::fast_ns_to_recorded_at(prev.max(ns)));
+        if let Some(ns) = Self::recorded_at_to_fast_ns(sampled) {
+            let current = self.recorded_at_high_water_ns.load(Ordering::Acquire);
+            if current != u64::MAX {
+                if ns <= current {
+                    return Ok(Self::fast_ns_to_recorded_at(current));
+                }
+                let prev = self
+                    .recorded_at_high_water_ns
+                    .fetch_max(ns, Ordering::AcqRel);
+                if prev != u64::MAX {
+                    return Ok(Self::fast_ns_to_recorded_at(prev.max(ns)));
+                }
             }
         }
         let mut high_water = self.recorded_at_high_water.lock();
@@ -1499,14 +1511,18 @@ impl LsmMvccInner {
         let Some(recorded_at) = recorded_at else {
             return;
         };
-        if let Some(ns) = Self::recorded_at_to_fast_ns(recorded_at)
-            && self.recorded_at_high_water_ns.load(Ordering::Acquire) != u64::MAX
-        {
-            let prev = self
-                .recorded_at_high_water_ns
-                .fetch_max(ns, Ordering::AcqRel);
-            if prev != u64::MAX {
-                return;
+        if let Some(ns) = Self::recorded_at_to_fast_ns(recorded_at) {
+            let current = self.recorded_at_high_water_ns.load(Ordering::Acquire);
+            if current != u64::MAX {
+                if ns <= current {
+                    return;
+                }
+                let prev = self
+                    .recorded_at_high_water_ns
+                    .fetch_max(ns, Ordering::AcqRel);
+                if prev != u64::MAX {
+                    return;
+                }
             }
         }
         let mut high_water = self.recorded_at_high_water.lock();
@@ -3291,6 +3307,9 @@ impl LsmMvccInner {
             }
 
             on_before_write_lock(lane_id);
+            let sampled_recorded_at =
+                crate::pitr::RecordedAt::from_system_time(std::time::SystemTime::now())?;
+            let mut prechecked = owner.precheck_deferred_point_admission(&scratch)?;
             let write_lock_guard = self.write_lock.lock();
             match multi_lane.check_lane_routable(lane_id) {
                 Ok(()) => {}
@@ -3308,24 +3327,73 @@ impl LsmMvccInner {
                 }
             }
 
-            let recorded_at = self.next_pitr_recorded_at(std::time::SystemTime::now())?;
+            let recorded_at = self.next_pitr_recorded_at_sampled(sampled_recorded_at)?;
             let commit_ts = self.reserve_commit_ts()?;
             let mut unwind_guard = self.guard_versioned_commit_unwind(memtable, commit_ts);
-            let frame_job = match owner.admit_prepared_point_batch(scratch, commit_ts, recorded_at)
-            {
-                Ok(job) => job,
-                Err(error) => {
-                    if owner.is_poisoned() {
-                        self.poison_commit_ts(commit_ts);
-                    } else {
-                        self.retire_commit_ts(commit_ts);
+            let admitted = if let Some(prechecked_plan) = prechecked.take() {
+                match owner.admit_prechecked_deferred_point_locked(
+                    &mut scratch,
+                    &prechecked_plan,
+                    commit_ts,
+                    recorded_at,
+                ) {
+                    Ok((assignment, admission_guard)) => {
+                        let ticket = assignment.segment_ticket;
+                        unwind_guard.extent_pending = true;
+                        drop(write_lock_guard);
+                        (
+                            ticket,
+                            Some((scratch, prechecked_plan, assignment, admission_guard)),
+                            None,
+                        )
                     }
-                    return Err(error);
+                    Err(error) => {
+                        if owner.is_poisoned() {
+                            self.poison_commit_ts(commit_ts);
+                        } else {
+                            self.retire_commit_ts(commit_ts);
+                        }
+                        return Err(error);
+                    }
+                }
+            } else {
+                match owner.admit_prepared_point_batch(scratch, commit_ts, recorded_at) {
+                    Ok(job) => {
+                        let ticket = job.assignment().segment_ticket;
+                        unwind_guard.extent_pending = true;
+                        drop(write_lock_guard);
+                        (ticket, None, Some(job))
+                    }
+                    Err(error) => {
+                        if owner.is_poisoned() {
+                            self.poison_commit_ts(commit_ts);
+                        } else {
+                            self.retire_commit_ts(commit_ts);
+                        }
+                        return Err(error);
+                    }
                 }
             };
-            let ticket = frame_job.assignment().segment_ticket;
-            unwind_guard.extent_pending = true;
-            drop(write_lock_guard);
+            let (ticket, deferred, full_job) = admitted;
+            let frame_job = match (deferred, full_job) {
+                (Some((scratch, prechecked_plan, assignment, admission_guard)), None) => {
+                    match owner.finish_prechecked_deferred_point(
+                        scratch,
+                        prechecked_plan,
+                        assignment,
+                        admission_guard,
+                    ) {
+                        Ok(job) => job,
+                        Err(error) => {
+                            unwind_guard.extent_pending = false;
+                            self.poison_commit_ts(commit_ts);
+                            return Err(error);
+                        }
+                    }
+                }
+                (None, Some(job)) => job,
+                _ => unreachable!("exactly one admitted point representation is populated"),
+            };
 
             if let Err(error) = frame_job.finish() {
                 unwind_guard.extent_pending = false;
@@ -3420,6 +3488,9 @@ impl LsmMvccInner {
                 scratch.restore_resources(resources);
             }
             on_before_write_lock(lane_id);
+            let sampled_recorded_at =
+                crate::pitr::RecordedAt::from_system_time(std::time::SystemTime::now())?;
+            let mut prechecked = owner.precheck_deferred_point_admission(&scratch)?;
 
             let (commit_ts, ticket, mut cancel_guard) = {
                 #[cfg(feature = "bench")]
@@ -3500,7 +3571,7 @@ impl LsmMvccInner {
                 #[cfg(feature = "bench")]
                 let recorded_at_timer =
                     WalCpuPhaseTimer::start(!outer_only && cpu_attribution.is_some());
-                let recorded_at_result = self.next_pitr_recorded_at(std::time::SystemTime::now());
+                let recorded_at_result = self.next_pitr_recorded_at_sampled(sampled_recorded_at);
                 #[cfg(feature = "bench")]
                 if !outer_only && let Some(sample) = cpu_attribution.as_mut() {
                     let (wall_ns, cpu_ns) = recorded_at_timer.finish();
@@ -3575,8 +3646,37 @@ impl LsmMvccInner {
                 } else {
                     None
                 };
-                let frame_job_result =
-                    owner.admit_prepared_point_batch(scratch, commit_ts, recorded_at);
+                enum AdmittedMultiLanePoint<'a> {
+                    Prechecked {
+                        scratch: WalV8PointAdmissionScratch<'a>,
+                        prechecked: crate::wal::v8::leader::WalV8PrecheckedPointAdmission,
+                        assignment: crate::wal::v8::prepare::WalV8BatchAssignment,
+                        admission_guard: crate::wal::v8::parallel::WalV8ParallelAdmissionGuard,
+                    },
+                    Full(crate::wal::v8::leader::WalV8FrameJob<'a>),
+                }
+
+                let admitted_result = if let Some(prechecked_plan) = prechecked.take() {
+                    owner
+                        .admit_prechecked_deferred_point_locked(
+                            &mut scratch,
+                            &prechecked_plan,
+                            commit_ts,
+                            recorded_at,
+                        )
+                        .map(
+                            |(assignment, admission_guard)| AdmittedMultiLanePoint::Prechecked {
+                                scratch,
+                                prechecked: prechecked_plan,
+                                assignment,
+                                admission_guard,
+                            },
+                        )
+                } else {
+                    owner
+                        .admit_prepared_point_batch(scratch, commit_ts, recorded_at)
+                        .map(AdmittedMultiLanePoint::Full)
+                };
                 #[cfg(feature = "bench")]
                 if !outer_only && let Some(sample) = cpu_attribution.as_mut() {
                     let (wall_ns, cpu_ns) = admission_timer.finish();
@@ -3625,8 +3725,8 @@ impl LsmMvccInner {
                         sample.observation.admit_wal_finish_cpu_ns = sub.wal_finish_cpu_ns;
                     }
                 }
-                let frame_job = match frame_job_result {
-                    Ok(job) => job,
+                let admitted = match admitted_result {
+                    Ok(admitted) => admitted,
                     Err(error) => {
                         #[cfg(feature = "bench")]
                         if let Some(sample) = cpu_attribution.as_mut() {
@@ -3645,7 +3745,12 @@ impl LsmMvccInner {
                         return Err(error);
                     }
                 };
-                let ticket = frame_job.assignment().segment_ticket;
+                let ticket = match &admitted {
+                    AdmittedMultiLanePoint::Prechecked { assignment, .. } => {
+                        assignment.segment_ticket
+                    }
+                    AdmittedMultiLanePoint::Full(job) => job.assignment().segment_ticket,
+                };
                 #[cfg(feature = "bench")]
                 if let Some(sample) = cpu_attribution.as_mut() {
                     let (h_wall_ns, h_cpu_ns) = hold_timer.finish();
@@ -3657,6 +3762,30 @@ impl LsmMvccInner {
                 // Release the global preparation permit immediately after
                 // admission, matching single-lane write_v8_point_direct_tokio.
                 drop(preparation);
+
+                let frame_job = match admitted {
+                    AdmittedMultiLanePoint::Prechecked {
+                        scratch,
+                        prechecked,
+                        assignment,
+                        admission_guard,
+                    } => {
+                        match owner.finish_prechecked_deferred_point(
+                            scratch,
+                            prechecked,
+                            assignment,
+                            admission_guard,
+                        ) {
+                            Ok(job) => job,
+                            Err(error) => {
+                                cancel_guard.active = false;
+                                self.poison_commit_ts(commit_ts);
+                                return Err(error);
+                            }
+                        }
+                    }
+                    AdmittedMultiLanePoint::Full(job) => job,
+                };
 
                 #[cfg(feature = "bench")]
                 let frame_finish_timer =
@@ -3751,6 +3880,8 @@ impl LsmMvccInner {
                 Some(&mut credit),
             )?;
 
+            let sampled_recorded_at =
+                crate::pitr::RecordedAt::from_system_time(std::time::SystemTime::now())?;
             let write_lock_guard = self.write_lock.lock();
             match multi_lane.check_lane_routable(lane_id) {
                 Ok(()) => {}
@@ -3769,7 +3900,7 @@ impl LsmMvccInner {
                 }
             }
 
-            let recorded_at = self.next_pitr_recorded_at(std::time::SystemTime::now())?;
+            let recorded_at = self.next_pitr_recorded_at_sampled(sampled_recorded_at)?;
             let commit_ts = self.reserve_commit_ts()?;
             let mut unwind_guard = self.guard_versioned_commit_unwind(memtable, commit_ts);
             let frame_job = match owner.admit_prepared_batch_with_guard_and_credit(
@@ -6509,6 +6640,64 @@ mod v8_native_async_tests {
 
         let clamped = mvcc.next_pitr_recorded_at(std::time::UNIX_EPOCH).unwrap();
         assert_eq!(clamped, later);
+    }
+
+    #[test]
+    fn next_pitr_recorded_at_sampled_fast_path_clamps_without_regression_and_handles_fallback() {
+        let mvcc = LsmMvccInner::try_new(0).unwrap();
+        let epoch = crate::pitr::RecordedAt { secs: 0, nanos: 0 };
+        assert_eq!(mvcc.next_pitr_recorded_at_sampled(epoch).unwrap(), epoch);
+        assert_ne!(
+            mvcc.recorded_at_high_water_ns
+                .load(std::sync::atomic::Ordering::Acquire),
+            u64::MAX
+        );
+
+        let first = crate::pitr::RecordedAt {
+            secs: 1_800_000_000,
+            nanos: 123,
+        };
+        assert_eq!(mvcc.next_pitr_recorded_at_sampled(first).unwrap(), first);
+
+        // Earlier and equal timestamps return the current high-water mark on the
+        // read-before-fetch_max fast path without switching to the mutex fallback.
+        let earlier = crate::pitr::RecordedAt {
+            secs: 1_799_999_999,
+            nanos: 999,
+        };
+        assert_eq!(mvcc.next_pitr_recorded_at_sampled(earlier).unwrap(), first);
+        assert_eq!(mvcc.next_pitr_recorded_at_sampled(first).unwrap(), first);
+        assert_ne!(
+            mvcc.recorded_at_high_water_ns
+                .load(std::sync::atomic::Ordering::Acquire),
+            u64::MAX
+        );
+
+        let later = crate::pitr::RecordedAt {
+            secs: 1_800_000_000,
+            nanos: 456,
+        };
+        assert_eq!(mvcc.next_pitr_recorded_at_sampled(later).unwrap(), later);
+
+        // seed_pitr_recorded_at with a smaller value does not disturb the fast path.
+        mvcc.seed_pitr_recorded_at(Some(earlier));
+        assert_eq!(mvcc.next_pitr_recorded_at_sampled(epoch).unwrap(), later);
+
+        // Overflow (> u64::MAX ns) transitions to the mutex fallback cleanly.
+        let overflow = crate::pitr::RecordedAt {
+            secs: 20_000_000_000,
+            nanos: 789,
+        };
+        assert_eq!(
+            mvcc.next_pitr_recorded_at_sampled(overflow).unwrap(),
+            overflow
+        );
+        assert_eq!(
+            mvcc.recorded_at_high_water_ns
+                .load(std::sync::atomic::Ordering::Acquire),
+            u64::MAX
+        );
+        assert_eq!(mvcc.next_pitr_recorded_at_sampled(later).unwrap(), overflow);
     }
 
     #[test]
