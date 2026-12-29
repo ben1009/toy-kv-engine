@@ -7042,6 +7042,84 @@ impl WalV8ParallelCoordinator {
     /// without assigning a physical `first_data_offset` yet (`first_data_offset == 0`).
     /// Reuses the exact same `validate_plan`, credit ownership, FIFO credit wait,
     /// rotation error classification, and progress-ring initialization as
+    /// Pre-validated static metadata for deferred WorkerLocal admission.
+    ///
+    /// Built before acquiring the MVCC sequencer lock so shape and credit checks
+    /// stay off the global critical section while `commit_ts` and `recorded_at`
+    /// remain supplied at admission time.
+    pub(crate) fn precheck_deferred_credit(
+        &self,
+        plan_template: WalV8AdmissionPlan,
+        credit: &WalV8AsyncResourceCredit,
+    ) -> Result<WalV8PrecheckedDeferredAdmission> {
+        ensure!(
+            self.progress_cursor_enabled() && !self.legacy_driver_state_enabled(),
+            "v8 deferred placement requires Cursor/WorkerLocal mode"
+        );
+        let (data_bytes, reserved_bytes) = validate_plan_shape(
+            plan_template.logical_batch_bytes,
+            plan_template.fragment_count,
+            plan_template.frame_buffer_bytes,
+        )?;
+        ensure!(
+            reserved_bytes <= self.inner.max_inflight_bytes,
+            "v8 Parallel batch exceeds the configured byte window"
+        );
+        ensure!(
+            credit.matches_coordinator(self),
+            "v8 async resource credit belongs to another coordinator"
+        );
+        ensure!(
+            !credit.consumed,
+            "v8 async resource credit was already consumed"
+        );
+        ensure!(
+            credit.bytes >= reserved_bytes,
+            "v8 async resource credit is smaller than the admitted batch"
+        );
+
+        Ok(WalV8PrecheckedDeferredAdmission {
+            plan_template,
+            data_bytes,
+            reserved_bytes,
+        })
+    }
+
+    pub(crate) fn admit_deferred_prechecked_with_credit(
+        &self,
+        prechecked: &WalV8PrecheckedDeferredAdmission,
+        commit_ts: u64,
+        recorded_at: RecordedAt,
+        credit: &mut WalV8AsyncResourceCredit,
+    ) -> Result<(WalV8BatchAssignment, WalV8ParallelAdmissionGuard)> {
+        ensure!(commit_ts > 0, "v8 admission commit timestamp is zero");
+        ensure!(
+            recorded_at.nanos < 1_000_000_000,
+            "v8 admission recorded-at timestamp is invalid"
+        );
+        ensure!(
+            !credit.consumed,
+            "v8 async resource credit was already consumed"
+        );
+        debug_assert!(self.progress_cursor_enabled() && !self.legacy_driver_state_enabled());
+        debug_assert!(prechecked.reserved_bytes <= self.inner.max_inflight_bytes);
+        debug_assert!(credit.matches_coordinator(self));
+        debug_assert!(credit.bytes >= prechecked.reserved_bytes);
+        let plan = WalV8AdmissionPlan {
+            commit_ts,
+            recorded_at,
+            ..prechecked.plan_template
+        };
+
+        self.admit_single_validated_inner::<fn(WalV8BatchAssignment) -> Result<()>>(
+            plan,
+            prechecked.data_bytes,
+            prechecked.reserved_bytes,
+            Some(credit),
+            SingleAdmissionMode::Deferred,
+        )
+    }
+
     /// `admit_and_publish_with_credit`.
     #[allow(dead_code)]
     pub(crate) fn admit_deferred_with_credit(
@@ -7069,11 +7147,7 @@ impl WalV8ParallelCoordinator {
     where
         F: FnOnce(WalV8BatchAssignment) -> Result<()>,
     {
-        validate_plan(plan)?;
-        let data_bytes = u64::try_from(plan.frame_buffer_bytes)?;
-        let reserved_bytes = u64::try_from(plan.logical_batch_bytes)?
-            .checked_add(data_bytes)
-            .context("v8 admitted buffer reservation overflows")?;
+        let (data_bytes, reserved_bytes) = validate_plan(plan)?;
         ensure!(
             reserved_bytes <= self.inner.max_inflight_bytes,
             "v8 Parallel batch exceeds the configured byte window"
@@ -7093,6 +7167,20 @@ impl WalV8ParallelCoordinator {
             );
         }
 
+        self.admit_single_validated_inner(plan, data_bytes, reserved_bytes, credit, mode)
+    }
+
+    fn admit_single_validated_inner<F>(
+        &self,
+        plan: WalV8AdmissionPlan,
+        data_bytes: u64,
+        reserved_bytes: u64,
+        credit: Option<&mut WalV8AsyncResourceCredit>,
+        mode: SingleAdmissionMode<F>,
+    ) -> Result<(WalV8BatchAssignment, WalV8ParallelAdmissionGuard)>
+    where
+        F: FnOnce(WalV8BatchAssignment) -> Result<()>,
+    {
         let mut uncredited_reservation = if credit.is_none() {
             let mut credit_state = self.inner.lock_credit_state();
             let mut waiter = None;
@@ -8667,28 +8755,52 @@ fn elapsed_ns(started_at: Instant, ended_at: Instant) -> u64 {
         .min(u64::MAX as u128) as u64
 }
 
-fn validate_plan(plan: WalV8AdmissionPlan) -> Result<()> {
-    ensure!(plan.commit_ts > 0, "v8 admission commit timestamp is zero");
-    ensure!(
-        plan.recorded_at.nanos < 1_000_000_000,
-        "v8 admission recorded-at timestamp is invalid"
-    );
-    let logical_batch_bytes = u64::try_from(plan.logical_batch_bytes)?;
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WalV8PrecheckedDeferredAdmission {
+    plan_template: WalV8AdmissionPlan,
+    data_bytes: u64,
+    reserved_bytes: u64,
+}
+
+fn validate_plan_shape(
+    logical_batch_bytes: usize,
+    fragment_count: u32,
+    frame_buffer_bytes: usize,
+) -> Result<(u64, u64)> {
+    let logical_batch_bytes = u64::try_from(logical_batch_bytes)?;
     let expected_fragment_count = codec::data_fragment_count(logical_batch_bytes)
         .context("v8 admission logical batch length is outside wire bounds")?;
     ensure!(
-        expected_fragment_count == plan.fragment_count,
+        expected_fragment_count == fragment_count,
         "v8 admission fragment count differs from its logical batch size"
     );
     let expected_frame_bytes = usize::try_from(expected_fragment_count)?
         .checked_mul(WAL_V8_FRAME_LEN)
         .context("v8 admission DATA frame length overflows")?;
     ensure!(
-        expected_frame_bytes == plan.frame_buffer_bytes,
+        expected_frame_bytes == frame_buffer_bytes,
         "v8 admission frame buffer length differs from its fragment count"
     );
+    let data_bytes = u64::try_from(frame_buffer_bytes)?;
+    let reserved_bytes = logical_batch_bytes
+        .checked_add(data_bytes)
+        .context("v8 admitted buffer reservation overflows")?;
 
-    Ok(())
+    Ok((data_bytes, reserved_bytes))
+}
+
+fn validate_plan(plan: WalV8AdmissionPlan) -> Result<(u64, u64)> {
+    ensure!(plan.commit_ts > 0, "v8 admission commit timestamp is zero");
+    ensure!(
+        plan.recorded_at.nanos < 1_000_000_000,
+        "v8 admission recorded-at timestamp is invalid"
+    );
+
+    validate_plan_shape(
+        plan.logical_batch_bytes,
+        plan.fragment_count,
+        plan.frame_buffer_bytes,
+    )
 }
 
 fn signal_change(inner: &CoordinatorInner, state: &mut CoordinatorState) {
@@ -16957,6 +17069,103 @@ mod tests {
         );
         assert_eq!(coord.placed_ticket_end(), 2);
         assert_eq!(coord.unplaced_data_bytes(), 0);
+
+        Ok(())
+    }
+
+    #[test]
+    fn precheck_deferred_credit_rejects_mismatched_consumed_and_undersized_credit() -> Result<()> {
+        let b0 = batch(1);
+        let prepared0 =
+            PreparedWalV8Batch::preflight(&b0, crate::pitr::LIVE_WAL_V5_LIMITS, |_| Ok(()))?;
+        let data_bytes = u64::try_from(prepared0.frame_buffer_bytes())?;
+        let reserved_bytes =
+            u64::try_from(prepared0.logical_batch_bytes() + prepared0.frame_buffer_bytes())?;
+        let max_file_size = DATA_START + 2 * (data_bytes + FRAME_LEN_U64);
+        let coord = coordinator_with_limits(4, 128 * 1024, max_file_size)?
+            .with_progress_mode(header(), WalV8ProgressMode::Cursor)?;
+        coord.set_worker_local_execution_mode()?;
+        let other_coord = coordinator_with_limits(4, 128 * 1024, max_file_size)?
+            .with_progress_mode(header(), WalV8ProgressMode::Cursor)?;
+        other_coord.set_worker_local_execution_mode()?;
+
+        let template = prepared0.admission_plan_template();
+        let acquire_now = |c: &WalV8ParallelCoordinator, bytes: u64| {
+            let probe = AsyncWakeProbe::new(c);
+            let waker = Arc::clone(&probe).into();
+            let mut fut = c.acquire_async_resource_credit(bytes);
+            let Poll::Ready(Ok(credit)) =
+                Pin::new(&mut fut).poll(&mut task::Context::from_waker(&waker))
+            else {
+                panic!("expected immediate async resource credit");
+            };
+            credit
+        };
+
+        // Mismatched coordinator credit is rejected.
+        let other_credit = acquire_now(&other_coord, reserved_bytes);
+        let err = coord
+            .precheck_deferred_credit(template, &other_credit)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("another coordinator"),
+            "unexpected error: {err}"
+        );
+
+        // Undersized credit is rejected.
+        let small_credit = acquire_now(&coord, reserved_bytes - 1);
+        let err = coord
+            .precheck_deferred_credit(template, &small_credit)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("smaller than the admitted batch"),
+            "unexpected error: {err}"
+        );
+
+        // Invalid fragment/frame shape is rejected.
+        let mut bad_template = template;
+        bad_template.fragment_count += 1;
+        let ok_credit = acquire_now(&coord, reserved_bytes);
+        let err = coord
+            .precheck_deferred_credit(bad_template, &ok_credit)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("fragment count differs"),
+            "unexpected error: {err}"
+        );
+
+        // Consumed credit is rejected both in precheck and at admission time.
+        let mut consumed_credit = acquire_now(&coord, reserved_bytes);
+        let prechecked = coord.precheck_deferred_credit(template, &consumed_credit)?;
+        let (assignment, guard) = coord.admit_deferred_prechecked_with_credit(
+            &prechecked,
+            1,
+            crate::pitr::RecordedAt { secs: 10, nanos: 0 },
+            &mut consumed_credit,
+        )?;
+        assert_eq!(assignment.segment_ticket, 0);
+        assert!(consumed_credit.consumed);
+        let err = coord
+            .precheck_deferred_credit(template, &consumed_credit)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("already consumed"),
+            "unexpected error: {err}"
+        );
+        let err = coord
+            .admit_deferred_prechecked_with_credit(
+                &prechecked,
+                2,
+                crate::pitr::RecordedAt { secs: 10, nanos: 1 },
+                &mut consumed_credit,
+            )
+            .err()
+            .expect("consumed credit must be rejected");
+        assert!(
+            err.to_string().contains("already consumed"),
+            "unexpected error: {err}"
+        );
+        drop(guard);
 
         Ok(())
     }

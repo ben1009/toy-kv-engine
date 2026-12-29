@@ -980,6 +980,11 @@ impl WalV7OwnedBatchReservation {
         self.operation.admitted.store(true, Ordering::Release);
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_admitted(&self) -> bool {
+        self.operation.admitted.load(Ordering::Acquire)
+    }
+
     pub(crate) fn pin_buffer(&self) -> WalV7BatchBufferPin {
         WalV7BatchBufferPin {
             _operation: Arc::clone(&self.operation),

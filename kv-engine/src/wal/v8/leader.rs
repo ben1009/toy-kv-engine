@@ -127,6 +127,11 @@ pub(crate) type WalV8PreparedBatch<'a> = PreparedWalV8Batch<'a, WalV8PreflightRe
 /// Point-owned preparation state created before entering the MVCC sequencer.
 /// The optional DATA buffer is uncharged and bounded; serialized admission
 /// still performs the resource reservation in ticket order.
+pub(crate) struct WalV8PrecheckedPointAdmission {
+    execution_mode: WalV8ExecutionMode,
+    coordinator: super::parallel::WalV8PrecheckedDeferredAdmission,
+}
+
 pub(crate) struct WalV8PointAdmissionScratch<'a> {
     prepared: WalV8PreparedBatch<'a>,
     preallocated_buffer: Option<WalV8PointBufferPreallocation>,
@@ -20000,6 +20005,110 @@ impl WalV8ParallelWriter {
                 anyhow::bail!("Adaptive DATA admission requires an active WriteExecutionGuard")
             }
         }
+    }
+
+    /// Pre-validated state for deferred WorkerLocal point admission so static
+    /// checks run before the MVCC sequencer lock and `WalV8FrameJob` assembly
+    /// runs after releasing it.
+    pub(crate) fn precheck_deferred_point_admission(
+        &self,
+        scratch: &WalV8PointAdmissionScratch<'_>,
+    ) -> Result<Option<WalV8PrecheckedPointAdmission>> {
+        if !self.io.deferred_placement
+            || !self.coordinator.progress_cursor_enabled()
+            || self.coordinator.legacy_driver_state_enabled()
+            || scratch.prepared_resources.is_none()
+        {
+            return Ok(None);
+        }
+        let Some(credit) = scratch.async_credit.as_ref() else {
+            return Ok(None);
+        };
+        let execution_mode = self.validate_admission_guard(scratch.prepared.write_class(), None)?;
+        let coordinator = self
+            .coordinator
+            .precheck_deferred_credit(scratch.prepared.admission_plan_template(), credit)?;
+
+        Ok(Some(WalV8PrecheckedPointAdmission {
+            execution_mode,
+            coordinator,
+        }))
+    }
+
+    /// Execute the minimal serialized admission step under the MVCC sequencer
+    /// lock, marking any prepared resource reservation admitted immediately so
+    /// a post-lock failure or unwind cannot roll back an admitted ticket.
+    pub(crate) fn admit_prechecked_deferred_point_locked(
+        &self,
+        scratch: &mut WalV8PointAdmissionScratch<'_>,
+        prechecked: &WalV8PrecheckedPointAdmission,
+        commit_ts: u64,
+        recorded_at: crate::pitr::RecordedAt,
+    ) -> Result<(
+        super::prepare::WalV8BatchAssignment,
+        super::parallel::WalV8ParallelAdmissionGuard,
+    )> {
+        ensure!(!self.is_poisoned(), "v8 Parallel WAL is poisoned");
+        let credit = scratch
+            .async_credit
+            .as_mut()
+            .context("missing async resource credit for prechecked point admission")?;
+        let (assignment, admission_guard) =
+            self.coordinator.admit_deferred_prechecked_with_credit(
+                &prechecked.coordinator,
+                commit_ts,
+                recorded_at,
+                credit,
+            )?;
+        if let Some(reservation) = scratch
+            .prepared_resources
+            .as_mut()
+            .and_then(|resources| resources.reservation.as_mut())
+        {
+            reservation.mark_admitted();
+        }
+
+        Ok((assignment, admission_guard))
+    }
+
+    /// Finish post-admission validation and construct [`WalV8FrameJob`] after
+    /// releasing the MVCC sequencer lock.
+    pub(crate) fn finish_prechecked_deferred_point<'a>(
+        &'a self,
+        scratch: WalV8PointAdmissionScratch<'a>,
+        prechecked: WalV8PrecheckedPointAdmission,
+        assignment: super::prepare::WalV8BatchAssignment,
+        admission_guard: super::parallel::WalV8ParallelAdmissionGuard,
+    ) -> Result<WalV8FrameJob<'a>> {
+        let WalV8PointAdmissionScratch {
+            prepared,
+            preallocated_buffer: _,
+            async_credit: _,
+            prepared_resources,
+        } = scratch;
+        let mut resources = prepared_resources
+            .context("missing prepared resources for prechecked point admission")?;
+        let expected_frame_bytes = prepared.frame_buffer_bytes();
+        let admitted = prepared.admit_deferred_with_preassigned(assignment, admission_guard)?;
+        let reservation = resources.reservation.take();
+
+        #[cfg(feature = "bench")]
+        let frame_job_timer = crate::mem_table::AdmissionSubstageTimer::start(
+            crate::mem_table::AdmissionSubstage::FrameJobConstruct,
+        );
+        let job = WalV8FrameJob {
+            admitted: Some(admitted),
+            assignment,
+            expected_frame_bytes,
+            execution_mode: prechecked.execution_mode,
+            writer: self,
+            data_buffer: resources.data_buffer,
+            reservation,
+        };
+        #[cfg(feature = "bench")]
+        frame_job_timer.finish();
+
+        Ok(job)
     }
 
     /// Admit a Point scratch object using ordered quota reservation and then
@@ -50753,6 +50862,87 @@ mod tests {
             job.pending_extent().is_none(),
             "deferred placement must not report a producer-side pending_extent from offset 0"
         );
+        let ticket = job.assignment().segment_ticket;
+        job.finish()?;
+        owner.wait_durable(ticket)?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn admit_prechecked_deferred_point_locked_marks_reservation_admitted_before_finish()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("dp-prechecked-admitted.wal");
+        let installed = install_empty(&path, header())?;
+        let limit = 64 * 1024;
+        let window = 4 * FRAME_LEN_U64;
+        let mut req = WalV8RequestedConfig::native_async();
+        req.deferred_placement = WalV8ToggleConfig::Enabled;
+        let (writer, _quota, _extent) = match with_v8_requested_config_for_test(req, || {
+            open_extent_accounted_parallel_writer_with_lookahead(
+                &path,
+                &installed,
+                limit,
+                limit + FIXED_IMAGE_TEST_BYTES + window + FRAME_LEN_U64,
+                window,
+                true,
+            )
+        }) {
+            Ok(v) => v,
+            Err(e)
+                if std::env::var_os("TOYKV_REQUIRE_IO_URING").is_none()
+                    && is_io_uring_unavailable_error(&e) =>
+            {
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        let owner = WalV8ParallelOwner::open(writer)?;
+        let input = batch(10);
+        let prepared = owner.preflight_batch_with_write_class(
+            &input,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        let reserved_bytes =
+            u64::try_from(prepared.logical_batch_bytes() + prepared.frame_buffer_bytes())?;
+        let credit = owner.acquire_resource_credit_blocking(reserved_bytes)?;
+        let mut scratch = WalV8PointAdmissionScratch::new(prepared).with_async_credit(Some(credit));
+        owner.prepare_point_admission_resources(&mut scratch)?;
+        assert!(
+            scratch
+                .prepared_resources
+                .as_ref()
+                .and_then(|resources| resources.reservation.as_ref())
+                .is_some_and(|reservation| !reservation.is_admitted()),
+            "reservation must start unadmitted before locked admission"
+        );
+
+        let prechecked = owner
+            .precheck_deferred_point_admission(&scratch)?
+            .expect("deferred WorkerLocal point admission should produce a prechecked plan");
+        let (assignment, admission_guard) = owner.admit_prechecked_deferred_point_locked(
+            &mut scratch,
+            &prechecked,
+            input.commit_ts,
+            input.recorded_at,
+        )?;
+        assert!(
+            scratch
+                .prepared_resources
+                .as_ref()
+                .and_then(|resources| resources.reservation.as_ref())
+                .is_some_and(|reservation| reservation.is_admitted()),
+            "reservation must already be marked admitted immediately after locked admission, before finish_prechecked_deferred_point"
+        );
+
+        let job = owner.finish_prechecked_deferred_point(
+            scratch,
+            prechecked,
+            assignment,
+            admission_guard,
+        )?;
         let ticket = job.assignment().segment_ticket;
         job.finish()?;
         owner.wait_durable(ticket)?;
