@@ -47,42 +47,53 @@ slightly raises P99 (`+0.84%` to `+4.28%`).**
      (`7/7`), and `process_cpu_us_per_op` improved on `C1024` (`−0.56%`, `3/4`
      wins), `C2048` (`−1.00%`, `4/4` wins), all 3 `stage_ab` modes (`−0.33%` to
      `−0.53%`), and `perf_fp` (`−1.71%`).
-2. **Yet headline TPS was flat/slightly negative and P99 edged up across all 7
-   cells**:
+2. **Yet headline TPS stayed on a `~388k` plateau across `C512–C2048`, and P99
+   regressed consistently across nearly every pair**:
    - `release_ab` TPS: **`C512 −1.40%` (`1/4` wins)**, **`C1024 −0.20%` (`1/4`
      wins)**, **`C2048 −0.12%` (`2/4` wins)**.
-   - `release_ab` P99: **`C512 +4.28%` (`0/4` wins)**, **`C1024 +2.24%` (`0/4`
-     wins)**, **`C2048 +0.84%` (`1/4` wins)**.
-   - `stage_ab` (`C1024`) P99 rose `+1.80%` to `+2.99%` (`0/3` wins in all 3
-     modes); `perf_ab` P99 rose `+3.61%` (`4.849 → 5.024 ms`).
-3. **Why savings didn't convert into higher TPS (from `perf` + thread CPU)**:
+   - `release_ab` P99: **`C512 +4.28%` (`4/4` worse, `0/4` wins)**, **`C1024
+     +2.24%` (`4/4` worse, `0/4` wins)**, **`C2048 +0.84%` (`3/4` worse, `1/4`
+     wins)** — **`11/12` Release pairs worse**.
+   - `stage_ab` (`C1024`) P99 rose `+1.80%` to `+2.99%` (**`9/9` pairs worse**,
+     `3/3` in every mode); `perf_ab` (`C1024`) P99 rose `+3.61%` (`4.849 →
+     5.024 ms`, **`1/1` pair worse**).
+   - While different build/instrumentation modes cannot be pooled into a single
+     statistical significance test, **`21/22` pairs trending worse on P99** is
+     directionally consistent and warrants dedicated diagnosis rather than being
+     dismissed as noise.
+3. **Observed signals & working hypotheses (not proven root cause)**:
    - `wal-io-worker` utilization stayed flat (`160.97% → 161.57%` at `C1024`,
      `155.68% → 156.89%` at `C2048`, `173.59% → 173.70%` at `C512`).
-   - While `malloc` (`−0.77 pp`), `futex::Mutex::lock_contended` (`−0.40 pp`,
-     `1.88% → 1.48%`), and `Semaphore::add_permits_locked` (`−0.33 pp`,
-     `0.99% → 0.66%`) fell in `B`, **credit/lock/SkipList overhead rose**:
+   - In the single-run `perf_ab` capture (`n = 1` per arm), `malloc`
+     (`−0.77 pp`), `futex::Mutex::lock_contended` (`−0.40 pp`, `1.88% →
+     1.48%`), and `Semaphore::add_permits_locked` (`−0.33 pp`, `0.99% → 0.66%`)
+     fell in `B`, while relative sample shares rose for:
      - `WalV8AsyncResourceCreditFuture::poll`: **`1.18% → 1.68%` (`+0.50 pp`)**
      - `RawTable<(u64, CreditGrant)>::remove_entry`: **`<0.20% → 0.27%`**
      - `parking_lot::RawMutex::lock_slow`: **`5.19% → 5.38%` (`+0.19 pp`)**
      - `SkipList::search_position`: **`5.07% → 5.22%` (`+0.15 pp`)**
      - `libc.so.6` `0x19838d` (inside `SkipList::insert_internal`): **`3.27% →
        3.64%` (`+0.37 pp`)**
-   - Because `MemTable::publish_raw_batch` runs **after** `wait_durable_async()`,
-     trimming `1.03 µs` there reduces CPU and RSS cleanly, allowing tasks to
-     turn around into the front of the write pipeline slightly sooner — which
-     shifts pressure onto the shared credit/grant queue, `RawMutex`, and
-     `SkipList` rather than lifting the `~388k TPS` steady-state ceiling.
-4. **Keep PR #943** (real `−2.8%` to `−4.1%` RSS, `−0.56%` to `−1.00%` CPU/op at
-   `C1024`/`C2048`, `−22.5%` MemTable publish latency, `−26.6%` `malloc` share),
-   and **re-examine the next target carefully**:
-   - The two remaining largest single-threaded CPU consumers on `tokio-rt-worker`
-     are still `_blake3_compress_in_place_avx512` (`5.97%`) and
-     `SkipList::search_position` + `libc 0x19838d` (`5.22% + 3.64% = 8.86%`),
-     alongside `RawMutex::lock_slow` (`5.38%`) and `InlineOrDetach` (`5.44%`).
-   - Importantly, the P99 uptick (`+0.8%` to `+4.3%`) + `+0.50 pp` jump in
-     `WalV8AsyncResourceCreditFuture::poll` suggest the **credit/ticket window
-     and `wal-io-worker` durability cadence** — not post-durability MemTable
-     CPU — are what currently govern `C512/C1024` TPS and P99.
+   - Because each arm has only one `perf` capture and total Tokio CPU fell
+     (`937.37% → 916.48%`, `−2.23%`), higher *relative sample share* does
+     **not** prove higher *absolute* CPU cost, nor does it prove Credit is the
+     throughput bottleneck.
+   - **Working hypothesis to test next**: because `MemTable::publish_raw_batch`
+     runs **after** `wait_durable_async()`, trimming `1.03 µs` there lowers CPU
+     and RSS cleanly without lifting the `~388k TPS` steady-state plateau —
+     possibly because the credit/ticket window or `wal-io-worker` durability
+     cadence caps concurrency ahead of post-durability publication.
+4. **Keep PR #943 and diagnose the `~388k TPS` plateau before touching
+   SkipList**:
+   - Keep PR #943 for its verified `−2.8%` to `−4.1%` RSS, `−0.56%` to `−1.00%`
+     CPU/op at `C1024`/`C2048`, `−22.5%` MemTable publish latency, and `−26.6%`
+     `malloc` share.
+   - Next diagnostic experiment: hold `L=2, P=4` fixed and sweep total ticket
+     window `W = 256 / 512 / 1024 / 2048` (`128 / 256 / 512 / 1024` per lane;
+     already supported by `TOYKV_WAL_V8_MAX_INFLIGHT_TICKETS`), collecting
+     credit wait, actual inflight, tickets/group, `fsync`/op, Worker CPU, SSD
+     bandwidth, and QD before choosing between Credit, Group Commit, or
+     SkipList optimization.
 
 ## 1. Release A/B (`--no-default-features`, 4 Counterbalanced Rounds per Cell)
 
