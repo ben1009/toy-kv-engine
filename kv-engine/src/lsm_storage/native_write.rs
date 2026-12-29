@@ -553,7 +553,16 @@ impl LsmStorageInner {
             self.pause_native_write(NativeWriteStage::Durable, timestamp)
                 .await;
             Self::publish_deferred_batch_or_poison(&memtable, data, &commit.mvcc, timestamp)?;
-            commit.mvcc.publish_commit_ts_async(timestamp).await?;
+            #[cfg(feature = "bench")]
+            let publish_ts_probe = memtable
+                .write_profile()
+                .begin_stage_probe_async(crate::mem_table::ProducerStageProbe::MvccPublishCommitTs);
+            let publish_ts_result = commit.mvcc.publish_commit_ts_async(timestamp).await;
+            #[cfg(feature = "bench")]
+            if let Some(token) = publish_ts_probe {
+                memtable.write_profile().finish_stage_probe_async(token);
+            }
+            publish_ts_result?;
             commit.finished = true;
             drop(commit);
             drop(lease);
@@ -1095,7 +1104,16 @@ impl LsmStorageInner {
             self.pause_native_write(NativeWriteStage::Durable, timestamp)
                 .await;
             Self::publish_deferred_batch_or_poison(&memtable, data, &commit.mvcc, timestamp)?;
-            commit.mvcc.publish_commit_ts_async(timestamp).await?;
+            #[cfg(feature = "bench")]
+            let publish_ts_probe = memtable
+                .write_profile()
+                .begin_stage_probe_async(crate::mem_table::ProducerStageProbe::MvccPublishCommitTs);
+            let publish_ts_result = commit.mvcc.publish_commit_ts_async(timestamp).await;
+            #[cfg(feature = "bench")]
+            if let Some(token) = publish_ts_probe {
+                memtable.write_profile().finish_stage_probe_async(token);
+            }
+            publish_ts_result?;
             commit.finished = true;
             drop(commit);
             drop(lease);

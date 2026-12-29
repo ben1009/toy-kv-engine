@@ -11,6 +11,9 @@ use std::{
     time::Instant,
 };
 
+#[cfg(feature = "bench")]
+use std::sync::atomic::AtomicU8;
+
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
@@ -589,6 +592,20 @@ pub struct WriteProfile {
     wal_cpu_thread_observations: Mutex<Vec<WalCpuThreadObservation>>,
     #[cfg(feature = "bench")]
     wal_cpu_thread_dropped_samples: AtomicU64,
+    #[cfg(feature = "bench")]
+    producer_stage_probe_kind: AtomicU8,
+    #[cfg(feature = "bench")]
+    producer_stage_probe_sample_every: AtomicU64,
+    #[cfg(feature = "bench")]
+    producer_stage_probe_generation: AtomicU64,
+    #[cfg(feature = "bench")]
+    producer_stage_probe_sequence: AtomicU64,
+    #[cfg(feature = "bench")]
+    producer_stage_probe_selected_samples: AtomicU64,
+    #[cfg(feature = "bench")]
+    producer_stage_probe_dropped_samples: AtomicU64,
+    #[cfg(feature = "bench")]
+    producer_stage_probe_samples_ns: Mutex<Vec<u64>>,
     #[cfg(feature = "bench")]
     wal_v8_durability_driver_attempt_count: AtomicU64,
     #[cfg(feature = "bench")]
@@ -1173,6 +1190,145 @@ pub struct WalCpuThreadObservation {
     pub wall_ns: u64,
     pub work_items: u64,
     pub completed: bool,
+}
+
+/// Selects a single producer or MemTable publish stage for low-overhead
+/// monotonic `Instant::now()` sampling without nested `CLOCK_THREAD_CPUTIME_ID`
+/// timers.
+#[cfg(feature = "bench")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ProducerStageProbe {
+    FrameFinishTotal = 1,
+    FrameLogicalEncode = 2,
+    FrameEncodeOrTakeLogical = 3,
+    FrameCoordinatorPublish = 4,
+    FrameTicketResources = 5,
+    FrameIoPublish = 6,
+    MemtablePublishTotal = 7,
+    MemtableDecodeKey = 8,
+    MemtableBloom = 9,
+    MemtableCopyBytes = 10,
+    MemtableSkiplistInsert = 11,
+    MemtableAccounting = 12,
+    MvccPublishCommitTs = 13,
+}
+
+#[cfg(feature = "bench")]
+impl ProducerStageProbe {
+    pub const ALL_NAMES: &'static [&'static str] = &[
+        "frame_finish_total",
+        "frame_logical_encode",
+        "frame_encode_or_take_logical",
+        "frame_coordinator_publish",
+        "frame_ticket_resources",
+        "frame_io_publish",
+        "memtable_publish_total",
+        "memtable_decode_key",
+        "memtable_bloom",
+        "memtable_copy_bytes",
+        "memtable_skiplist_insert",
+        "memtable_accounting",
+        "mvcc_publish_commit_ts",
+    ];
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "frame_finish_total" => Some(Self::FrameFinishTotal),
+            "frame_logical_encode" => Some(Self::FrameLogicalEncode),
+            "frame_encode_or_take_logical" => Some(Self::FrameEncodeOrTakeLogical),
+            "frame_coordinator_publish" => Some(Self::FrameCoordinatorPublish),
+            "frame_ticket_resources" => Some(Self::FrameTicketResources),
+            "frame_io_publish" => Some(Self::FrameIoPublish),
+            "memtable_publish_total" => Some(Self::MemtablePublishTotal),
+            "memtable_decode_key" => Some(Self::MemtableDecodeKey),
+            "memtable_bloom" => Some(Self::MemtableBloom),
+            "memtable_copy_bytes" => Some(Self::MemtableCopyBytes),
+            "memtable_skiplist_insert" => Some(Self::MemtableSkiplistInsert),
+            "memtable_accounting" => Some(Self::MemtableAccounting),
+            "mvcc_publish_commit_ts" => Some(Self::MvccPublishCommitTs),
+            _ => None,
+        }
+    }
+
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            1 => Some(Self::FrameFinishTotal),
+            2 => Some(Self::FrameLogicalEncode),
+            3 => Some(Self::FrameEncodeOrTakeLogical),
+            4 => Some(Self::FrameCoordinatorPublish),
+            5 => Some(Self::FrameTicketResources),
+            6 => Some(Self::FrameIoPublish),
+            7 => Some(Self::MemtablePublishTotal),
+            8 => Some(Self::MemtableDecodeKey),
+            9 => Some(Self::MemtableBloom),
+            10 => Some(Self::MemtableCopyBytes),
+            11 => Some(Self::MemtableSkiplistInsert),
+            12 => Some(Self::MemtableAccounting),
+            13 => Some(Self::MvccPublishCommitTs),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FrameFinishTotal => "frame_finish_total",
+            Self::FrameLogicalEncode => "frame_logical_encode",
+            Self::FrameEncodeOrTakeLogical => "frame_encode_or_take_logical",
+            Self::FrameCoordinatorPublish => "frame_coordinator_publish",
+            Self::FrameTicketResources => "frame_ticket_resources",
+            Self::FrameIoPublish => "frame_io_publish",
+            Self::MemtablePublishTotal => "memtable_publish_total",
+            Self::MemtableDecodeKey => "memtable_decode_key",
+            Self::MemtableBloom => "memtable_bloom",
+            Self::MemtableCopyBytes => "memtable_copy_bytes",
+            Self::MemtableSkiplistInsert => "memtable_skiplist_insert",
+            Self::MemtableAccounting => "memtable_accounting",
+            Self::MvccPublishCommitTs => "mvcc_publish_commit_ts",
+        }
+    }
+}
+
+/// Snapshot of samples collected by [`ProducerStageProbe`].
+#[cfg(feature = "bench")]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ProducerStageProbeSnapshot {
+    pub stage: &'static str,
+    pub sample_every: u64,
+    pub operations_seen: u64,
+    pub selected_samples: u64,
+    pub dropped_samples: u64,
+    pub samples_ns: Vec<u64>,
+}
+
+/// RAII monotonic timer for one synchronous single-stage producer probe.
+#[cfg(feature = "bench")]
+pub(crate) struct ProducerStageProbeGuard<'a> {
+    profile: &'a WriteProfile,
+    generation: u64,
+    started: Instant,
+}
+
+#[cfg(feature = "bench")]
+impl Drop for ProducerStageProbeGuard<'_> {
+    fn drop(&mut self) {
+        let elapsed_ns = self.started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        self.profile
+            .record_stage_probe_ns(self.generation, elapsed_ns);
+    }
+}
+
+/// `Copy` token for an `.await`-spanning single-stage monotonic probe so no
+/// [`WriteProfile`] reference or `arc_swap::Guard` is held across `.await`.
+#[cfg(feature = "bench")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ProducerStageProbePending {
+    generation: u64,
+    started: Instant,
 }
 
 /// Token allowing an async producer path to mark an already-recorded
@@ -1908,6 +2064,7 @@ impl WriteProfile {
         self.wal_v8_completion_timeline_sample_every.store(0, o);
         self.wal_v8_durability_sample_every.store(0, o);
         self.wal_cpu_attribution_sample_every.store(0, o);
+        self.set_producer_stage_probe(None, 0);
         self.clear_measurements(0);
     }
 
@@ -2077,6 +2234,7 @@ impl WriteProfile {
                 self.wal_cpu_thread_generation
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
+            self.clear_producer_stage_probe_measurements();
             self.wal_v8_durability_driver_attempt_count.store(0, o);
             self.wal_v8_durability_empty_driver_attempt_count
                 .store(0, o);
@@ -2879,6 +3037,179 @@ impl WriteProfile {
     pub(crate) fn wal_cpu_thread_dropped_samples(&self) -> u64 {
         self.wal_cpu_thread_dropped_samples
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(feature = "bench")]
+    fn clear_producer_stage_probe_measurements(&self) {
+        let mut samples = self.producer_stage_probe_samples_ns.lock();
+        self.producer_stage_probe_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.producer_stage_probe_sequence
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        self.producer_stage_probe_selected_samples
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        self.producer_stage_probe_dropped_samples
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        samples.clear();
+        self.producer_stage_probe_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn set_producer_stage_probe(
+        &self,
+        stage: Option<ProducerStageProbe>,
+        sample_every: u64,
+    ) {
+        let (kind, effective_every) = match stage {
+            Some(stage) if sample_every > 0 => (stage.as_u8(), sample_every),
+            _ => (0, 0),
+        };
+        let mut samples = self.producer_stage_probe_samples_ns.lock();
+        self.producer_stage_probe_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.producer_stage_probe_kind
+            .store(kind, std::sync::atomic::Ordering::SeqCst);
+        self.producer_stage_probe_sample_every
+            .store(effective_every, std::sync::atomic::Ordering::SeqCst);
+        self.producer_stage_probe_sequence
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        self.producer_stage_probe_selected_samples
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        self.producer_stage_probe_dropped_samples
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        samples.clear();
+        self.producer_stage_probe_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(feature = "bench")]
+    #[inline]
+    fn select_stage_probe(&self, stage: ProducerStageProbe) -> Option<u64> {
+        let generation = self
+            .producer_stage_probe_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        if generation & 1 != 0 {
+            return None;
+        }
+        if self
+            .producer_stage_probe_kind
+            .load(std::sync::atomic::Ordering::Acquire)
+            != stage.as_u8()
+        {
+            return None;
+        }
+        let every = self
+            .producer_stage_probe_sample_every
+            .load(std::sync::atomic::Ordering::Acquire);
+        if every == 0 {
+            return None;
+        }
+        if self
+            .producer_stage_probe_generation
+            .load(std::sync::atomic::Ordering::SeqCst)
+            != generation
+        {
+            return None;
+        }
+        let sequence = self
+            .producer_stage_probe_sequence
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            .saturating_add(1);
+        if !sequence.is_multiple_of(every) {
+            return None;
+        }
+        if self
+            .producer_stage_probe_generation
+            .load(std::sync::atomic::Ordering::SeqCst)
+            != generation
+        {
+            return None;
+        }
+        Some(generation)
+    }
+
+    #[cfg(feature = "bench")]
+    #[inline]
+    pub(crate) fn begin_stage_probe(
+        &self,
+        stage: ProducerStageProbe,
+    ) -> Option<ProducerStageProbeGuard<'_>> {
+        let generation = self.select_stage_probe(stage)?;
+        Some(ProducerStageProbeGuard {
+            profile: self,
+            generation,
+            started: Instant::now(),
+        })
+    }
+
+    #[cfg(feature = "bench")]
+    #[inline]
+    pub(crate) fn begin_stage_probe_async(
+        &self,
+        stage: ProducerStageProbe,
+    ) -> Option<ProducerStageProbePending> {
+        let generation = self.select_stage_probe(stage)?;
+        Some(ProducerStageProbePending {
+            generation,
+            started: Instant::now(),
+        })
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn finish_stage_probe_async(&self, token: ProducerStageProbePending) {
+        let elapsed_ns = token.started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        self.record_stage_probe_ns(token.generation, elapsed_ns);
+    }
+
+    #[cfg(feature = "bench")]
+    fn record_stage_probe_ns(&self, generation: u64, elapsed_ns: u64) {
+        const MAX_SAMPLES: usize = 16_384;
+        let mut samples = self.producer_stage_probe_samples_ns.lock();
+        if self
+            .producer_stage_probe_generation
+            .load(std::sync::atomic::Ordering::Acquire)
+            != generation
+        {
+            return;
+        }
+        self.producer_stage_probe_selected_samples
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if samples.len() < MAX_SAMPLES {
+            samples.push(elapsed_ns);
+        } else {
+            self.producer_stage_probe_dropped_samples
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn producer_stage_probe_snapshot(&self) -> Option<ProducerStageProbeSnapshot> {
+        let samples = self.producer_stage_probe_samples_ns.lock();
+        let kind = self
+            .producer_stage_probe_kind
+            .load(std::sync::atomic::Ordering::Acquire);
+        let stage = ProducerStageProbe::from_u8(kind)?;
+        let sample_every = self
+            .producer_stage_probe_sample_every
+            .load(std::sync::atomic::Ordering::Acquire);
+        if sample_every == 0 {
+            return None;
+        }
+        Some(ProducerStageProbeSnapshot {
+            stage: stage.as_str(),
+            sample_every,
+            operations_seen: self
+                .producer_stage_probe_sequence
+                .load(std::sync::atomic::Ordering::Relaxed),
+            selected_samples: self
+                .producer_stage_probe_selected_samples
+                .load(std::sync::atomic::Ordering::Relaxed),
+            dropped_samples: self
+                .producer_stage_probe_dropped_samples
+                .load(std::sync::atomic::Ordering::Relaxed),
+            samples_ns: samples.clone(),
+        })
     }
 
     #[cfg(feature = "bench")]
@@ -7724,6 +8055,11 @@ impl MemTable {
 
         #[cfg(feature = "bench")]
         let t = Instant::now();
+        #[cfg(feature = "bench")]
+        let stage_profile = self.write_profile.load();
+        #[cfg(feature = "bench")]
+        let _probe_total =
+            stage_profile.begin_stage_probe(ProducerStageProbe::MemtablePublishTotal);
         thread_local! {
             static PUBLISH_USER_KEY_BUF: std::cell::RefCell<Vec<u8>> =
                 const { std::cell::RefCell::new(Vec::new()) };
@@ -7757,8 +8093,13 @@ impl MemTable {
 
                     #[cfg(feature = "bench")]
                     let part_start = Instant::now();
-                    buf.clear();
-                    key.decode_user_key_into(&mut buf);
+                    {
+                        #[cfg(feature = "bench")]
+                        let _probe =
+                            stage_profile.begin_stage_probe(ProducerStageProbe::MemtableDecodeKey);
+                        buf.clear();
+                        key.decode_user_key_into(&mut buf);
+                    }
                     #[cfg(feature = "bench")]
                     {
                         decode_ns += part_start.elapsed().as_nanos() as u64;
@@ -7766,7 +8107,12 @@ impl MemTable {
 
                     #[cfg(feature = "bench")]
                     let part_start = Instant::now();
-                    self.bloom.push_hash(super::table::bloom::hash_key(&buf));
+                    {
+                        #[cfg(feature = "bench")]
+                        let _probe =
+                            stage_profile.begin_stage_probe(ProducerStageProbe::MemtableBloom);
+                        self.bloom.push_hash(super::table::bloom::hash_key(&buf));
+                    }
                     #[cfg(feature = "bench")]
                     {
                         bloom_ns += part_start.elapsed().as_nanos() as u64;
@@ -7774,8 +8120,15 @@ impl MemTable {
 
                     #[cfg(feature = "bench")]
                     let part_start = Instant::now();
-                    let map_key = shared_bytes_from_slice(key.raw_ref());
-                    let map_value = shared_bytes_from_slice(value);
+                    let (map_key, map_value) = {
+                        #[cfg(feature = "bench")]
+                        let _probe =
+                            stage_profile.begin_stage_probe(ProducerStageProbe::MemtableCopyBytes);
+                        (
+                            shared_bytes_from_slice(key.raw_ref()),
+                            shared_bytes_from_slice(value),
+                        )
+                    };
                     #[cfg(feature = "bench")]
                     {
                         copy_ns += part_start.elapsed().as_nanos() as u64;
@@ -7783,7 +8136,12 @@ impl MemTable {
 
                     #[cfg(feature = "bench")]
                     let insert_start = Instant::now();
-                    self.map.insert(map_key, map_value);
+                    {
+                        #[cfg(feature = "bench")]
+                        let _probe = stage_profile
+                            .begin_stage_probe(ProducerStageProbe::MemtableSkiplistInsert);
+                        self.map.insert(map_key, map_value);
+                    }
                     #[cfg(feature = "bench")]
                     {
                         skipmap_ns += insert_start.elapsed().as_nanos() as u64;
@@ -7799,25 +8157,28 @@ impl MemTable {
                 }
                 #[cfg(feature = "bench")]
                 let part_start = Instant::now();
-                self.approximate_size
-                    .fetch_add(approximate_size_delta, std::sync::atomic::Ordering::Relaxed);
+                {
+                    #[cfg(feature = "bench")]
+                    let _probe =
+                        stage_profile.begin_stage_probe(ProducerStageProbe::MemtableAccounting);
+                    self.approximate_size
+                        .fetch_add(approximate_size_delta, std::sync::atomic::Ordering::Relaxed);
+                }
                 #[cfg(feature = "bench")]
                 {
                     accounting_ns += part_start.elapsed().as_nanos() as u64;
                 }
             });
             #[cfg(feature = "bench")]
-            self.write_profile
-                .load()
-                .record_memtable_publish_parts(MemtablePublishProfileParts {
-                    ttl_check_ns,
-                    decode_ns,
-                    bloom_ns,
-                    map_ns,
-                    copy_ns,
-                    skipmap_ns,
-                    accounting_ns,
-                });
+            stage_profile.record_memtable_publish_parts(MemtablePublishProfileParts {
+                ttl_check_ns,
+                decode_ns,
+                bloom_ns,
+                map_ns,
+                copy_ns,
+                skipmap_ns,
+                accounting_ns,
+            });
         });
         #[cfg(feature = "bench")]
         {
@@ -7849,6 +8210,11 @@ impl MemTable {
 
         #[cfg(feature = "bench")]
         let t = Instant::now();
+        #[cfg(feature = "bench")]
+        let stage_profile = self.write_profile.load();
+        #[cfg(feature = "bench")]
+        let _probe_total =
+            stage_profile.begin_stage_probe(ProducerStageProbe::MemtablePublishTotal);
         thread_local! {
             static PUBLISH_USER_KEY_BUF: std::cell::RefCell<Vec<u8>> =
                 const { std::cell::RefCell::new(Vec::new()) };
@@ -7884,8 +8250,13 @@ impl MemTable {
 
                     #[cfg(feature = "bench")]
                     let part_start = Instant::now();
-                    buf.clear();
-                    KeySlice::from_slice(key.as_ref()).decode_user_key_into(&mut buf);
+                    {
+                        #[cfg(feature = "bench")]
+                        let _probe =
+                            stage_profile.begin_stage_probe(ProducerStageProbe::MemtableDecodeKey);
+                        buf.clear();
+                        KeySlice::from_slice(key.as_ref()).decode_user_key_into(&mut buf);
+                    }
                     #[cfg(feature = "bench")]
                     {
                         decode_ns += part_start.elapsed().as_nanos() as u64;
@@ -7893,7 +8264,12 @@ impl MemTable {
 
                     #[cfg(feature = "bench")]
                     let part_start = Instant::now();
-                    self.bloom.push_hash(super::table::bloom::hash_key(&buf));
+                    {
+                        #[cfg(feature = "bench")]
+                        let _probe =
+                            stage_profile.begin_stage_probe(ProducerStageProbe::MemtableBloom);
+                        self.bloom.push_hash(super::table::bloom::hash_key(&buf));
+                    }
                     #[cfg(feature = "bench")]
                     {
                         bloom_ns += part_start.elapsed().as_nanos() as u64;
@@ -7903,8 +8279,12 @@ impl MemTable {
                     let value_len = value.len();
                     #[cfg(feature = "bench")]
                     let part_start = Instant::now();
-                    let map_key = key;
-                    let map_value = value;
+                    let (map_key, map_value) = {
+                        #[cfg(feature = "bench")]
+                        let _probe =
+                            stage_profile.begin_stage_probe(ProducerStageProbe::MemtableCopyBytes);
+                        (key, value)
+                    };
                     #[cfg(feature = "bench")]
                     let copy_elapsed_ns = part_start.elapsed().as_nanos() as u64;
                     #[cfg(feature = "bench")]
@@ -7916,7 +8296,12 @@ impl MemTable {
 
                     #[cfg(feature = "bench")]
                     let insert_start = Instant::now();
-                    self.map.insert(map_key, map_value);
+                    {
+                        #[cfg(feature = "bench")]
+                        let _probe = stage_profile
+                            .begin_stage_probe(ProducerStageProbe::MemtableSkiplistInsert);
+                        self.map.insert(map_key, map_value);
+                    }
                     #[cfg(feature = "bench")]
                     {
                         let insert_elapsed_ns = insert_start.elapsed().as_nanos() as u64;
@@ -7927,25 +8312,28 @@ impl MemTable {
                 }
                 #[cfg(feature = "bench")]
                 let part_start = Instant::now();
-                self.approximate_size
-                    .fetch_add(approximate_size_delta, std::sync::atomic::Ordering::Relaxed);
+                {
+                    #[cfg(feature = "bench")]
+                    let _probe =
+                        stage_profile.begin_stage_probe(ProducerStageProbe::MemtableAccounting);
+                    self.approximate_size
+                        .fetch_add(approximate_size_delta, std::sync::atomic::Ordering::Relaxed);
+                }
                 #[cfg(feature = "bench")]
                 {
                     accounting_ns += part_start.elapsed().as_nanos() as u64;
                 }
             });
             #[cfg(feature = "bench")]
-            self.write_profile
-                .load()
-                .record_memtable_publish_parts(MemtablePublishProfileParts {
-                    ttl_check_ns,
-                    decode_ns,
-                    bloom_ns,
-                    map_ns,
-                    copy_ns,
-                    skipmap_ns,
-                    accounting_ns,
-                });
+            stage_profile.record_memtable_publish_parts(MemtablePublishProfileParts {
+                ttl_check_ns,
+                decode_ns,
+                bloom_ns,
+                map_ns,
+                copy_ns,
+                skipmap_ns,
+                accounting_ns,
+            });
         });
         #[cfg(feature = "bench")]
         {
@@ -9041,6 +9429,111 @@ mod tests {
         assert_eq!(thread_samples.len(), 1);
         assert_eq!(thread_samples[0].sample_sequence, 1);
         assert!(thread_samples[0].completed);
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn producer_stage_probe_samples_only_selected_stage_and_fences_resets() {
+        use super::ProducerStageProbe;
+
+        let profile = WriteProfile::default();
+        assert!(profile.producer_stage_probe_snapshot().is_none());
+
+        profile.set_producer_stage_probe(Some(ProducerStageProbe::FrameLogicalEncode), 2);
+        assert!(
+            profile
+                .begin_stage_probe(ProducerStageProbe::FrameIoPublish)
+                .is_none()
+        );
+        assert!(
+            profile
+                .begin_stage_probe(ProducerStageProbe::FrameLogicalEncode)
+                .is_none()
+        );
+        let stale = profile
+            .begin_stage_probe_async(ProducerStageProbe::FrameLogicalEncode)
+            .expect("second selected event returns token");
+        profile.reset_measurements();
+        profile.finish_stage_probe_async(stale);
+
+        let after_reset = profile
+            .producer_stage_probe_snapshot()
+            .expect("stage probe stays armed across reset_measurements");
+        assert_eq!(after_reset.stage, "frame_logical_encode");
+        assert_eq!(after_reset.operations_seen, 0);
+        assert_eq!(after_reset.selected_samples, 0);
+        assert!(after_reset.samples_ns.is_empty());
+
+        assert!(
+            profile
+                .begin_stage_probe(ProducerStageProbe::FrameLogicalEncode)
+                .is_none()
+        );
+        drop(
+            profile
+                .begin_stage_probe(ProducerStageProbe::FrameLogicalEncode)
+                .expect("second post-reset event is sampled"),
+        );
+        let snap = profile
+            .producer_stage_probe_snapshot()
+            .expect("stage probe snapshot");
+        assert_eq!(snap.operations_seen, 2);
+        assert_eq!(snap.selected_samples, 1);
+        assert_eq!(snap.dropped_samples, 0);
+        assert_eq!(snap.samples_ns.len(), 1);
+
+        for name in ProducerStageProbe::ALL_NAMES {
+            let parsed = ProducerStageProbe::parse(name).expect("valid stage name");
+            assert_eq!(parsed.as_str(), *name);
+            assert_eq!(ProducerStageProbe::from_u8(parsed.as_u8()), Some(parsed));
+        }
+        assert!(ProducerStageProbe::parse("unknown_stage").is_none());
+        profile.reset();
+        assert!(profile.producer_stage_probe_snapshot().is_none());
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn producer_stage_probe_stage_switch_discards_inflight_samples_from_previous_stage() {
+        use super::ProducerStageProbe;
+
+        let profile = WriteProfile::default();
+        profile.set_producer_stage_probe(Some(ProducerStageProbe::FrameLogicalEncode), 1);
+
+        let stale_guard = profile
+            .begin_stage_probe(ProducerStageProbe::FrameLogicalEncode)
+            .expect("frame_logical_encode guard selected");
+        let stale_async = profile
+            .begin_stage_probe_async(ProducerStageProbe::FrameLogicalEncode)
+            .expect("frame_logical_encode async token selected");
+
+        profile.set_producer_stage_probe(Some(ProducerStageProbe::MemtableSkiplistInsert), 1);
+
+        drop(stale_guard);
+        profile.finish_stage_probe_async(stale_async);
+
+        let after_switch = profile
+            .producer_stage_probe_snapshot()
+            .expect("switched stage probe snapshot");
+        assert_eq!(after_switch.stage, "memtable_skiplist_insert");
+        assert_eq!(after_switch.operations_seen, 0);
+        assert_eq!(after_switch.selected_samples, 0);
+        assert_eq!(after_switch.dropped_samples, 0);
+        assert!(after_switch.samples_ns.is_empty());
+
+        drop(
+            profile
+                .begin_stage_probe(ProducerStageProbe::MemtableSkiplistInsert)
+                .expect("memtable_skiplist_insert guard selected"),
+        );
+
+        let after_sample = profile
+            .producer_stage_probe_snapshot()
+            .expect("post-sample stage probe snapshot");
+        assert_eq!(after_sample.stage, "memtable_skiplist_insert");
+        assert_eq!(after_sample.operations_seen, 1);
+        assert_eq!(after_sample.selected_samples, 1);
+        assert_eq!(after_sample.samples_ns.len(), 1);
     }
 
     #[cfg(feature = "bench")]

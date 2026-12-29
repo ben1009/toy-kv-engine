@@ -17027,6 +17027,12 @@ impl WalV8FrameJob<'_> {
         #[cfg(feature = "bench")] mut phases: Option<&mut WalV8ProducerCpuPhases>,
         #[cfg(not(feature = "bench"))] _phases: Option<&mut ()>,
     ) -> Result<digest::WalV8DigestMetrics> {
+        #[cfg(feature = "bench")]
+        let profile_guard = self.writer.profile.load();
+        #[cfg(feature = "bench")]
+        let _probe_total = profile_guard.as_ref().and_then(|profile| {
+            profile.begin_stage_probe(crate::mem_table::ProducerStageProbe::FrameFinishTotal)
+        });
         let admitted = self
             .admitted
             .take()
@@ -17050,6 +17056,10 @@ impl WalV8FrameJob<'_> {
         } else {
             None
         };
+        #[cfg(feature = "bench")]
+        let _probe_logical = profile_guard.as_ref().and_then(|profile| {
+            profile.begin_stage_probe(crate::mem_table::ProducerStageProbe::FrameLogicalEncode)
+        });
         #[cfg(feature = "bench")]
         let encode_started = phases
             .as_ref()
@@ -17075,6 +17085,8 @@ impl WalV8FrameJob<'_> {
             }
         };
         let digest_ready = encoded.digest_ready()?;
+        #[cfg(feature = "bench")]
+        drop(_probe_logical);
         #[cfg(feature = "bench")]
         let ordered_link_hash_cpu_ns = if merge_digest_and_frames_ready {
             0
@@ -17112,6 +17124,11 @@ impl WalV8FrameJob<'_> {
         let deferred_compact_packable = self
             .writer
             .is_compact_packable(encoded.fragment_count(), encoded.logical_batch_bytes());
+        #[cfg(feature = "bench")]
+        let _probe_frame_encode = profile_guard.as_ref().and_then(|profile| {
+            profile
+                .begin_stage_probe(crate::mem_table::ProducerStageProbe::FrameEncodeOrTakeLogical)
+        });
         #[cfg(feature = "bench")]
         let frame_encode_started = phases
             .as_ref()
@@ -17172,6 +17189,8 @@ impl WalV8FrameJob<'_> {
             data_buffer = Some(buf);
         }
         #[cfg(feature = "bench")]
+        drop(_probe_frame_encode);
+        #[cfg(feature = "bench")]
         if let (Some(phases), Some((wall_started, cpu_started))) =
             (phases.as_deref_mut(), frame_encode_started)
         {
@@ -17184,7 +17203,9 @@ impl WalV8FrameJob<'_> {
             .as_ref()
             .map(|_| (Instant::now(), digest::thread_cpu_time_ns()));
         #[cfg(feature = "bench")]
-        let profile_guard = self.writer.profile.load();
+        let _probe_coord_pub = profile_guard.as_ref().and_then(|profile| {
+            profile.begin_stage_probe(crate::mem_table::ProducerStageProbe::FrameCoordinatorPublish)
+        });
         #[cfg(feature = "bench")]
         let frame_ready_at = {
             let sample_every = profile_guard.as_ref().map_or(0, |profile| {
@@ -17222,6 +17243,8 @@ impl WalV8FrameJob<'_> {
             None
         };
         #[cfg(feature = "bench")]
+        drop(_probe_coord_pub);
+        #[cfg(feature = "bench")]
         if profile_guard
             .as_ref()
             .is_some_and(|profile| profile.wal_sync_diagnostics_enabled())
@@ -17234,6 +17257,11 @@ impl WalV8FrameJob<'_> {
         let guard = encoded.into_durability_guard();
         let reservation = self.reservation.take();
         {
+            #[cfg(feature = "bench")]
+            let _probe_ticket_res = profile_guard.as_ref().and_then(|profile| {
+                profile
+                    .begin_stage_probe(crate::mem_table::ProducerStageProbe::FrameTicketResources)
+            });
             let (_ticket_resources_timer, mut ticket_resources) = mutex_diagnostics::lock(
                 &self.writer.ticket_resources,
                 MutexLockKind::V8TicketResourcesProducer,
@@ -17266,6 +17294,10 @@ impl WalV8FrameJob<'_> {
                 }
             }
         }
+        #[cfg(feature = "bench")]
+        let _probe_io_pub = profile_guard.as_ref().and_then(|profile| {
+            profile.begin_stage_probe(crate::mem_table::ProducerStageProbe::FrameIoPublish)
+        });
         let write_result = if let Some(logical_record) = deferred_compact_logical {
             self.writer.io.publish_deferred_compact_packable(
                 ticket,
@@ -17296,6 +17328,8 @@ impl WalV8FrameJob<'_> {
                 Some((self.assignment.first_data_offset, self.expected_frame_bytes)),
             )
         };
+        #[cfg(feature = "bench")]
+        drop(_probe_io_pub);
         if let Err(error) = write_result {
             self.writer.coordinator.poison();
             return Err(error).context("submit v8 Parallel DATA frames");

@@ -639,193 +639,210 @@ fn effective_wal_v8_durability_sample_every(
     })
 }
 
-#[derive(Parser, Debug)]
-#[command(name = "write-perf")]
-struct Args {
-    #[arg(long)]
-    bench: Option<String>,
-    #[arg(long, value_enum, default_value_t = Suite::Legacy)]
-    suite: Suite,
-    #[arg(long, value_enum, default_value_t = Preset::Default)]
-    preset: Preset,
-    #[arg(long)]
-    large: bool,
-    #[arg(long, default_value = "/tmp/write-perf")]
-    path: PathBuf,
-    #[arg(long)]
-    no_cleanup: bool,
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
-    output: OutputFormat,
-    /// Number of entries (the default PITR preset uses 20000).
-    #[arg(long)]
-    num: Option<usize>,
-    #[arg(long)]
-    reads: Option<usize>,
-    #[arg(long)]
-    duration: Option<u64>,
-    #[arg(long)]
-    scan_num: Option<usize>,
-    #[arg(long)]
-    value_size: Option<usize>,
-    #[arg(long)]
-    threads: Option<usize>,
-    #[arg(long)]
-    tokio_threads: Option<usize>,
-    #[arg(long)]
-    readers: Option<usize>,
-    #[arg(long)]
-    seeks: Option<usize>,
-    #[arg(long)]
-    seek_nexts: Option<usize>,
-    #[arg(long, default_value_t = 42)]
-    seed: u64,
-    #[arg(long)]
-    cache_capacity: Option<u64>,
-    #[arg(long)]
-    target_sst_size: Option<usize>,
-    #[arg(long)]
-    memtable_limit: Option<usize>,
-    #[arg(long)]
-    parallel_scan_max_parallelism: Option<usize>,
-    #[arg(long)]
-    parallel_scan_batch_rows: Option<usize>,
-    #[arg(long)]
-    parallel_scan_batch_bytes: Option<usize>,
-    #[arg(long)]
-    parallel_scan_yield_every_rows: Option<usize>,
-    #[arg(long)]
-    parallel_scan_channel_capacity: Option<usize>,
-    #[arg(long)]
-    wal_batch_size: Option<usize>,
-    /// Number of batch-writer threads for `wal_mixed_point_batch` (remaining threads run point
-    /// puts).
-    #[arg(long)]
-    mixed_batch_threads: Option<usize>,
-    /// Block cache admission policy for parallel scan: force, admit, bypass.
-    #[arg(long)]
-    parallel_scan_cache_admission: Option<String>,
-    #[arg(long, value_enum, default_value_t = CompactionMode::Leveled)]
-    compaction: CompactionMode,
-    #[arg(long, conflicts_with = "no_wal")]
-    wal: bool,
-    #[arg(long, conflicts_with = "wal")]
-    no_wal: bool,
-    /// Select the WAL scheduler for WAL comparisons (parallel by default; v6 PITR uses Leader).
-    #[arg(long, value_enum)]
-    wal_io_mode: Option<WalIoModeArg>,
-    /// Fail fast if the active PITR V8 DATA backend does not match this expectation.
-    #[arg(long, value_enum, requires = "pitr")]
-    expected_v8_data_backend: Option<V8DataBackendArg>,
-    /// Capture per-sync V8 durability timing without enabling broad profiling.
-    /// Requires a bench build and PITR V8 (the default when `--pitr` is used).
-    #[arg(long, requires = "pitr")]
-    wal_sync_diagnostics: bool,
-    /// Capture unified T0-T8 durability-cycle trace and slowest-1% request correlation.
-    #[arg(long, requires = "pitr")]
-    wal_durability_cycle_trace: bool,
-    /// Client resume (`T8`) sampling cadence for `--wal-durability-cycle-trace` (default: 16).
-    #[arg(long, requires = "wal_durability_cycle_trace")]
-    wal_durability_cycle_client_sample_every: Option<u64>,
-    /// Capture V8 submission, digest, and durable-prefix ordering HOL waits.
-    /// Requires a bench build with PITR V8 Parallel I/O.
-    #[arg(long, requires = "pitr")]
-    wal_hol_diagnostics: bool,
-    /// Sample parallel DATA completion handoff for V7/V8, plus V8 prefix/durability stages.
-    /// Requires a bench build with PITR V7 or V8 Parallel I/O.
-    #[arg(long, requires = "pitr")]
-    wal_completion_timeline: bool,
-    /// Override the ticket sampling cadence for `--wal-completion-timeline` (default: 128).
-    #[arg(long, requires = "wal_completion_timeline")]
-    wal_completion_timeline_sample_every: Option<u64>,
-    /// Sample every Nth completed V8 Parallel durability advance and follower wait.
-    /// Captures phase wall/thread CPU time; requires a bench build with PITR V8 Parallel I/O.
-    #[arg(long, requires = "pitr")]
-    wal_v8_durability_sample_every: Option<u64>,
-    /// Sample every Nth V7/V8 Parallel Point producer operation and selected WAL worker phases.
-    /// Emits per-phase wall/thread CPU and reuses V8 durability phase sampling when applicable.
-    #[arg(long, requires = "pitr")]
-    wal_cpu_attribution_sample_every: Option<u64>,
-    /// Sample every Nth acquisition of the selected hot WAL/MVCC mutexes.
-    /// Emits lock acquisition/contended estimates, wall wait and hold histograms. Requires a
-    /// bench build and PITR V7/V8 Parallel I/O.
-    #[arg(long, requires = "pitr")]
-    mutex_lock_sample_every: Option<u64>,
-    /// Sample every Nth Rust global allocator operation per shard and operation kind (`alloc`,
-    /// `alloc_zeroed`, `dealloc`, `realloc`) with alternating CPU-only and wall-only brackets.
-    /// Requires building `write-perf` with `--features bench-alloc` and selecting a supported WAL
-    /// workload (`wal_concurrent`, `wal_async_point`, `wal_batch_concurrent`,
-    /// `wal_mixed_point_batch`); results are emitted in `--output json` or `--output both`.
-    #[arg(long)]
-    alloc_sample_every: Option<u64>,
-    /// Sample every Nth commit timestamp through synchronous MVCC publication.
-    /// Captures publication order, frontier distance, lock wait, spin, and condition-variable
-    /// data.
-    #[arg(long)]
-    mvcc_publication_sample_every: Option<u64>,
-    /// Capture all commit-order stages for the first bounded number of Point puts.
-    /// Requires a bench build, PITR, and a Linux target.
-    #[arg(long, requires = "pitr")]
-    commit_order_trace_limit: Option<u64>,
-    #[arg(long)]
-    vlog: bool,
-    #[arg(long)]
-    profile: bool,
-    /// Enable PITR for wal_concurrent or wal_batch_concurrent, bootstrapping a
-    /// repository next to the database. Without this the harness opens with
-    /// `pitr_repository: None`, so no PITR path - and no segment digest - is
-    /// exercised at all, whatever the build contains.
-    #[arg(long)]
-    pitr: bool,
-    /// PITR format for WAL comparisons (v8 default; v6/v7 compatibility controls).
-    #[arg(long, value_enum, requires = "pitr")]
-    pitr_format: Option<PitrFormatArg>,
-    /// Explicit PITR max segment bytes override (defaults to workload-sized single segment).
-    #[arg(long, requires = "pitr")]
-    pitr_max_segment_bytes: Option<u64>,
-    /// Explicit PITR max unarchived/source-spool bytes override (defaults to 5 × segment × lanes).
-    #[arg(long, requires = "pitr")]
-    pitr_max_unarchived_bytes: Option<u64>,
-    /// Run `wal_async_point` in fixed-window timed steady-state mode using `--warmup-secs` and
-    /// `--measurement-secs`, separating in-window ops from post-deadline drain.
-    #[arg(long)]
-    timed_steady: bool,
-    #[arg(long)]
-    clients: Option<usize>,
-    #[arg(long)]
-    warmup_secs: Option<u64>,
-    #[arg(long)]
-    measurement_secs: Option<u64>,
-    #[arg(long)]
-    operation_mix: Option<String>,
-    #[arg(long)]
-    operation_mix_period: Option<usize>,
-    #[arg(long)]
-    scan_limit: Option<usize>,
-    #[arg(long)]
-    latency_sample_every: Option<usize>,
-    /// Target aggregate offered load (ops/sec) for `wal_concurrent` to avoid coordinated omission.
-    #[arg(long)]
-    offered_rate_ops_per_sec: Option<u64>,
-    #[arg(long)]
-    settle_timeout_secs: Option<u64>,
-    #[arg(long)]
-    transaction_hot_set: Option<usize>,
-    #[arg(long)]
-    transaction_reads: Option<usize>,
-    #[arg(long)]
-    transaction_updates: Option<usize>,
-    #[arg(long)]
-    transaction_retries: Option<usize>,
-    #[arg(long)]
-    prepare_golden: bool,
-    #[arg(long)]
-    golden_path: Option<PathBuf>,
-    #[arg(long)]
-    clone_golden: bool,
-    /// Validate a write-perf JSONL artifact and exit without running workloads.
-    #[arg(long)]
-    validate_json: Option<PathBuf>,
+#[allow(clippy::large_unopt_stack_frames)]
+mod cli_args {
+    use super::*;
+
+    #[derive(Parser, Debug)]
+    #[command(name = "write-perf")]
+    pub(super) struct Args {
+        #[arg(long)]
+        pub(super) bench: Option<String>,
+        #[arg(long, value_enum, default_value_t = Suite::Legacy)]
+        pub(super) suite: Suite,
+        #[arg(long, value_enum, default_value_t = Preset::Default)]
+        pub(super) preset: Preset,
+        #[arg(long)]
+        pub(super) large: bool,
+        #[arg(long, default_value = "/tmp/write-perf")]
+        pub(super) path: PathBuf,
+        #[arg(long)]
+        pub(super) no_cleanup: bool,
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        pub(super) output: OutputFormat,
+        /// Number of entries (the default PITR preset uses 20000).
+        #[arg(long)]
+        pub(super) num: Option<usize>,
+        #[arg(long)]
+        pub(super) reads: Option<usize>,
+        #[arg(long)]
+        pub(super) duration: Option<u64>,
+        #[arg(long)]
+        pub(super) scan_num: Option<usize>,
+        #[arg(long)]
+        pub(super) value_size: Option<usize>,
+        #[arg(long)]
+        pub(super) threads: Option<usize>,
+        #[arg(long)]
+        pub(super) tokio_threads: Option<usize>,
+        #[arg(long)]
+        pub(super) readers: Option<usize>,
+        #[arg(long)]
+        pub(super) seeks: Option<usize>,
+        #[arg(long)]
+        pub(super) seek_nexts: Option<usize>,
+        #[arg(long, default_value_t = 42)]
+        pub(super) seed: u64,
+        #[arg(long)]
+        pub(super) cache_capacity: Option<u64>,
+        #[arg(long)]
+        pub(super) target_sst_size: Option<usize>,
+        #[arg(long)]
+        pub(super) memtable_limit: Option<usize>,
+        #[arg(long)]
+        pub(super) parallel_scan_max_parallelism: Option<usize>,
+        #[arg(long)]
+        pub(super) parallel_scan_batch_rows: Option<usize>,
+        #[arg(long)]
+        pub(super) parallel_scan_batch_bytes: Option<usize>,
+        #[arg(long)]
+        pub(super) parallel_scan_yield_every_rows: Option<usize>,
+        #[arg(long)]
+        pub(super) parallel_scan_channel_capacity: Option<usize>,
+        #[arg(long)]
+        pub(super) wal_batch_size: Option<usize>,
+        /// Number of batch-writer threads for `wal_mixed_point_batch` (remaining threads run point
+        /// puts).
+        #[arg(long)]
+        pub(super) mixed_batch_threads: Option<usize>,
+        /// Block cache admission policy for parallel scan: force, admit, bypass.
+        #[arg(long)]
+        pub(super) parallel_scan_cache_admission: Option<String>,
+        #[arg(long, value_enum, default_value_t = CompactionMode::Leveled)]
+        pub(super) compaction: CompactionMode,
+        #[arg(long, conflicts_with = "no_wal")]
+        pub(super) wal: bool,
+        #[arg(long, conflicts_with = "wal")]
+        pub(super) no_wal: bool,
+        /// Select the WAL scheduler for WAL comparisons (parallel by default; v6 PITR uses
+        /// Leader).
+        #[arg(long, value_enum)]
+        pub(super) wal_io_mode: Option<WalIoModeArg>,
+        /// Fail fast if the active PITR V8 DATA backend does not match this expectation.
+        #[arg(long, value_enum, requires = "pitr")]
+        pub(super) expected_v8_data_backend: Option<V8DataBackendArg>,
+        /// Capture per-sync V8 durability timing without enabling broad profiling.
+        /// Requires a bench build and PITR V8 (the default when `--pitr` is used).
+        #[arg(long, requires = "pitr")]
+        pub(super) wal_sync_diagnostics: bool,
+        /// Capture unified T0-T8 durability-cycle trace and slowest-1% request correlation.
+        #[arg(long, requires = "pitr")]
+        pub(super) wal_durability_cycle_trace: bool,
+        /// Client resume (`T8`) sampling cadence for `--wal-durability-cycle-trace` (default: 16).
+        #[arg(long, requires = "wal_durability_cycle_trace")]
+        pub(super) wal_durability_cycle_client_sample_every: Option<u64>,
+        /// Capture V8 submission, digest, and durable-prefix ordering HOL waits.
+        /// Requires a bench build with PITR V8 Parallel I/O.
+        #[arg(long, requires = "pitr")]
+        pub(super) wal_hol_diagnostics: bool,
+        /// Sample parallel DATA completion handoff for V7/V8, plus V8 prefix/durability stages.
+        /// Requires a bench build with PITR V7 or V8 Parallel I/O.
+        #[arg(long, requires = "pitr")]
+        pub(super) wal_completion_timeline: bool,
+        /// Override the ticket sampling cadence for `--wal-completion-timeline` (default: 128).
+        #[arg(long, requires = "wal_completion_timeline")]
+        pub(super) wal_completion_timeline_sample_every: Option<u64>,
+        /// Sample every Nth completed V8 Parallel durability advance and follower wait.
+        /// Captures phase wall/thread CPU time; requires a bench build with PITR V8 Parallel I/O.
+        #[arg(long, requires = "pitr")]
+        pub(super) wal_v8_durability_sample_every: Option<u64>,
+        /// Sample every Nth V7/V8 Parallel Point producer operation and selected WAL worker
+        /// phases. Emits per-phase wall/thread CPU and reuses V8 durability phase sampling when
+        /// applicable.
+        #[arg(long, requires = "pitr")]
+        pub(super) wal_cpu_attribution_sample_every: Option<u64>,
+        /// Select a single low-overhead monotonic producer/MemTable stage probe
+        /// (requires a bench build and PITR V8 Parallel I/O).
+        #[arg(long, requires = "pitr")]
+        pub(super) producer_stage_probe: Option<String>,
+        /// Sampling interval for `--producer-stage-probe` (defaults to 256 when omitted).
+        #[arg(long, requires = "producer_stage_probe")]
+        pub(super) producer_stage_probe_sample_every: Option<u64>,
+        /// Sample every Nth acquisition of the selected hot WAL/MVCC mutexes.
+        /// Emits lock acquisition/contended estimates, wall wait and hold histograms. Requires a
+        /// bench build and PITR V7/V8 Parallel I/O.
+        #[arg(long, requires = "pitr")]
+        pub(super) mutex_lock_sample_every: Option<u64>,
+        /// Sample every Nth Rust global allocator operation per shard and operation kind (`alloc`,
+        /// `alloc_zeroed`, `dealloc`, `realloc`) with alternating CPU-only and wall-only brackets.
+        /// Requires building `write-perf` with `--features bench-alloc` and selecting a supported
+        /// WAL workload (`wal_concurrent`, `wal_async_point`, `wal_batch_concurrent`,
+        /// `wal_mixed_point_batch`); results are emitted in `--output json` or `--output both`.
+        #[arg(long)]
+        pub(super) alloc_sample_every: Option<u64>,
+        /// Sample every Nth commit timestamp through synchronous MVCC publication.
+        /// Captures publication order, frontier distance, lock wait, spin, and condition-variable
+        /// data.
+        #[arg(long)]
+        pub(super) mvcc_publication_sample_every: Option<u64>,
+        /// Capture all commit-order stages for the first bounded number of Point puts.
+        /// Requires a bench build, PITR, and a Linux target.
+        #[arg(long, requires = "pitr")]
+        pub(super) commit_order_trace_limit: Option<u64>,
+        #[arg(long)]
+        pub(super) vlog: bool,
+        #[arg(long)]
+        pub(super) profile: bool,
+        /// Enable PITR for wal_concurrent or wal_batch_concurrent, bootstrapping a
+        /// repository next to the database. Without this the harness opens with
+        /// `pitr_repository: None`, so no PITR path - and no segment digest - is
+        /// exercised at all, whatever the build contains.
+        #[arg(long)]
+        pub(super) pitr: bool,
+        /// PITR format for WAL comparisons (v8 default; v6/v7 compatibility controls).
+        #[arg(long, value_enum, requires = "pitr")]
+        pub(super) pitr_format: Option<PitrFormatArg>,
+        /// Explicit PITR max segment bytes override (defaults to workload-sized single segment).
+        #[arg(long, requires = "pitr")]
+        pub(super) pitr_max_segment_bytes: Option<u64>,
+        /// Explicit PITR max unarchived/source-spool bytes override (defaults to 5 × segment ×
+        /// lanes).
+        #[arg(long, requires = "pitr")]
+        pub(super) pitr_max_unarchived_bytes: Option<u64>,
+        /// Run `wal_async_point` in fixed-window timed steady-state mode using `--warmup-secs` and
+        /// `--measurement-secs`, separating in-window ops from post-deadline drain.
+        #[arg(long)]
+        pub(super) timed_steady: bool,
+        #[arg(long)]
+        pub(super) clients: Option<usize>,
+        #[arg(long)]
+        pub(super) warmup_secs: Option<u64>,
+        #[arg(long)]
+        pub(super) measurement_secs: Option<u64>,
+        #[arg(long)]
+        pub(super) operation_mix: Option<String>,
+        #[arg(long)]
+        pub(super) operation_mix_period: Option<usize>,
+        #[arg(long)]
+        pub(super) scan_limit: Option<usize>,
+        #[arg(long)]
+        pub(super) latency_sample_every: Option<usize>,
+        /// Target aggregate offered load (ops/sec) for `wal_concurrent` to avoid coordinated
+        /// omission.
+        #[arg(long)]
+        pub(super) offered_rate_ops_per_sec: Option<u64>,
+        #[arg(long)]
+        pub(super) settle_timeout_secs: Option<u64>,
+        #[arg(long)]
+        pub(super) transaction_hot_set: Option<usize>,
+        #[arg(long)]
+        pub(super) transaction_reads: Option<usize>,
+        #[arg(long)]
+        pub(super) transaction_updates: Option<usize>,
+        #[arg(long)]
+        pub(super) transaction_retries: Option<usize>,
+        #[arg(long)]
+        pub(super) prepare_golden: bool,
+        #[arg(long)]
+        pub(super) golden_path: Option<PathBuf>,
+        #[arg(long)]
+        pub(super) clone_golden: bool,
+        /// Validate a write-perf JSONL artifact and exit without running workloads.
+        #[arg(long)]
+        pub(super) validate_json: Option<PathBuf>,
+    }
 }
+use cli_args::Args;
 
 #[derive(Clone, Debug)]
 struct HarnessConfig {
@@ -872,6 +889,8 @@ struct HarnessConfig {
     wal_completion_timeline_sample_every: Option<u64>,
     wal_v8_durability_sample_every: Option<u64>,
     wal_cpu_attribution_sample_every: Option<u64>,
+    producer_stage_probe: Option<String>,
+    producer_stage_probe_sample_every: Option<u64>,
     mutex_lock_sample_every: Option<u64>,
     alloc_sample_every: Option<u64>,
     mvcc_publication_sample_every: Option<u64>,
@@ -1007,6 +1026,8 @@ impl HarnessConfig {
             wal_completion_timeline_sample_every: args.wal_completion_timeline_sample_every,
             wal_v8_durability_sample_every: args.wal_v8_durability_sample_every,
             wal_cpu_attribution_sample_every: args.wal_cpu_attribution_sample_every,
+            producer_stage_probe: args.producer_stage_probe,
+            producer_stage_probe_sample_every: args.producer_stage_probe_sample_every,
             mutex_lock_sample_every: args.mutex_lock_sample_every,
             alloc_sample_every: args.alloc_sample_every,
             mvcc_publication_sample_every: args.mvcc_publication_sample_every,
@@ -1961,6 +1982,9 @@ struct WalPipelineRecord {
     v8_durability_diagnostics: Option<WalV8DurabilityDiagnosticsRunRecord>,
     #[serde(skip_serializing_if = "Option::is_none")]
     wal_cpu_attribution: Option<WalCpuAttributionRunRecord>,
+    #[cfg(feature = "bench")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    producer_stage_probe: Option<kv_engine_wrapper::mem_table::ProducerStageProbeSnapshot>,
     #[serde(skip_serializing_if = "Option::is_none")]
     mvcc_publication_diagnostics: Option<MvccPublicationDiagnosticsRunRecord>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3908,6 +3932,23 @@ impl From<kv_engine_wrapper::mem_table::WalSyncObservation> for WalSyncObservati
 }
 
 #[cfg(feature = "bench")]
+fn configure_producer_stage_probe(engine: &KvEngine, cfg: &HarnessConfig) -> Result<()> {
+    let stage = cfg
+        .producer_stage_probe
+        .as_deref()
+        .map(|name| {
+            kv_engine_wrapper::mem_table::ProducerStageProbe::parse(name).with_context(|| {
+                format!(
+                    "unknown --producer-stage-probe `{name}`; expected one of: {}",
+                    kv_engine_wrapper::mem_table::ProducerStageProbe::ALL_NAMES.join(", ")
+                )
+            })
+        })
+        .transpose()?;
+    engine.set_producer_stage_probe(stage, cfg.producer_stage_probe_sample_every.unwrap_or(256))
+}
+
+#[cfg(feature = "bench")]
 #[allow(clippy::too_many_arguments)]
 fn wal_pipeline_record(
     engine: &KvEngine,
@@ -4180,6 +4221,8 @@ fn wal_pipeline_record(
         completion_handoff_timeline,
         v8_durability_diagnostics,
         wal_cpu_attribution,
+        #[cfg(feature = "bench")]
+        producer_stage_probe: engine.producer_stage_probe_snapshot(),
         mvcc_publication_diagnostics,
         commit_order_trace,
         v8_data_submit_hol_episodes: profile.wal_v8_data_submit_hol_episodes,
@@ -7518,6 +7561,7 @@ fn run_wal_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
     #[cfg(feature = "bench")]
     {
         engine.set_wal_cpu_attribution_sample_every(cfg.wal_cpu_attribution_sample_every)?;
+        configure_producer_stage_probe(&engine, cfg)?;
         let progress_ring_enabled = engine
             .benchmark_wal_io_diagnostics()
             .is_some_and(|diagnostics| diagnostics.progress_ring_enabled);
@@ -7881,6 +7925,7 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
                 .then_some(cfg.wal_completion_timeline_sample_every.unwrap_or(128)),
         )?;
         engine.set_wal_cpu_attribution_sample_every(cfg.wal_cpu_attribution_sample_every)?;
+        configure_producer_stage_probe(&engine, cfg)?;
         let progress_ring_enabled = engine
             .benchmark_wal_io_diagnostics()
             .is_some_and(|diagnostics| diagnostics.progress_ring_enabled);
@@ -8403,6 +8448,7 @@ fn run_wal_batch_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>
                 .then_some(cfg.wal_completion_timeline_sample_every.unwrap_or(128)),
         )?;
         engine.set_wal_cpu_attribution_sample_every(cfg.wal_cpu_attribution_sample_every)?;
+        configure_producer_stage_probe(&engine, cfg)?;
         let progress_ring_enabled = engine
             .benchmark_wal_io_diagnostics()
             .is_some_and(|diagnostics| diagnostics.progress_ring_enabled);
@@ -8715,6 +8761,7 @@ fn run_wal_mixed_point_batch(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement
                 .then_some(cfg.wal_completion_timeline_sample_every.unwrap_or(128)),
         )?;
         engine.set_wal_cpu_attribution_sample_every(cfg.wal_cpu_attribution_sample_every)?;
+        configure_producer_stage_probe(&engine, cfg)?;
         let progress_ring_enabled = engine
             .benchmark_wal_io_diagnostics()
             .is_some_and(|diagnostics| diagnostics.progress_ring_enabled);
@@ -13765,6 +13812,37 @@ fn validate_config(cfg: &HarnessConfig) -> Result<()> {
             "--wal-cpu-attribution-sample-every requires PITR V7/V8 Parallel I/O"
         );
     }
+    if cfg.producer_stage_probe_sample_every.is_some() {
+        anyhow::ensure!(
+            cfg.producer_stage_probe.is_some(),
+            "--producer-stage-probe-sample-every requires --producer-stage-probe"
+        );
+    }
+    if let Some(stage_name) = cfg.producer_stage_probe.as_deref() {
+        anyhow::ensure!(
+            cfg!(feature = "bench"),
+            "--producer-stage-probe requires a bench build"
+        );
+        let sample_every = cfg.producer_stage_probe_sample_every.unwrap_or(256);
+        anyhow::ensure!(
+            sample_every > 0,
+            "--producer-stage-probe-sample-every must be greater than zero"
+        );
+        anyhow::ensure!(
+            cfg.pitr
+                && cfg.pitr_format.unwrap_or(PitrFormatArg::V8) == PitrFormatArg::V8
+                && cfg.wal_io_mode == WalIoModeArg::Parallel,
+            "--producer-stage-probe requires PITR V8 Parallel I/O"
+        );
+        #[cfg(feature = "bench")]
+        anyhow::ensure!(
+            kv_engine_wrapper::mem_table::ProducerStageProbe::parse(stage_name).is_some(),
+            "unknown --producer-stage-probe `{stage_name}`; expected one of: {}",
+            kv_engine_wrapper::mem_table::ProducerStageProbe::ALL_NAMES.join(", ")
+        );
+        #[cfg(not(feature = "bench"))]
+        let _ = stage_name;
+    }
     if let Some(sample_every) = cfg.mutex_lock_sample_every {
         anyhow::ensure!(
             sample_every > 0,
@@ -13883,6 +13961,18 @@ fn validate_run_mode(cfg: &HarnessConfig, bench_arg: Option<&str>) -> Result<()>
             anyhow::ensure!(
                 cfg.pitr_format.unwrap_or(PitrFormatArg::V8) == PitrFormatArg::V8,
                 "--wal-cpu-attribution-sample-every with --bench wal_async_point requires PITR V8"
+            );
+        }
+    }
+    if let Some(stage_name) = cfg.producer_stage_probe.as_deref() {
+        anyhow::ensure!(
+            matches!(bench_arg, Some("wal_concurrent" | "wal_async_point")),
+            "--producer-stage-probe requires --bench wal_concurrent or wal_async_point"
+        );
+        if stage_name == "mvcc_publish_commit_ts" {
+            anyhow::ensure!(
+                bench_arg == Some("wal_async_point"),
+                "--producer-stage-probe mvcc_publish_commit_ts requires --bench wal_async_point"
             );
         }
     }
@@ -14631,6 +14721,130 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("requires --bench wal_concurrent or wal_async_point")
+        );
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn producer_stage_probe_cli_validation() {
+        let valid = HarnessConfig::from_args(
+            Args::try_parse_from([
+                "write-perf",
+                "--bench",
+                "wal_async_point",
+                "--pitr",
+                "--pitr-format",
+                "v8",
+                "--wal-io-mode",
+                "parallel",
+                "--producer-stage-probe",
+                "frame_finish_total",
+                "--producer-stage-probe-sample-every",
+                "64",
+            ])
+            .expect("parse producer stage probe options"),
+        );
+        validate_config(&valid).expect("valid producer stage probe config");
+        validate_run_mode(&valid, Some("wal_async_point")).expect("valid async point run mode");
+        validate_run_mode(&valid, Some("wal_concurrent")).expect("valid sync point run mode");
+        assert!(
+            validate_run_mode(&valid, Some("wal_batch_concurrent"))
+                .unwrap_err()
+                .to_string()
+                .contains("requires --bench wal_concurrent or wal_async_point")
+        );
+
+        let async_only = HarnessConfig::from_args(
+            Args::try_parse_from([
+                "write-perf",
+                "--bench",
+                "wal_async_point",
+                "--pitr",
+                "--pitr-format",
+                "v8",
+                "--wal-io-mode",
+                "parallel",
+                "--producer-stage-probe",
+                "mvcc_publish_commit_ts",
+            ])
+            .expect("parse mvcc_publish_commit_ts probe options"),
+        );
+        validate_config(&async_only).expect("valid mvcc_publish_commit_ts config");
+        validate_run_mode(&async_only, Some("wal_async_point"))
+            .expect("valid async point run mode");
+        assert!(
+            validate_run_mode(&async_only, Some("wal_concurrent"))
+                .unwrap_err()
+                .to_string()
+                .contains("mvcc_publish_commit_ts requires --bench wal_async_point")
+        );
+
+        let unknown = HarnessConfig::from_args(
+            Args::try_parse_from([
+                "write-perf",
+                "--bench",
+                "wal_async_point",
+                "--pitr",
+                "--pitr-format",
+                "v8",
+                "--wal-io-mode",
+                "parallel",
+                "--producer-stage-probe",
+                "nonexistent_stage",
+            ])
+            .expect("parse unknown stage"),
+        );
+        assert!(
+            validate_config(&unknown)
+                .unwrap_err()
+                .to_string()
+                .contains("unknown --producer-stage-probe")
+        );
+
+        let zero_every = HarnessConfig::from_args(
+            Args::try_parse_from([
+                "write-perf",
+                "--bench",
+                "wal_async_point",
+                "--pitr",
+                "--pitr-format",
+                "v8",
+                "--wal-io-mode",
+                "parallel",
+                "--producer-stage-probe",
+                "memtable_skiplist_insert",
+                "--producer-stage-probe-sample-every",
+                "0",
+            ])
+            .expect("parse zero sample interval"),
+        );
+        assert!(
+            validate_config(&zero_every)
+                .unwrap_err()
+                .to_string()
+                .contains("must be greater than zero")
+        );
+
+        let v7 = HarnessConfig::from_args(
+            Args::try_parse_from([
+                "write-perf",
+                "--bench",
+                "wal_async_point",
+                "--pitr",
+                "--pitr-format",
+                "v7",
+                "--wal-io-mode",
+                "parallel",
+                "--producer-stage-probe",
+                "memtable_skiplist_insert",
+            ])
+            .expect("parse v7 stage probe"),
+        );
+        assert!(
+            validate_config(&v7)
+                .unwrap_err()
+                .to_string()
+                .contains("requires PITR V8 Parallel I/O")
         );
     }
 
@@ -16269,6 +16483,8 @@ mod tests {
             wal_completion_timeline_sample_every: None,
             wal_v8_durability_sample_every: None,
             wal_cpu_attribution_sample_every: None,
+            producer_stage_probe: None,
+            producer_stage_probe_sample_every: None,
             mutex_lock_sample_every: None,
             alloc_sample_every: None,
             mvcc_publication_sample_every: None,
@@ -19223,6 +19439,8 @@ mod tests {
             wal_completion_timeline_sample_every: None,
             wal_v8_durability_sample_every: None,
             wal_cpu_attribution_sample_every: None,
+            producer_stage_probe: None,
+            producer_stage_probe_sample_every: None,
             mutex_lock_sample_every: None,
             alloc_sample_every: None,
             mvcc_publication_sample_every: None,

@@ -2910,6 +2910,15 @@ impl Wal {
         {
             profile.validate_v8_progress_ring_compatibility()?;
         }
+        #[cfg(feature = "bench")]
+        if let Some(multi) = &self.v8_multi_lane {
+            for lane_id in 0..multi.lane_count() {
+                if multi.lane(lane_id)?.progress_ring_enabled() {
+                    profile.validate_v8_progress_ring_compatibility()?;
+                    break;
+                }
+            }
+        }
 
         if let Some(runtime) = &self.parallel_runtime {
             runtime.set_write_profile(Arc::clone(&profile));
@@ -2926,6 +2935,15 @@ impl Wal {
         #[cfg(feature = "bench")]
         if let Some(writer) = &self.v8_parallel {
             writer.set_write_profile(Arc::clone(&profile))?;
+        }
+
+        #[cfg(feature = "bench")]
+        if let Some(multi) = &self.v8_multi_lane {
+            for lane_id in 0..multi.lane_count() {
+                multi
+                    .lane(lane_id)?
+                    .set_write_profile(Arc::clone(&profile))?;
+            }
         }
 
         Ok(())

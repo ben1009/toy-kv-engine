@@ -13131,6 +13131,33 @@ impl KvEngine {
     }
 
     #[cfg(feature = "bench")]
+    /// Configures a single-stage low-overhead monotonic producer/MemTable probe.
+    pub fn set_producer_stage_probe(
+        &self,
+        stage: Option<crate::mem_table::ProducerStageProbe>,
+        sample_every: u64,
+    ) -> Result<()> {
+        ensure!(
+            stage.is_none() || sample_every > 0,
+            "producer stage probe sample interval must be greater than zero"
+        );
+        let _active_memtable = self.inner.active_memtable_lock.read();
+        self.inner
+            .write_profile
+            .set_producer_stage_probe(stage, sample_every);
+
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    /// Snapshot of samples captured by the active [`ProducerStageProbe`], if any.
+    pub fn producer_stage_probe_snapshot(
+        &self,
+    ) -> Option<crate::mem_table::ProducerStageProbeSnapshot> {
+        self.inner.write_profile.producer_stage_probe_snapshot()
+    }
+
+    #[cfg(feature = "bench")]
     /// Samples captured by the opt-in V8 Parallel durability phase diagnostics.
     pub fn wal_v8_durability_phase_observations(
         &self,
@@ -57961,6 +57988,77 @@ mod tests {
         let _ = rt.block_on(async {
             tokio::time::timeout(std::time::Duration::from_secs(5), engine.close_async()).await
         });
+
+        Ok(())
+    }
+
+    #[cfg(all(feature = "bench", target_os = "linux"))]
+    #[test]
+    fn producer_stage_probe_records_frame_finish_and_memtable_stages_for_single_and_multi_lane_async()
+    -> anyhow::Result<()> {
+        use crate::mem_table::ProducerStageProbe;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+
+        for lane_count in [1_u8, 2_u8] {
+            let dir = tempdir()?;
+            let db = dir.path().join("db");
+            let repo = dir.path().join("repo");
+            let opts = LsmStorageOptions {
+                enable_wal: true,
+                pitr_repository: Some(repo.clone()),
+                pitr_writer_format: crate::PitrWriterFormat::V8,
+                wal_v8_lane_count: usize::from(lane_count),
+                ..LsmStorageOptions::default_for_test()
+            };
+            let engine =
+                match KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel) {
+                    Ok(engine) => engine,
+                    Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                        eprintln!(
+                            "skipping producer_stage_probe test (io_uring unavailable): {error:#}"
+                        );
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error),
+                };
+            engine.enable_pitr(crate::pitr::api::PitrOptions {
+                repository: repo,
+                config: crate::pitr::api::PersistedPitrConfig {
+                    archive_interval: std::time::Duration::from_secs(3600),
+                    max_segment_bytes: 4 * 1024 * 1024,
+                    max_unarchived_bytes: 16 * 1024 * 1024 * u64::from(lane_count),
+                    max_source_spool_bytes: 32 * 1024 * 1024 * u64::from(lane_count),
+                },
+                runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+            })?;
+
+            for (idx, stage_name) in ProducerStageProbe::ALL_NAMES.iter().enumerate() {
+                let stage = ProducerStageProbe::parse(stage_name).expect("valid stage");
+                engine.set_producer_stage_probe(Some(stage), 1)?;
+                let key = format!("probe-l{lane_count}-s{idx}");
+                rt.block_on(engine.put_async(key.as_bytes(), &[b'p'; 128]))?;
+                let snap = engine
+                    .producer_stage_probe_snapshot()
+                    .expect("probe snapshot");
+                assert_eq!(snap.stage, *stage_name, "L={lane_count}");
+                assert_eq!(snap.sample_every, 1, "L={lane_count}");
+                assert_eq!(snap.dropped_samples, 0, "L={lane_count} stage={stage_name}");
+                assert!(
+                    snap.operations_seen >= 1 && snap.selected_samples >= 1,
+                    "L={lane_count} stage={stage_name} expected at least one sample, got {snap:?}"
+                );
+                assert_eq!(
+                    snap.samples_ns.len() as u64,
+                    snap.selected_samples,
+                    "L={lane_count} stage={stage_name}"
+                );
+            }
+
+            engine.close()?;
+        }
 
         Ok(())
     }
