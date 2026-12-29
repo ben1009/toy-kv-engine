@@ -1,0 +1,483 @@
+diff --git a/kv-engine/src/bin/write-perf.rs b/kv-engine/src/bin/write-perf.rs
+index 8ce5170b12f3e23179fcdf3b97dc060776d4ca63..56f398a14fa74f89197dd4d0ba7ad1abae55360a 100644
+--- a/kv-engine/src/bin/write-perf.rs
++++ b/kv-engine/src/bin/write-perf.rs
+@@ -799,6 +799,9 @@ mod cli_args {
+         /// lanes).
+         #[arg(long, requires = "pitr")]
+         pub(super) pitr_max_unarchived_bytes: Option<u64>,
++        /// Comma-separated per-lane directories for multi-lane V8 WAL placement.
++        #[arg(long, value_delimiter = ',', requires = "pitr")]
++        pub(super) wal_v8_lane_dirs: Vec<PathBuf>,
+         /// Run `wal_async_point` in fixed-window timed steady-state mode using `--warmup-secs` and
+         /// `--measurement-secs`, separating in-window ops from post-deadline drain.
+         #[arg(long)]
+@@ -901,6 +904,7 @@ struct HarnessConfig {
+     pitr_format: Option<PitrFormatArg>,
+     pitr_max_segment_bytes: Option<u64>,
+     pitr_max_unarchived_bytes: Option<u64>,
++    wal_v8_lane_dirs: Vec<PathBuf>,
+     timed_steady: bool,
+     clients: usize,
+     warmup_secs: u64,
+@@ -1038,6 +1042,7 @@ impl HarnessConfig {
+             pitr_format: args.pitr_format,
+             pitr_max_segment_bytes: args.pitr_max_segment_bytes,
+             pitr_max_unarchived_bytes: args.pitr_max_unarchived_bytes,
++            wal_v8_lane_dirs: args.wal_v8_lane_dirs,
+             timed_steady: args.timed_steady,
+             clients: args.clients.unwrap_or(clients),
+             warmup_secs: args.warmup_secs.unwrap_or(warmup_secs),
+@@ -1130,6 +1135,7 @@ impl HarnessConfig {
+             block_cache_capacity: self.cache_capacity,
+             enable_cache_backfill: true,
+             prefix_bloom: PrefixBloomOptions::default(),
++            wal_v8_lane_dirs: self.wal_v8_lane_dirs.clone(),
+             ..Default::default()
+         }
+     }
+@@ -2055,6 +2061,12 @@ struct WalPipelineRecord {
+     wal_io_start: Option<WalIoDiagnosticsRecord>,
+     #[serde(skip_serializing_if = "Option::is_none")]
+     wal_io_end: Option<WalIoDiagnosticsRecord>,
++    #[cfg(feature = "bench")]
++    #[serde(skip_serializing_if = "Vec::is_empty")]
++    wal_lane_io_start: Vec<WalIoDiagnosticsRecord>,
++    #[cfg(feature = "bench")]
++    #[serde(skip_serializing_if = "Vec::is_empty")]
++    wal_lane_io_end: Vec<WalIoDiagnosticsRecord>,
+     #[serde(skip_serializing_if = "Option::is_none")]
+     wal_io_stable: Option<bool>,
+     #[cfg(feature = "bench")]
+@@ -3958,6 +3970,7 @@ fn wal_pipeline_record(
+     durability_cycle_trace_enabled: bool,
+     wal_run_info: WalRunInfo,
+     wal_io_start: Option<WalIoDiagnosticsRecord>,
++    wal_lane_io_start: Vec<WalIoDiagnosticsRecord>,
+     wal_cpu_attribution_sample_every: Option<u64>,
+ ) -> Result<Option<WalPipelineRecord>> {
+     if !wal_run_info.runtime_counters_available() {
+@@ -3970,6 +3983,11 @@ fn wal_pipeline_record(
+     let wal_io_end = engine
+         .benchmark_wal_io_diagnostics()
+         .map(WalIoDiagnosticsRecord::from);
++    let wal_lane_io_end = engine
++        .benchmark_wal_lane_io_diagnostics()
++        .into_iter()
++        .map(WalIoDiagnosticsRecord::from)
++        .collect::<Vec<_>>();
+     let wal_io_stable = wal_io_start
+         .as_ref()
+         .zip(wal_io_end.as_ref())
+@@ -4299,6 +4317,8 @@ fn wal_pipeline_record(
+         ),
+         wal_io_start,
+         wal_io_end,
++        wal_lane_io_start,
++        wal_lane_io_end,
+         wal_io_stable,
+         native_preparation_wait_ns: {
+             if profile.direct_tokio_point_count > 0 {
+@@ -7578,6 +7598,12 @@ fn run_wal_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+     let wal_io_start = engine
+         .benchmark_wal_io_diagnostics()
+         .map(WalIoDiagnosticsRecord::from);
++    #[cfg(feature = "bench")]
++    let wal_lane_io_start = engine
++        .benchmark_wal_lane_io_diagnostics()
++        .into_iter()
++        .map(WalIoDiagnosticsRecord::from)
++        .collect::<Vec<_>>();
+     #[cfg(all(feature = "bench", target_os = "linux"))]
+     let affinity_writer_placements = Arc::new(Mutex::new(Vec::new()));
+     #[cfg(all(feature = "bench", target_os = "linux"))]
+@@ -7789,6 +7815,7 @@ fn run_wal_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+         cfg.wal_durability_cycle_trace,
+         wal_run_info,
+         wal_io_start,
++        wal_lane_io_start,
+         cfg.wal_cpu_attribution_sample_every,
+     )?;
+     #[cfg(not(feature = "bench"))]
+@@ -7940,6 +7967,12 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+     let wal_io_start = engine
+         .benchmark_wal_io_diagnostics()
+         .map(WalIoDiagnosticsRecord::from);
++    #[cfg(feature = "bench")]
++    let wal_lane_io_start = engine
++        .benchmark_wal_lane_io_diagnostics()
++        .into_iter()
++        .map(WalIoDiagnosticsRecord::from)
++        .collect::<Vec<_>>();
+ 
+     let value = vec![b'x'; cfg.value_size];
+     let num_keys = cfg.num;
+@@ -8085,11 +8118,18 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+             }
+             // Prepare diagnostics and baseline while writers are still in Warmup.
+             #[cfg(feature = "bench")]
+-            let wal_io_start = {
++            let (wal_io_start, wal_lane_io_start) = {
+                 engine.reset_write_profile_measurements();
+-                engine
+-                    .benchmark_wal_io_diagnostics()
+-                    .map(WalIoDiagnosticsRecord::from)
++                (
++                    engine
++                        .benchmark_wal_io_diagnostics()
++                        .map(WalIoDiagnosticsRecord::from),
++                    engine
++                        .benchmark_wal_lane_io_diagnostics()
++                        .into_iter()
++                        .map(WalIoDiagnosticsRecord::from)
++                        .collect::<Vec<_>>(),
++                )
+             };
+             baseline = collect_counters(&engine)?;
+             cpu_start = process_cpu_times();
+@@ -8147,6 +8187,7 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+                     cfg.wal_durability_cycle_trace,
+                     wal_run_info,
+                     wal_io_start,
++                    wal_lane_io_start,
+                     cfg.wal_cpu_attribution_sample_every,
+                 )?;
+                 if let Some(pipeline) = wp.as_mut() {
+@@ -8267,6 +8308,7 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+                 cfg.wal_durability_cycle_trace,
+                 wal_run_info,
+                 wal_io_start,
++                wal_lane_io_start,
+                 cfg.wal_cpu_attribution_sample_every,
+             )?;
+             if let Some(pipeline) = wp.as_mut() {
+@@ -8463,6 +8505,12 @@ fn run_wal_batch_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>
+     let wal_io_start = engine
+         .benchmark_wal_io_diagnostics()
+         .map(WalIoDiagnosticsRecord::from);
++    #[cfg(feature = "bench")]
++    let wal_lane_io_start = engine
++        .benchmark_wal_lane_io_diagnostics()
++        .into_iter()
++        .map(WalIoDiagnosticsRecord::from)
++        .collect::<Vec<_>>();
+     let value = vec![b'x'; cfg.value_size];
+     let num_keys = cfg.num;
+     let writer_threads = cfg.threads;
+@@ -8582,6 +8630,7 @@ fn run_wal_batch_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>
+         cfg.wal_durability_cycle_trace,
+         wal_run_info,
+         wal_io_start,
++        wal_lane_io_start,
+         cfg.wal_cpu_attribution_sample_every,
+     )?;
+     #[cfg(not(feature = "bench"))]
+@@ -8776,6 +8825,12 @@ fn run_wal_mixed_point_batch(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement
+     let wal_io_start = engine
+         .benchmark_wal_io_diagnostics()
+         .map(WalIoDiagnosticsRecord::from);
++    #[cfg(feature = "bench")]
++    let wal_lane_io_start = engine
++        .benchmark_wal_lane_io_diagnostics()
++        .into_iter()
++        .map(WalIoDiagnosticsRecord::from)
++        .collect::<Vec<_>>();
+ 
+     let value = vec![b'x'; cfg.value_size];
+     let num_keys = cfg.num;
+@@ -8918,6 +8973,7 @@ fn run_wal_mixed_point_batch(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement
+         cfg.wal_durability_cycle_trace,
+         wal_run_info,
+         wal_io_start,
++        wal_lane_io_start,
+         cfg.wal_cpu_attribution_sample_every,
+     )?;
+     #[cfg(not(feature = "bench"))]
+@@ -16475,6 +16531,7 @@ mod tests {
+             wal_io_mode: WalIoModeArg::Leader,
+             wal_io_mode_explicit: false,
+             expected_v8_data_backend: None,
++            wal_v8_lane_dirs: Vec::new(),
+             wal_sync_diagnostics: false,
+             wal_durability_cycle_trace: false,
+             wal_durability_cycle_client_sample_every: 16,
+@@ -16531,6 +16588,10 @@ mod tests {
+                     v8_data_write_call_ns: 0,
+                     sync_coalesce_wait_calls: 3,
+                     sync_coalesce_wait_ns: 9000,
++                    #[cfg(feature = "bench")]
++                    wal_lane_io_start: Vec::new(),
++                    #[cfg(feature = "bench")]
++                    wal_lane_io_end: Vec::new(),
+                     wal_io_start: cfg!(feature = "bench").then_some(WalIoDiagnosticsRecord {
+                         data: WalIoHandleRecord {
+                             o_direct: Some(true),
+@@ -19431,6 +19492,7 @@ mod tests {
+             wal_io_mode: WalIoModeArg::Leader,
+             wal_io_mode_explicit: false,
+             expected_v8_data_backend: None,
++            wal_v8_lane_dirs: Vec::new(),
+             wal_sync_diagnostics: false,
+             wal_durability_cycle_trace: false,
+             wal_durability_cycle_client_sample_every: 16,
+diff --git a/kv-engine/src/lsm_storage.rs b/kv-engine/src/lsm_storage.rs
+index aefdb4e8601211254904dcfb269276b816dc29ca..645c2328c4ab761a159538fbe5f7b77897630a46 100644
+--- a/kv-engine/src/lsm_storage.rs
++++ b/kv-engine/src/lsm_storage.rs
+@@ -13274,6 +13274,19 @@ impl KvEngine {
+             .benchmark_wal_io_diagnostics()
+     }
+ 
++    /// Per-lane I/O flags, inode identity, and worker diagnostics for active V8 WAL handles.
++    #[cfg(feature = "bench")]
++    #[doc(hidden)]
++    pub fn benchmark_wal_lane_io_diagnostics(&self) -> Vec<crate::wal::WalIoDiagnostics> {
++        let _active_memtable = self.inner.active_memtable_lock.read();
++
++        self.inner
++            .state
++            .load()
++            .memtable
++            .benchmark_wal_lane_io_diagnostics()
++    }
++
+     /// Per-call durability progress captured during the last profiled workload.
+     #[cfg(feature = "bench")]
+     pub fn write_profile_sync_observations(&self) -> Vec<crate::mem_table::WalSyncObservation> {
+diff --git a/kv-engine/src/mem_table.rs b/kv-engine/src/mem_table.rs
+index cb78f185a5b2c9bfa1d52a480714f4e2fbd8d3eb..4445429902912257e2ceb78fc13f5bd2e65182e4 100644
+--- a/kv-engine/src/mem_table.rs
++++ b/kv-engine/src/mem_table.rs
+@@ -7508,6 +7508,14 @@ impl MemTable {
+         self.wal.as_ref().and_then(Wal::benchmark_io_diagnostics)
+     }
+ 
++    #[cfg(feature = "bench")]
++    pub(crate) fn benchmark_wal_lane_io_diagnostics(&self) -> Vec<crate::wal::WalIoDiagnostics> {
++        self.wal
++            .as_ref()
++            .map(Wal::benchmark_lane_io_diagnostics)
++            .unwrap_or_default()
++    }
++
+     #[cfg(test)]
+     pub(crate) fn set_v8_point_buffer_preallocation_for_test(&self, enabled: bool) -> Result<()> {
+         self.wal
+diff --git a/kv-engine/src/wal.rs b/kv-engine/src/wal.rs
+index dd822506f57bf223b22e9505b9bdda8d457a7861..c7876a28b40a6895d72c9b37d49e3cbf0ae346bd 100644
+--- a/kv-engine/src/wal.rs
++++ b/kv-engine/src/wal.rs
+@@ -2961,6 +2961,14 @@ impl Wal {
+             })
+     }
+ 
++    #[cfg(feature = "bench")]
++    pub(crate) fn benchmark_lane_io_diagnostics(&self) -> Vec<WalIoDiagnostics> {
++        if let Some(multi) = &self.v8_multi_lane {
++            return multi.benchmark_lane_io_diagnostics();
++        }
++        self.benchmark_io_diagnostics().into_iter().collect()
++    }
++
+     #[cfg(feature = "bench")]
+     #[doc(hidden)]
+     pub(crate) fn benchmark_adaptive_solo_state(&self) -> Option<(bool, bool)> {
+diff --git a/kv-engine/src/wal/v8/leader.rs b/kv-engine/src/wal/v8/leader.rs
+index 162dc148895e877d884500a98b698d8f50d8f54a..018902240ff7540586bef06443bc85279f96baa8 100644
+--- a/kv-engine/src/wal/v8/leader.rs
++++ b/kv-engine/src/wal/v8/leader.rs
+@@ -1417,6 +1417,21 @@ impl WalV8CoalesceTargetPolicy {
+                 );
+                 Ok(Some(Self::PointOnly(8)))
+             }
++            other if other.starts_with("point-target") => {
++                let raw = &other["point-target".len()..];
++                let target = raw.parse::<usize>().with_context(|| {
++                    format!("invalid TOYKV_WAL_V8_COALESCING {other:?}; expected `dynamic` or `point-target<1..=64>`")
++                })?;
++                ensure!(
++                    (1..=64).contains(&target),
++                    "invalid TOYKV_WAL_V8_COALESCING {other:?}; expected target in 1..=64"
++                );
++                ensure!(
++                    progress_mode == WalV8ProgressMode::Cursor && direct_completion_enabled,
++                    "TOYKV_WAL_V8_COALESCING={other} requires Cursor progress mode and direct completion"
++                );
++                Ok(Some(Self::PointOnly(target)))
++            }
+             _ => anyhow::bail!(
+                 "invalid TOYKV_WAL_V8_COALESCING {value:?}; expected `dynamic` or `point-target8`"
+             ),
+@@ -2415,6 +2430,10 @@ pub(crate) enum WalV8WorkerCoalesceMode {
+     Fixed50Us,
+     #[cfg(feature = "bench")]
+     Fixed100Us,
++    FixedUs {
++        us: u64,
++        unconditional: bool,
++    },
+ }
+ 
+ impl WalV8WorkerCoalesceMode {
+@@ -2468,6 +2487,7 @@ impl WalV8WorkerCoalesceMode {
+             Self::Fixed50Us => Duration::from_micros(50),
+             #[cfg(feature = "bench")]
+             Self::Fixed100Us => Duration::from_micros(100),
++            Self::FixedUs { us, .. } => Duration::from_micros(us),
+         }
+     }
+ 
+@@ -2482,6 +2502,7 @@ impl WalV8WorkerCoalesceMode {
+             Self::Fixed25Us => "25us",
+             Self::Fixed50Us => "50us",
+             Self::Fixed100Us => "100us",
++            Self::FixedUs { .. } => "fixed_us",
+         }
+     }
+ }
+@@ -3036,6 +3057,27 @@ fn resolve_durability_settings_from_values(
+     } else {
+         base.worker_coalesce_mode
+     };
++    let worker_coalesce_mode = if let Some(raw_us) =
++        std::env::var_os("TOYKV_WAL_V8_WORKER_COALESCE_US")
++    {
++        let text = raw_us
++            .to_str()
++            .context("TOYKV_WAL_V8_WORKER_COALESCE_US must be valid UTF-8")?;
++        let us = text
++            .parse::<u64>()
++            .context("invalid TOYKV_WAL_V8_WORKER_COALESCE_US")?;
++        ensure!(
++            us <= 1_000,
++            "TOYKV_WAL_V8_WORKER_COALESCE_US must be in 0..=1000, got {us}"
++        );
++        let unconditional = match std::env::var_os("TOYKV_WAL_V8_WORKER_COALESCE_UNCONDITIONAL") {
++            Some(v) => matches!(v.to_str(), Some("1" | "true" | "TRUE")),
++            None => false,
++        };
++        WalV8WorkerCoalesceMode::FixedUs { us, unconditional }
++    } else {
++        worker_coalesce_mode
++    };
+     #[cfg(feature = "bench")]
+     let worker_coordinator_retry_us =
+         if std::env::var_os(WAL_V8_WORKER_COORDINATOR_RETRY_US_ENV).is_some() {
+@@ -12899,9 +12941,16 @@ impl WalV8DurabilityStateMachine {
+                 WalV8CoalesceTargetPolicy::Always(target) => ready_len >= target,
+                 WalV8CoalesceTargetPolicy::PointOnly(target) => !has_batch && ready_len >= target,
+             };
++            let unconditional = matches!(
++                worker_coalesce_mode,
++                WalV8WorkerCoalesceMode::FixedUs {
++                    unconditional: true,
++                    ..
++                }
++            );
+             if now < deadline
+                 && !target_reached
+-                && has_more_admitted
++                && (unconditional || has_more_admitted)
+                 && (!inflight_aware || inflight_data_sqes > 0)
+             {
+                 return Ok(DurabilityNextOp::None);
+@@ -12947,9 +12996,16 @@ impl WalV8DurabilityStateMachine {
+                 WalV8CoalesceTargetPolicy::PointOnly(target) => !has_batch && ready_len >= target,
+             };
+             let coalesce_budget = worker_coalesce_mode.budget(last_sync_latency, has_batch);
++            let unconditional = matches!(
++                worker_coalesce_mode,
++                WalV8WorkerCoalesceMode::FixedUs {
++                    unconditional: true,
++                    ..
++                }
++            );
+             let should_coalesce = !coalesce_budget.is_zero()
+                 && !target_reached
+-                && has_more_admitted
++                && (unconditional || has_more_admitted)
+                 && (!inflight_aware || inflight_data_sqes > 0);
+             if should_coalesce {
+                 self.enter_coalescing(now + coalesce_budget)?;
+diff --git a/kv-engine/src/wal/v8/multi_lane.rs b/kv-engine/src/wal/v8/multi_lane.rs
+index af591bcccb88d35135290f363ac0af81c469a265..c6d5f46d9be404f65e0db4699b8d73de0a940f60 100644
+--- a/kv-engine/src/wal/v8/multi_lane.rs
++++ b/kv-engine/src/wal/v8/multi_lane.rs
+@@ -615,6 +615,14 @@ impl MultiLaneV8Wal {
+         Ok(())
+     }
+ 
++    #[cfg(feature = "bench")]
++    pub(crate) fn benchmark_lane_io_diagnostics(&self) -> Vec<crate::wal::WalIoDiagnostics> {
++        self.lanes
++            .iter()
++            .map(|slot| slot.owner.io_diagnostics())
++            .collect()
++    }
++
+     fn slot(&self, lane_id: u8) -> Result<&LaneSlot> {
+         self.lanes
+             .get(usize::from(lane_id))
+diff --git a/kv-engine/src/wal/worker_cpu.rs b/kv-engine/src/wal/worker_cpu.rs
+index 56537aefa646f57a7f0bfc45292eea8f40b1d5cb..bb73ceb24f743aef2dcd0de0e560a6a25ae3bd4e 100644
+--- a/kv-engine/src/wal/worker_cpu.rs
++++ b/kv-engine/src/wal/worker_cpu.rs
+@@ -25,6 +25,7 @@ pub struct Work {
+     pub buffer_recycles: u64,
+     pub wakeups: u64,
+     pub empty_cq_polls: u64,
++    pub empty_work_loops: u64,
+     pub sampler_clock_reads: u64,
+     pub auxiliary_clock_reads: u64,
+ }
+@@ -113,11 +114,24 @@ impl Snapshot {
+ pub(crate) type Sink = Arc<Mutex<Option<Snapshot>>>;
+ type Select = fn(&mut Stages) -> &mut Stage;
+ 
++fn work_progress_tuple(work: &Work) -> (u64, u64, u64, u64, u64, u64, u64) {
++    (
++        work.incoming_tickets,
++        work.placed_tickets,
++        work.groups_built,
++        work.data_sqes,
++        work.cqes,
++        work.durability_groups,
++        work.retired_tickets,
++    )
++}
++
+ struct Sample {
+     start: u64,
+     last: u64,
+     stage: Select,
+     total: Snapshot,
++    start_work: (u64, u64, u64, u64, u64, u64, u64),
+     valid: bool,
+ }
+ 
+@@ -139,6 +153,9 @@ impl Sample {
+         }
+         self.total.cpu_ns += now - self.start;
+         self.total.work.sampled_loops += 1;
++        if work_progress_tuple(&self.total.work) == self.start_work {
++            self.total.work.empty_work_loops += 1;
++        }
+         Some(self.total)
+     }
+ }
+@@ -283,6 +300,7 @@ impl Sampler {
+             start,
+             last: start,
+             stage: |s| &mut s.other,
++            start_work: work_progress_tuple(&total.work),
+             total,
+             valid: start != 0,
+         }));
+@@ -333,6 +351,7 @@ mod tests {
+             start: 10,
+             last: 10,
+             stage: |s| &mut s.other,
++            start_work: (0, 0, 0, 0, 0, 0, 0),
+             total: Snapshot::default(),
+             valid: true,
+         }
