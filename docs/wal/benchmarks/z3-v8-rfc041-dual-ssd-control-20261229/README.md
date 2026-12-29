@@ -17,9 +17,10 @@ separate single-NVMe SSD saturation from shared-lock contention
 
 ## Executive Summary
 
-**Verdict: software shared-lock contention (`mvcc_sequencer` +
-`WalV7ResourceLedger`) and per-lane batch fragmentation are decisively the
-primary bottleneck at `L=4`, not single-NVMe SSD saturation.**
+**Verdict: the experiment strongly supports the software-side bottleneck
+hypothesis (`mvcc_sequencer` + `WalV7ResourceLedger` contention and per-lane
+batch fragmentation) at `L=4`, though independent per-lane multi-SSD mounts
+remain untested.**
 
 - Even though Dual-SSD RAID0 split write load evenly **50/50** across both NVMe
   devices, dropping per-NVMe busy utilization from **`95.4%–97.5%` →
@@ -29,8 +30,16 @@ primary bottleneck at `L=4`, not single-NVMe SSD saturation.**
   - `C512` Arm `E`: Single `362.0k` vs RAID0 `361.9k` (`-0.02%`).
   - `C1024` Arm `E`: Single `380.9k` vs RAID0 `368.7k` (`-3.21%`).
   - `C2048` Arm `E`: Single `387.0k` vs RAID0 `390.5k` (`+0.88%`).
-- `diag` (`C1024`) mutex contention on Dual-SSD RAID0 matched PR #937's
-  Single-SSD baseline within ~1 pp across every lock and arm:
+- Note that RAID0 shares a single `ext4` filesystem/journal across both NVMe
+  devices and increased `fio` mean `fdatasync` latency by **`+19.5%`**
+  (`42.95 → 51.31 µs`), so storage-side effects cannot be ruled out completely
+  until independent per-lane mounts are tested.
+- `diag` (`C1024`) mutex contention on Dual-SSD RAID0 closely tracked PR #937's
+  Single-SSD baseline: all `L=4` arms (`C..E`) matched within **`≤1.2 pp`**
+  (`mvcc_sequencer` `E`: **`-0.07 pp`**, `resource_ledger_admission` `E`:
+  **`-0.28 pp`**, `resource_ledger_retire` `D`/`E`: **`-1.18 pp` / `+1.18 pp`**),
+  while `mvcc_sequencer` differed by **`-3.57 pp`** in `A` (`29.41%` vs
+  `32.98%`) and **`-1.93 pp`** in `B` (`22.97%` vs `24.90%`).
   - `mvcc_sequencer` (Arm `E`): **`45.32%` (`1,858.5 ms` hold)** vs PR #937
     Single-SSD **`45.39%` (`1,864.0 ms` hold)**.
   - `resource_ledger_admission` (Arm `E`): **`12.19%` (`445.6 ms` wait)** vs
@@ -157,6 +166,21 @@ Full RAID0 diagnostic payloads are in [`diag_summary.json`](diag_summary.json).
 Durable batch sizes (`ops/retire_batch`) also match closely: `A`: `52.8` vs
 `49.2`, `B`: `25.6` vs `24.5`, `C`: `12.5` vs `12.1`, `D`: `10.2` vs `10.2`,
 `E`: `11.8` vs `11.9`.
+
+### Per-Op `mvcc_sequencer` Hold Time (`raid0_diag_c1024`)
+
+| Arm | Ops | Contention | Cumulative Hold (ms) | Hold / Op (µs) |
+| --- | ---: | ---: | ---: | ---: |
+| `A` (`L=1, P=4`) | 505,799 | 29.41% | 1,556.0 | 3.08 |
+| `B` (`L=2, P=4`) | 697,482 | 22.97% | 1,555.5 | 2.23 |
+| `C` (`L=4, W=128, P=4`) | 691,412 | 23.64% | 1,565.0 | 2.26 |
+| `D` (`L=4, W=256, P=4`) | 666,473 | 28.58% | 1,582.8 | 2.37 |
+| `E` (`L=4, W=256, P=6`) | 707,903 | 45.32% | 1,858.5 | 2.63 |
+
+At `2.625 µs/op` (Arm `E`), the serial ceiling implied by the diagnostic
+estimate is `1 / 2.625 µs ≈ 381k TPS`, closely matching the observed
+`380k–390k TPS` plateau. Because diagnostic probes add overhead, treat this as
+strong directional evidence rather than a hard Release upper bound.
 
 ## Recommended Optimization Order
 
