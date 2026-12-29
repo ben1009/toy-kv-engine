@@ -26,9 +26,13 @@ Clean 25-run single-NVMe experiment on `main` commit
 ## Executive Summary
 
 **Scaling `--tokio-threads` produces a sharp inverted-U peaking at `T=10`
-(`407,023 TPS`, `+6.19%` over `T=12`, `4/4` wins, `−12.68%` CPU/op) — proving
-both that `T < 10` is Tokio-CPU-limited and that `T >= 12` regresses from
-contention and oversubscription on this 16-vCPU host.**
+(`407,023 TPS`, `+6.19%` over `T=12`, `4/4` wins, `−12.68%` CPU/op): `T < 10`
+scales strongly with Tokio worker CPU (`+41.17%` TPS from `T=6` to `T=10`),
+while `T >= 12` regresses alongside rising CPU/op, surging involuntary context
+switches, and longer diagnostic `mvcc_sequencer` hold times — consistent with
+host CPU oversubscription, scheduling interference, cache coherency, and/or
+lock contention, which remain hypotheses to isolate via affinity and lock
+experiments.**
 
 1. **`T=6 → T=8 → T=10` scales strongly with Tokio worker CPU:**
    - `T=6 → T=8`: **`+24.26%` TPS** (`288.3k → 358.3k`), Tokio CPU
@@ -56,35 +60,48 @@ contention and oversubscription on this 16-vCPU host.**
      (`1,433.8 MiB/s`, `123,311 IOPS`, `QD 2.782`, `util 92.50%`,
      `await 0.022 ms`) and lowest P50 (`2.436 ms`) / P99 (`3.957 ms`) / P99.9
      (`4.855 ms`).
-3. **Diagnostic `mutex_lock_diagnostics` reveals why `T > 10` reverses (with
-   `diag` instrumentation caveats):**
+3. **Diagnostic `mutex_lock_diagnostics` observations (with instrumentation
+   caveats and corrected lock nesting):**
    - In the 5 `--profile --mutex-lock-sample-every 64` runs (`n=1`,
-     `--features bench`), **`mvcc_sequencer` estimated hold time saturates
-     near `~81–82%` of the 2-second measurement window at `T >= 10`**
+     `--features bench`), `mvcc_sequencer` estimated hold time saturates
+     near `~81–82%` of the 2-second measurement window at `T >= 10`
      (`1,026.3 ms [51.3%] → 1,352.9 ms [67.6%] → 1,619.6 ms [81.0%] →
-     1,636.8 ms [81.8%] → 1,646.1 ms [82.3%]`).
+     1,636.8 ms [81.8%] → 1,646.1 ms [82.3%]`). Because this share is measured
+     under diagnostic instrumentation (`−6–10%` TPS vs `release`), **it cannot
+     be directly extrapolated into an uninstrumented Release serial TPS
+     ceiling.**
    - Per-op `mvcc_sequencer` hold time climbs monotonically across the entire
-     sweep: **`1.887 → 2.032 → 2.221 → 2.350 → 2.442 µs/op` (`+29.41%`)**,
-     with `hold_p50` doubling from `2,048` to `4,096 ns` and `hold_p99`
-     doubling from `8,192` to `16,384 ns` at `T=12/14`.
-   - Crucially, the sum of nested lock holds inside `mvcc_sequencer`
-     (`v8_coordinator_state_admission + resource_ledger_admission +
-     v8_frontier_allocator_admission`) stays nearly flat from `T=10 → T=14`
-     (**`1.368 → 1.387 → 1.390 µs/op`**), while the **outer
-     `mvcc_sequencer` hold grows `+0.221 µs/op`** and `fdatasync_mean_us`
-     climbs `33.62 → 35.38 → 39.80 µs`. Together with the `2.45×–4.24×` surge
-     in `involuntary_ctx_switches` (from `T` active Tokio workers + `2`
+     sweep: **`1.887 → 2.032 → 2.221 → 2.350 → 2.442 µs/op` (`+29.41%`)**.
+     `hold_p50` remains **`2,048 ns` through `T=12`** and doubles to
+     **`4,096 ns` at `T=14`**, while `hold_p99` doubles from **`8,192 ns`
+     (`T=6..10`) to `16,384 ns` starting at `T=12`** (`T=12` and `T=14`).
+   - Verified against `mvcc.rs`, `leader.rs`, and `parallel.rs`:
+     `resource_ledger_admission` (`0.251–0.273 µs/op`) executes **outside**
+     `mvcc_sequencer` (in `prepare_native_point()` before acquiring
+     `write_lock`), and `v8_frontier_allocator_admission` (`0.152–0.182 µs/op`)
+     is nested **inside** `v8_coordinator_state_admission`
+     (`0.792–0.948 µs/op`), not additive with it.
+   - Across `T=10 → T=14`, the nested `v8_coordinator_state_admission` hold
+     grows only **`+35 ns/op`** (`0.913 → 0.948 µs/op`), whereas the outer
+     `mvcc_sequencer` portion outside `v8_coordinator_state_admission`
+     (including waiting on `v8_coordinator_state_admission`,
+     `check_lane_routable`, `SystemTime::now()` / `next_pitr_recorded_at`,
+     `reserve_commit_ts`, and validation/instrumentation) grows **`+186 ns/op`**
+     (`1.308 → 1.494 µs/op`), while `fdatasync_mean_us` climbs
+     `33.62 → 35.38 → 39.80 µs`. Together with the `2.45×–4.24×` surge in
+     `involuntary_ctx_switches` (from `T` active Tokio workers + `2`
      `wal-io-worker` + `io_uring` kernel workers + `2` extent threads + `1`
-     background thread competing for 16 vCPUs), this points to **host CPU
-     oversubscription + lock/spin contention on `mvcc_sequencer`**.
-   - **Next steps:**
-     1. Re-baseline future Z3 `L=2` benchmarks at **`--tokio-threads 10`** (and
-        test `T=9/10/11` in a quick follow-up only if fine-tuning the peak).
-     2. Attack **both** remaining levers on the critical path: frontend CPU
-        reduction (`SkipList::search_position` / `insert_internal`, WAL
-        encoding, `InlineOrDetach`) **and** outer `mvcc_sequencer` hold/contention
-        (plus checking CPU affinity / avoiding oversubscription with `io_uring`
-        kernel workers and `wal-io-worker` threads on 16 vCPUs).
+     background thread competing for 16 vCPUs), **scheduling interference, CPU
+     oversubscription, cache-coherency traffic, and lock/spin contention remain
+     competing hypotheses** not yet separated experimentally.
+   - **Next steps (updated priority):**
+     - Standardize future Z3 `L=2` benchmarks at **`L=2, W_total=1024, P=4, T=10`**.
+     1. Audit and shrink the **`mvcc_sequencer` critical section** (what of
+        the `2.221 µs/op` at `T=10` can move outside the global lock).
+     2. Evaluate **CPU affinity** isolation between `wal-io-worker` and Tokio
+        workers on 16 vCPUs.
+     3. **`SkipList`** insert optimization.
+     4. **WAL encoding** optimization.
 
 ## 1. Release Sweep (`--no-default-features`, 4 Counterbalanced Rounds per Arm)
 
@@ -143,7 +160,16 @@ contention and oversubscription on this 16-vCPU host.**
 | `resource_ledger` | 12 | 18,527 | 5.208% | 2.813 | 8.783 | 0.013 | 128 / 128 / 2,048 | 512 / 1,024 / 1,024 |
 | `resource_ledger` | 14 | 17,676 | 5.818% | 3.916 | 8.904 | 0.013 | 128 / 512 / 16,384 | 512 / 1,024 / 1,024 |
 
-*Nested sum (`v8_coordinator_state_admission + resource_ledger_admission + v8_frontier_allocator_admission`) is `1.210`, `1.271`, `1.368`, `1.387`, and `1.390 µs/op` across `T=6, 8, 10, 12, 14` (`64.1% → 56.9%` of outer `mvcc_sequencer` hold).*
+*Lock nesting (verified from `mvcc.rs`, `leader.rs`, `parallel.rs`):
+`resource_ledger_admission` (`0.251–0.273 µs/op`) executes outside
+`mvcc_sequencer` (in `prepare_native_point()` before `write_lock`), and
+`v8_frontier_allocator_admission` (`0.152–0.182 µs/op`) is nested inside
+`v8_coordinator_state_admission` (`0.792–0.948 µs/op`). Across
+`T=6, 8, 10, 12, 14`, `v8_coordinator_state_admission` accounts for `42.0%`,
+`41.8%`, `41.1%`, `40.3%`, and `38.8%` of outer `mvcc_sequencer` hold, leaving
+`1.095`, `1.183`, `1.308`, `1.403`, and `1.494 µs/op` in the outer
+`mvcc_sequencer` region (including waiting on
+`v8_coordinator_state_admission`).*
 
 ## Host, Builds & Cleanup
 
