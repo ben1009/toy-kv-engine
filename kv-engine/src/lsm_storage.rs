@@ -57750,6 +57750,19 @@ mod tests {
                 observations.iter().all(|o| o.completed),
                 "all samples must be marked completed for L={lane_count}"
             );
+            if lane_count > 1 {
+                assert!(
+                    observations
+                        .iter()
+                        .any(|o| o.lane_admission_wait_wall_ns > 0)
+                );
+            } else {
+                assert!(
+                    observations
+                        .iter()
+                        .all(|o| o.lane_admission_wait_wall_ns == 0)
+                );
+            }
             assert!(
                 observations.iter().any(|o| o.sequencer_hold_wall_ns > 0),
                 "expected non-zero sequencer_hold_wall_ns for L={lane_count}"

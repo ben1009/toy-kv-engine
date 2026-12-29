@@ -197,6 +197,9 @@ impl LaneSelector {
 struct LaneSlot {
     lane_id: u8,
     availability: AtomicU8,
+    admission: parking_lot::Mutex<()>,
+    #[cfg(test)]
+    contended: AtomicUsize,
     owner: Arc<WalV8ParallelOwner>,
 }
 
@@ -266,6 +269,9 @@ impl MultiLaneV8Wal {
 
             slots.push(LaneSlot {
                 lane_id: expected_lane_id,
+                admission: parking_lot::Mutex::new(()),
+                #[cfg(test)]
+                contended: AtomicUsize::new(0),
                 availability: AtomicU8::new(LaneAvailability::Active as u8),
                 owner,
             });
@@ -276,6 +282,35 @@ impl MultiLaneV8Wal {
             lane_count,
             selector: LaneSelector,
         })
+    }
+
+    /// Acquire before the MVCC sequencer. Keep through lane ticket assignment,
+    /// never through frame preparation, durability waits or publication.
+    pub(crate) fn lock_admission(&self, lane_id: u8) -> Result<parking_lot::MutexGuard<'_, ()>> {
+        let slot = self.slot(lane_id)?;
+        #[cfg(test)]
+        if slot.admission.is_locked() {
+            slot.contended.fetch_add(1, Ordering::Release);
+        }
+        Ok(slot.admission.lock())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn admission_contentions(&self, lane_id: u8) -> Result<usize> {
+        Ok(self.slot(lane_id)?.contended.load(Ordering::Acquire))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn admission_locked(&self, lane_id: u8) -> Result<bool> {
+        Ok(self.slot(lane_id)?.admission.is_locked())
+    }
+
+    /// Join reservations that started before the barrier. Callers requiring a
+    /// stable global cut must also exclude new writes via the engine gate.
+    fn drain_admissions(&self) {
+        for slot in &self.lanes {
+            drop(slot.admission.lock());
+        }
     }
 
     pub(crate) fn lane_count(&self) -> u8 {
@@ -332,6 +367,7 @@ impl MultiLaneV8Wal {
         target: LaneAvailability,
     ) -> Result<()> {
         let slot = self.slot(lane_id)?;
+        let _admission = slot.admission.lock();
         slot.availability
             .try_update(Ordering::AcqRel, Ordering::Acquire, |raw| {
                 let current = LaneAvailability::from_u8(raw);
@@ -528,6 +564,7 @@ impl MultiLaneV8Wal {
     }
 
     pub(crate) fn active_boundaries(&self) -> Result<BTreeMap<u8, ActiveBoundary>> {
+        self.drain_admissions();
         let mut boundaries = BTreeMap::new();
         for slot in &self.lanes {
             let (_, active) = slot.owner.active_boundaries()?;
@@ -538,12 +575,14 @@ impl MultiLaneV8Wal {
     }
 
     pub(crate) fn quiesce_extent_preparation(&self) {
+        self.drain_admissions();
         for slot in &self.lanes {
             slot.owner.quiesce_extent_preparation();
         }
     }
 
     pub(crate) fn sync_all(&self) -> Result<()> {
+        self.drain_admissions();
         for slot in &self.lanes {
             slot.owner.sync()?;
         }
@@ -558,6 +597,7 @@ impl MultiLaneV8Wal {
             slot.availability
                 .store(LaneAvailability::Closed as u8, Ordering::Release);
         }
+        self.drain_admissions();
         let mut first_error = None;
         for slot in &self.lanes {
             slot.owner.close_solo_writer();
