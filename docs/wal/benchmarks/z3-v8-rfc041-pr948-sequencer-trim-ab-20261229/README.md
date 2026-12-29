@@ -59,13 +59,21 @@ holding `L=2`, `W_total=1024` (`512/lane`), `P=4`, and `C=1024` fixed across
      (`+0.61%`), `ivctx` `94,112 → 94,478` (`+0.39%`).
 3. **Interpretation & decision:**
    - **Keep PR #948**: it cleanly removes `~0.28–0.33 µs/op` from the outer
-     global `write_lock` critical section with zero regressions and lowers
-     `mvcc_sequencer` contention when the lock is tight (`diag`).
-   - **Why `release` did not lift**: trimming `~300 ns/op` off the outer
-     global lock neither breaks the `~407–409k TPS` (`T=10`) ceiling nor
-     closes the `T=12` gap (`~391k TPS`, `ivctx ~94k` vs `~39k` at `T=10`).
-     Multiple factors remain active in `release` — including shared cache-line
-     traffic in `LsmMvccInner`, cross-lane serialization on `write_lock` +
+     global `write_lock` critical section with no clear performance regression
+     observed and lowers `mvcc_sequencer` contention when the lock is tight
+     (`diag`). Directionally, in `release`, `CPU/op` rose in `6/8` pairs (`3/4`
+     at `T=10`, `+0.84%`; `3/4` at `T=12`, `+0.61%`), `T=12` P99 rose in `3/4`
+     pairs (`+2.25%`, `1/4` wins), and `T=12` P99.9 mean rose `+4.67%`
+     (`5.327 → 5.576 ms`); with `n=4` pairs per cell, these small shifts neither
+     confirm a regression nor prove zero regression.
+   - **Why `release` did not lift**: global `write_lock` hold time is not yet
+     proven to be the primary `release` throughput bottleneck, and `diag`
+     sampling/timing overhead likely amplifies the observed `+3.61%` `diag` TPS
+     lift. Trimming `~300 ns/op` off the outer global lock neither breaks the
+     `~407–409k TPS` (`T=10`) ceiling nor closes the `T=12` gap (`~391k TPS`,
+     `ivctx ~94k` vs `~39k` at `T=10`). Multiple factors remain active in
+     `release` — including shared cache-line traffic in `LsmMvccInner`,
+     cross-lane serialization on `write_lock` +
      `v8_coordinator_state_admission`, host scheduling/oversubscription at
      `T=12`, and NVMe utilization (`92.3–92.5%` at `T=10`).
    - **Next step**: proceed strictly single-variable to **PR 2 (`CachePadded`
