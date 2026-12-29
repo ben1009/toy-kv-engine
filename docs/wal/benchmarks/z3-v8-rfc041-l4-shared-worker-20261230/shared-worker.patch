@@ -1,0 +1,2859 @@
+diff --git a/kv-engine/src/bin/write-perf.rs b/kv-engine/src/bin/write-perf.rs
+index 8ce5170b12f3e23179fcdf3b97dc060776d4ca63..56f398a14fa74f89197dd4d0ba7ad1abae55360a 100644
+--- a/kv-engine/src/bin/write-perf.rs
++++ b/kv-engine/src/bin/write-perf.rs
+@@ -799,6 +799,9 @@ mod cli_args {
+         /// lanes).
+         #[arg(long, requires = "pitr")]
+         pub(super) pitr_max_unarchived_bytes: Option<u64>,
++        /// Comma-separated per-lane directories for multi-lane V8 WAL placement.
++        #[arg(long, value_delimiter = ',', requires = "pitr")]
++        pub(super) wal_v8_lane_dirs: Vec<PathBuf>,
+         /// Run `wal_async_point` in fixed-window timed steady-state mode using `--warmup-secs` and
+         /// `--measurement-secs`, separating in-window ops from post-deadline drain.
+         #[arg(long)]
+@@ -901,6 +904,7 @@ struct HarnessConfig {
+     pitr_format: Option<PitrFormatArg>,
+     pitr_max_segment_bytes: Option<u64>,
+     pitr_max_unarchived_bytes: Option<u64>,
++    wal_v8_lane_dirs: Vec<PathBuf>,
+     timed_steady: bool,
+     clients: usize,
+     warmup_secs: u64,
+@@ -1038,6 +1042,7 @@ impl HarnessConfig {
+             pitr_format: args.pitr_format,
+             pitr_max_segment_bytes: args.pitr_max_segment_bytes,
+             pitr_max_unarchived_bytes: args.pitr_max_unarchived_bytes,
++            wal_v8_lane_dirs: args.wal_v8_lane_dirs,
+             timed_steady: args.timed_steady,
+             clients: args.clients.unwrap_or(clients),
+             warmup_secs: args.warmup_secs.unwrap_or(warmup_secs),
+@@ -1130,6 +1135,7 @@ impl HarnessConfig {
+             block_cache_capacity: self.cache_capacity,
+             enable_cache_backfill: true,
+             prefix_bloom: PrefixBloomOptions::default(),
++            wal_v8_lane_dirs: self.wal_v8_lane_dirs.clone(),
+             ..Default::default()
+         }
+     }
+@@ -2055,6 +2061,12 @@ struct WalPipelineRecord {
+     wal_io_start: Option<WalIoDiagnosticsRecord>,
+     #[serde(skip_serializing_if = "Option::is_none")]
+     wal_io_end: Option<WalIoDiagnosticsRecord>,
++    #[cfg(feature = "bench")]
++    #[serde(skip_serializing_if = "Vec::is_empty")]
++    wal_lane_io_start: Vec<WalIoDiagnosticsRecord>,
++    #[cfg(feature = "bench")]
++    #[serde(skip_serializing_if = "Vec::is_empty")]
++    wal_lane_io_end: Vec<WalIoDiagnosticsRecord>,
+     #[serde(skip_serializing_if = "Option::is_none")]
+     wal_io_stable: Option<bool>,
+     #[cfg(feature = "bench")]
+@@ -3958,6 +3970,7 @@ fn wal_pipeline_record(
+     durability_cycle_trace_enabled: bool,
+     wal_run_info: WalRunInfo,
+     wal_io_start: Option<WalIoDiagnosticsRecord>,
++    wal_lane_io_start: Vec<WalIoDiagnosticsRecord>,
+     wal_cpu_attribution_sample_every: Option<u64>,
+ ) -> Result<Option<WalPipelineRecord>> {
+     if !wal_run_info.runtime_counters_available() {
+@@ -3970,6 +3983,11 @@ fn wal_pipeline_record(
+     let wal_io_end = engine
+         .benchmark_wal_io_diagnostics()
+         .map(WalIoDiagnosticsRecord::from);
++    let wal_lane_io_end = engine
++        .benchmark_wal_lane_io_diagnostics()
++        .into_iter()
++        .map(WalIoDiagnosticsRecord::from)
++        .collect::<Vec<_>>();
+     let wal_io_stable = wal_io_start
+         .as_ref()
+         .zip(wal_io_end.as_ref())
+@@ -4299,6 +4317,8 @@ fn wal_pipeline_record(
+         ),
+         wal_io_start,
+         wal_io_end,
++        wal_lane_io_start,
++        wal_lane_io_end,
+         wal_io_stable,
+         native_preparation_wait_ns: {
+             if profile.direct_tokio_point_count > 0 {
+@@ -7578,6 +7598,12 @@ fn run_wal_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+     let wal_io_start = engine
+         .benchmark_wal_io_diagnostics()
+         .map(WalIoDiagnosticsRecord::from);
++    #[cfg(feature = "bench")]
++    let wal_lane_io_start = engine
++        .benchmark_wal_lane_io_diagnostics()
++        .into_iter()
++        .map(WalIoDiagnosticsRecord::from)
++        .collect::<Vec<_>>();
+     #[cfg(all(feature = "bench", target_os = "linux"))]
+     let affinity_writer_placements = Arc::new(Mutex::new(Vec::new()));
+     #[cfg(all(feature = "bench", target_os = "linux"))]
+@@ -7789,6 +7815,7 @@ fn run_wal_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+         cfg.wal_durability_cycle_trace,
+         wal_run_info,
+         wal_io_start,
++        wal_lane_io_start,
+         cfg.wal_cpu_attribution_sample_every,
+     )?;
+     #[cfg(not(feature = "bench"))]
+@@ -7940,6 +7967,12 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+     let wal_io_start = engine
+         .benchmark_wal_io_diagnostics()
+         .map(WalIoDiagnosticsRecord::from);
++    #[cfg(feature = "bench")]
++    let wal_lane_io_start = engine
++        .benchmark_wal_lane_io_diagnostics()
++        .into_iter()
++        .map(WalIoDiagnosticsRecord::from)
++        .collect::<Vec<_>>();
+ 
+     let value = vec![b'x'; cfg.value_size];
+     let num_keys = cfg.num;
+@@ -8085,11 +8118,18 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+             }
+             // Prepare diagnostics and baseline while writers are still in Warmup.
+             #[cfg(feature = "bench")]
+-            let wal_io_start = {
++            let (wal_io_start, wal_lane_io_start) = {
+                 engine.reset_write_profile_measurements();
+-                engine
+-                    .benchmark_wal_io_diagnostics()
+-                    .map(WalIoDiagnosticsRecord::from)
++                (
++                    engine
++                        .benchmark_wal_io_diagnostics()
++                        .map(WalIoDiagnosticsRecord::from),
++                    engine
++                        .benchmark_wal_lane_io_diagnostics()
++                        .into_iter()
++                        .map(WalIoDiagnosticsRecord::from)
++                        .collect::<Vec<_>>(),
++                )
+             };
+             baseline = collect_counters(&engine)?;
+             cpu_start = process_cpu_times();
+@@ -8147,6 +8187,7 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+                     cfg.wal_durability_cycle_trace,
+                     wal_run_info,
+                     wal_io_start,
++                    wal_lane_io_start,
+                     cfg.wal_cpu_attribution_sample_every,
+                 )?;
+                 if let Some(pipeline) = wp.as_mut() {
+@@ -8267,6 +8308,7 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+                 cfg.wal_durability_cycle_trace,
+                 wal_run_info,
+                 wal_io_start,
++                wal_lane_io_start,
+                 cfg.wal_cpu_attribution_sample_every,
+             )?;
+             if let Some(pipeline) = wp.as_mut() {
+@@ -8463,6 +8505,12 @@ fn run_wal_batch_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>
+     let wal_io_start = engine
+         .benchmark_wal_io_diagnostics()
+         .map(WalIoDiagnosticsRecord::from);
++    #[cfg(feature = "bench")]
++    let wal_lane_io_start = engine
++        .benchmark_wal_lane_io_diagnostics()
++        .into_iter()
++        .map(WalIoDiagnosticsRecord::from)
++        .collect::<Vec<_>>();
+     let value = vec![b'x'; cfg.value_size];
+     let num_keys = cfg.num;
+     let writer_threads = cfg.threads;
+@@ -8582,6 +8630,7 @@ fn run_wal_batch_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>
+         cfg.wal_durability_cycle_trace,
+         wal_run_info,
+         wal_io_start,
++        wal_lane_io_start,
+         cfg.wal_cpu_attribution_sample_every,
+     )?;
+     #[cfg(not(feature = "bench"))]
+@@ -8776,6 +8825,12 @@ fn run_wal_mixed_point_batch(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement
+     let wal_io_start = engine
+         .benchmark_wal_io_diagnostics()
+         .map(WalIoDiagnosticsRecord::from);
++    #[cfg(feature = "bench")]
++    let wal_lane_io_start = engine
++        .benchmark_wal_lane_io_diagnostics()
++        .into_iter()
++        .map(WalIoDiagnosticsRecord::from)
++        .collect::<Vec<_>>();
+ 
+     let value = vec![b'x'; cfg.value_size];
+     let num_keys = cfg.num;
+@@ -8918,6 +8973,7 @@ fn run_wal_mixed_point_batch(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement
+         cfg.wal_durability_cycle_trace,
+         wal_run_info,
+         wal_io_start,
++        wal_lane_io_start,
+         cfg.wal_cpu_attribution_sample_every,
+     )?;
+     #[cfg(not(feature = "bench"))]
+@@ -16475,6 +16531,7 @@ mod tests {
+             wal_io_mode: WalIoModeArg::Leader,
+             wal_io_mode_explicit: false,
+             expected_v8_data_backend: None,
++            wal_v8_lane_dirs: Vec::new(),
+             wal_sync_diagnostics: false,
+             wal_durability_cycle_trace: false,
+             wal_durability_cycle_client_sample_every: 16,
+@@ -16531,6 +16588,10 @@ mod tests {
+                     v8_data_write_call_ns: 0,
+                     sync_coalesce_wait_calls: 3,
+                     sync_coalesce_wait_ns: 9000,
++                    #[cfg(feature = "bench")]
++                    wal_lane_io_start: Vec::new(),
++                    #[cfg(feature = "bench")]
++                    wal_lane_io_end: Vec::new(),
+                     wal_io_start: cfg!(feature = "bench").then_some(WalIoDiagnosticsRecord {
+                         data: WalIoHandleRecord {
+                             o_direct: Some(true),
+@@ -19431,6 +19492,7 @@ mod tests {
+             wal_io_mode: WalIoModeArg::Leader,
+             wal_io_mode_explicit: false,
+             expected_v8_data_backend: None,
++            wal_v8_lane_dirs: Vec::new(),
+             wal_sync_diagnostics: false,
+             wal_durability_cycle_trace: false,
+             wal_durability_cycle_client_sample_every: 16,
+diff --git a/kv-engine/src/lsm_storage.rs b/kv-engine/src/lsm_storage.rs
+index aefdb4e8601211254904dcfb269276b816dc29ca..eb51167585a343c7744e2697b5b64cc18bffc8d8 100644
+--- a/kv-engine/src/lsm_storage.rs
++++ b/kv-engine/src/lsm_storage.rs
+@@ -13274,6 +13274,19 @@ impl KvEngine {
+             .benchmark_wal_io_diagnostics()
+     }
+ 
++    /// Per-lane I/O flags, inode identity, and worker diagnostics for active V8 WAL handles.
++    #[cfg(feature = "bench")]
++    #[doc(hidden)]
++    pub fn benchmark_wal_lane_io_diagnostics(&self) -> Vec<crate::wal::WalIoDiagnostics> {
++        let _active_memtable = self.inner.active_memtable_lock.read();
++
++        self.inner
++            .state
++            .load()
++            .memtable
++            .benchmark_wal_lane_io_diagnostics()
++    }
++
+     /// Per-call durability progress captured during the last profiled workload.
+     #[cfg(feature = "bench")]
+     pub fn write_profile_sync_observations(&self) -> Vec<crate::mem_table::WalSyncObservation> {
+@@ -56423,6 +56436,126 @@ mod tests {
+         Ok(())
+     }
+ 
++    #[cfg(target_os = "linux")]
++    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++    async fn multi_lane_v8_shared_workers_enable_write_reopen_and_recover() -> anyhow::Result<()> {
++        fn count_wal_io_workers() -> usize {
++            let Ok(entries) = std::fs::read_dir("/proc/self/task") else {
++                return 0;
++            };
++            entries
++                .flatten()
++                .filter(|entry| {
++                    std::fs::read_to_string(entry.path().join("comm"))
++                        .is_ok_and(|comm| comm.trim().starts_with("wal-io-worker"))
++                })
++                .count()
++        }
++
++        let dir = tempdir()?;
++        let db = dir.path().join("db");
++        let repo = dir.path().join("repo");
++        let lane_dir0 = dir.path().join("ssd0");
++        let lane_dir1 = dir.path().join("ssd1");
++
++        let opts = LsmStorageOptions {
++            enable_wal: true,
++            pitr_repository: Some(repo.clone()),
++            pitr_writer_format: crate::PitrWriterFormat::V8,
++            wal_v8_lane_count: 4,
++            wal_v8_lane_dirs: vec![lane_dir0.clone(), lane_dir1.clone()],
++            ..LsmStorageOptions::default_for_test()
++        };
++        let engine = match KvEngine::open_with_wal_io_mode(
++            &db,
++            opts.clone(),
++            crate::wal::WalIoMode::Parallel,
++        ) {
++            Ok(engine) => engine,
++            Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
++                eprintln!("skipping shared-worker E2E test (io_uring unavailable): {error:#}");
++                return Ok(());
++            }
++            Err(error) => return Err(error),
++        };
++        crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
++            engine.enable_pitr(crate::pitr::api::PitrOptions {
++                repository: repo.clone(),
++                config: crate::pitr::api::PersistedPitrConfig {
++                    archive_interval: std::time::Duration::from_secs(3600),
++                    max_segment_bytes: 4 * 1024 * 1024,
++                    max_unarchived_bytes: 16 * 1024 * 1024,
++                    max_source_spool_bytes: 32 * 1024 * 1024,
++                },
++                runtime: crate::pitr::api::PitrRuntimeOptions::default(),
++            })
++        })?;
++        assert!(lane_dir0.join("pitr-l00-00000000000000000000.wal").exists());
++        assert!(lane_dir1.join("pitr-l01-00000000000000000001.wal").exists());
++        assert!(lane_dir0.join("pitr-l02-00000000000000000002.wal").exists());
++        assert!(lane_dir1.join("pitr-l03-00000000000000000003.wal").exists());
++        assert_eq!(count_wal_io_workers(), 2);
++
++        let mut handles = Vec::new();
++        for w in 0..8_usize {
++            let eng = Arc::clone(&engine);
++            handles.push(std::thread::spawn(move || -> anyhow::Result<()> {
++                for i in 0..64_usize {
++                    let key = format!("sw-{w:02}-{i:04}");
++                    let val = format!("val-{w:02}-{i:04}");
++                    eng.put(key.as_bytes(), val.as_bytes())?;
++                }
++                Ok(())
++            }));
++        }
++        for handle in handles {
++            handle.join().expect("writer thread panicked")?;
++        }
++        engine.put_async(b"sw-async", b"ok-async").await?;
++        engine.write_batch(&[
++            WriteBatchRecord::Put(b"sw-batch-1".as_slice(), b"v1".as_slice()),
++            WriteBatchRecord::Put(b"sw-batch-2".as_slice(), b"v2".as_slice()),
++        ])?;
++        engine.close()?;
++        drop(engine);
++        // Wait briefly for OS task teardown if the final thread is still exiting.
++        for _ in 0..50 {
++            if count_wal_io_workers() == 0 {
++                break;
++            }
++            std::thread::sleep(std::time::Duration::from_millis(5));
++        }
++        assert_eq!(count_wal_io_workers(), 0);
++
++        let reopened = crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
++            KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel)
++        })?;
++        assert_eq!(count_wal_io_workers(), 2);
++        for w in 0..8_usize {
++            for i in 0..64_usize {
++                let key = format!("sw-{w:02}-{i:04}");
++                let val = format!("val-{w:02}-{i:04}");
++                assert_eq!(reopened.get(key.as_bytes())?, Some(Bytes::from(val)));
++            }
++        }
++        assert_eq!(
++            reopened.get(b"sw-async")?,
++            Some(Bytes::from_static(b"ok-async"))
++        );
++        assert_eq!(
++            reopened.get(b"sw-batch-1")?,
++            Some(Bytes::from_static(b"v1"))
++        );
++        reopened.put(b"sw-post-reopen", b"done")?;
++        assert_eq!(
++            reopened.get(b"sw-post-reopen")?,
++            Some(Bytes::from_static(b"done"))
++        );
++        reopened.close()?;
++
++        Ok(())
++    }
++
+     #[cfg(target_os = "linux")]
+     #[test]
+     fn multi_lane_v8_recovery_preserves_sst_and_persisted_ts_floor() -> anyhow::Result<()> {
+diff --git a/kv-engine/src/mem_table.rs b/kv-engine/src/mem_table.rs
+index cb78f185a5b2c9bfa1d52a480714f4e2fbd8d3eb..7541f235e8d3e441b4abb62956ad26a69ab38952 100644
+--- a/kv-engine/src/mem_table.rs
++++ b/kv-engine/src/mem_table.rs
+@@ -6142,8 +6142,26 @@ impl MemTable {
+         let mut lane0_owner: Option<Arc<crate::wal::v8::resource::WalV8ReservationOwner>> = None;
+         let mut lane0_path: Option<PathBuf> = None;
+         let resolved_max_inflight = wal_v8_config.resolved_max_inflight_tickets();
++        let lane_count = u8::try_from(lanes.len()).map_err(|_| {
++            anyhow::anyhow!("multi-lane V8 WAL lane count {} exceeds u8", lanes.len())
++        })?;
++        let worker_count = crate::wal::v8::multi_lane::resolve_wal_v8_worker_count(lane_count)?;
++        let use_shared_workers = usize::from(worker_count) < lanes.len();
++        let mut shared_buckets: Vec<
++            Vec<(
++                usize,
++                crate::wal::v8::leader::WalV8SharedLaneSpec,
++                crate::wal::v8::leader::WalV8PendingSharedParallelWriter,
++            )>,
++        > = if use_shared_workers {
++            (0..usize::from(worker_count))
++                .map(|_| Vec::new())
++                .collect()
++        } else {
++            Vec::new()
++        };
+ 
+-        for (path, installed) in lanes {
++        for (lane_pos, (path, installed)) in lanes.into_iter().enumerate() {
+             max_commit_ts = max_commit_ts.max(installed.active_boundary.last_commit_ts);
+             if let Some(current) = installed.last_recorded_at {
+                 recovered_recorded_at =
+@@ -6196,16 +6214,52 @@ impl MemTable {
+                 reservation_owner,
+                 Some(resolved_max_inflight),
+             )?;
+-            let parallel =
+-                writer.into_parallel_with_worker_file_and_config(worker_file, wal_v8_config)?;
+-            let enable_segment_driver = !parallel.worker_durability_enabled();
+-            let parallel_owner = Arc::new(
+-                crate::wal::v8::leader::WalV8ParallelOwner::with_driver_mode(
+-                    parallel,
+-                    enable_segment_driver,
+-                )?,
+-            );
+-            owners.push(parallel_owner);
++            if use_shared_workers {
++                let (spec, pending) =
++                    writer.prepare_shared_worker_lane(worker_file, wal_v8_config)?;
++                let bucket_idx = usize::from(lane_id) % usize::from(worker_count);
++                shared_buckets[bucket_idx].push((lane_pos, spec, pending));
++            } else {
++                let parallel =
++                    writer.into_parallel_with_worker_file_and_config(worker_file, wal_v8_config)?;
++                let enable_segment_driver = !parallel.worker_durability_enabled();
++                let parallel_owner = Arc::new(
++                    crate::wal::v8::leader::WalV8ParallelOwner::with_driver_mode(
++                        parallel,
++                        enable_segment_driver,
++                    )?,
++                );
++                owners.push(parallel_owner);
++            }
++        }
++
++        if use_shared_workers {
++            let mut finished: Vec<Option<Arc<crate::wal::v8::leader::WalV8ParallelOwner>>> =
++                (0..usize::from(lane_count)).map(|_| None).collect();
++            for bucket in shared_buckets {
++                if bucket.is_empty() {
++                    continue;
++                }
++                let mut positions = Vec::with_capacity(bucket.len());
++                let mut lane_items = Vec::with_capacity(bucket.len());
++                for (pos, spec, pending) in bucket {
++                    positions.push(pos);
++                    lane_items.push((spec, pending));
++                }
++                let parallels = crate::wal::v8::leader::spawn_shared_worker_lanes(lane_items)?;
++                for (pos, parallel) in positions.into_iter().zip(parallels) {
++                    let parallel_owner = Arc::new(
++                        crate::wal::v8::leader::WalV8ParallelOwner::with_driver_mode(
++                            parallel, false,
++                        )?,
++                    );
++                    finished[pos] = Some(parallel_owner);
++                }
++            }
++            owners = finished
++                .into_iter()
++                .map(|slot| slot.expect("every multi-lane WAL slot must be initialized"))
++                .collect();
+         }
+ 
+         let multi_lane = crate::wal::v8::multi_lane::MultiLaneV8Wal::new(owners)?;
+@@ -7508,6 +7562,14 @@ impl MemTable {
+         self.wal.as_ref().and_then(Wal::benchmark_io_diagnostics)
+     }
+ 
++    #[cfg(feature = "bench")]
++    pub(crate) fn benchmark_wal_lane_io_diagnostics(&self) -> Vec<crate::wal::WalIoDiagnostics> {
++        self.wal
++            .as_ref()
++            .map(Wal::benchmark_lane_io_diagnostics)
++            .unwrap_or_default()
++    }
++
+     #[cfg(test)]
+     pub(crate) fn set_v8_point_buffer_preallocation_for_test(&self, enabled: bool) -> Result<()> {
+         self.wal
+diff --git a/kv-engine/src/wal.rs b/kv-engine/src/wal.rs
+index dd822506f57bf223b22e9505b9bdda8d457a7861..c7876a28b40a6895d72c9b37d49e3cbf0ae346bd 100644
+--- a/kv-engine/src/wal.rs
++++ b/kv-engine/src/wal.rs
+@@ -2961,6 +2961,14 @@ impl Wal {
+             })
+     }
+ 
++    #[cfg(feature = "bench")]
++    pub(crate) fn benchmark_lane_io_diagnostics(&self) -> Vec<WalIoDiagnostics> {
++        if let Some(multi) = &self.v8_multi_lane {
++            return multi.benchmark_lane_io_diagnostics();
++        }
++        self.benchmark_io_diagnostics().into_iter().collect()
++    }
++
+     #[cfg(feature = "bench")]
+     #[doc(hidden)]
+     pub(crate) fn benchmark_adaptive_solo_state(&self) -> Option<(bool, bool)> {
+diff --git a/kv-engine/src/wal/parallel/worker.rs b/kv-engine/src/wal/parallel/worker.rs
+index 1588843c5f7a73c6c904c95dab42fc8b74630a22..97d04e90e0919fc718de0f6335de55c2a93e2c5d 100644
+--- a/kv-engine/src/wal/parallel/worker.rs
++++ b/kv-engine/src/wal/parallel/worker.rs
+@@ -823,6 +823,32 @@ struct BufferId(u64);
+ 
+ const SQE_KIND_SHIFT: u32 = 62;
+ pub(crate) const SQE_TOKEN_MASK: u64 = (1_u64 << SQE_KIND_SHIFT) - 1;
++const SHARED_SQE_SLOT_SHIFT: u32 = 56;
++const SHARED_SQE_SLOT_BITS: u32 = SQE_KIND_SHIFT - SHARED_SQE_SLOT_SHIFT;
++const MAX_SHARED_WORKER_LANES: usize = 1_usize << SHARED_SQE_SLOT_BITS;
++const SHARED_SQE_SLOT_MASK: u64 = (MAX_SHARED_WORKER_LANES as u64) - 1;
++const SHARED_SQE_TOKEN_MASK: u64 = (1_u64 << SHARED_SQE_SLOT_SHIFT) - 1;
++
++fn encode_shared_sqe_user_data(slot_idx: u8, tag: WorkerSqeTag) -> Result<u64, WorkerError> {
++    if usize::from(slot_idx) >= MAX_SHARED_WORKER_LANES || tag.token > SHARED_SQE_TOKEN_MASK {
++        return Err(WorkerError::InvalidSqeTag);
++    }
++    Ok(((tag.kind as u64) << SQE_KIND_SHIFT)
++        | (u64::from(slot_idx) << SHARED_SQE_SLOT_SHIFT)
++        | tag.token)
++}
++
++fn decode_shared_sqe_user_data(raw: u64) -> Result<(u8, WorkerSqeTag), WorkerError> {
++    let kind = match raw >> SQE_KIND_SHIFT {
++        0 => WorkerSqeKind::Data,
++        1 => WorkerSqeKind::FrontierWrite,
++        2 => WorkerSqeKind::Fsync,
++        _ => return Err(WorkerError::InvalidSqeTag),
++    };
++    let slot_idx = ((raw >> SHARED_SQE_SLOT_SHIFT) & SHARED_SQE_SLOT_MASK) as u8;
++    let token = raw & SHARED_SQE_TOKEN_MASK;
++    Ok((slot_idx, WorkerSqeTag { kind, token }))
++}
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ #[repr(u8)]
+@@ -4242,8 +4268,31 @@ impl WorkerWake {
+     }
+ }
+ 
+-/// A handle to one dedicated WAL write thread. The thread creates and owns its
+-/// registered ring and retains the WAL file until it has reaped all CQEs.
++struct SharedWorkerThreadJoin {
++    remaining_lanes: AtomicUsize,
++    join: Mutex<Option<JoinHandle<Result<()>>>>,
++}
++
++enum WorkerThreadJoin {
++    Dedicated(JoinHandle<Result<()>>),
++    Shared(Arc<SharedWorkerThreadJoin>),
++}
++
++/// Configuration for one independent WAL lane hosted on a shared [`IoWorker`] thread.
++pub(crate) struct SharedEmbeddedLaneSpec<B: WorkerBuffer> {
++    pub(crate) wal_file: Arc<File>,
++    pub(crate) buffer_pool: Arc<ArrayQueue<B>>,
++    pub(crate) async_write_min_bytes: Option<usize>,
++    pub(crate) allow_out_of_order_groups: bool,
++    pub(crate) completion_handle: WalV8WorkerCompletionHandle,
++    pub(crate) group_limit: usize,
++    pub(crate) make_handler:
++        Box<dyn FnOnce(Arc<WalSyncProgress>) -> Box<dyn DurabilityCqeHandler<B> + Send> + Send>,
++}
++
++/// A handle to one WAL lane's write worker (dedicated or shared). The worker
++/// thread creates and owns its registered ring and retains the WAL file(s)
++/// until all CQEs are reaped.
+ pub(crate) struct IoWorker<B: WorkerBuffer = DirectBuf> {
+     commands: Sender<WorkerCommand<B>>,
+     slots: Arc<GroupSlots>,
+@@ -4251,7 +4300,7 @@ pub(crate) struct IoWorker<B: WorkerBuffer = DirectBuf> {
+     sync_progress: Arc<WalSyncProgress>,
+     completions: Option<Receiver<GroupWriteResult>>,
+     failure_events: Option<Sender<GroupWriteResult>>,
+-    join: Option<JoinHandle<Result<()>>>,
++    join: Option<WorkerThreadJoin>,
+     shutdown_sent: bool,
+ }
+ 
+@@ -4796,7 +4845,7 @@ impl<B: WorkerBuffer> IoWorker<B> {
+                 sync_progress,
+                 completions: completion_receiver,
+                 failure_events,
+-                join: Some(join),
++                join: Some(WorkerThreadJoin::Dedicated(join)),
+                 shutdown_sent: false,
+             }),
+             Ok(Err(error)) => {
+@@ -4816,6 +4865,236 @@ impl<B: WorkerBuffer> IoWorker<B> {
+         }
+     }
+ 
++    /// Spawn one shared `io_uring` worker thread multiplexing multiple embedded-durability lanes.
++    pub(crate) fn spawn_shared_embedded_durability_group(
++        specs: Vec<SharedEmbeddedLaneSpec<B>>,
++    ) -> Result<Vec<Self>> {
++        ensure!(
++            !specs.is_empty() && specs.len() <= MAX_SHARED_WORKER_LANES,
++            "shared WAL worker lane count {} is outside supported range 1..={MAX_SHARED_WORKER_LANES}",
++            specs.len()
++        );
++        let lane_count = specs.len();
++        let wake = Arc::new(WorkerWake::new().context("failed to create shared WAL worker wakeup")?);
++        let (startup_tx, startup_rx) = bounded::<Result<()>>(1);
++
++        let mut handles_meta = Vec::with_capacity(lane_count);
++        let mut thread_specs = Vec::with_capacity(lane_count);
++        for spec in specs {
++            let (command_tx, command_rx) = unbounded();
++            let slots = Arc::new(GroupSlots::with_limit(spec.group_limit));
++            let sync_progress = Arc::new(WalSyncProgress::default());
++            let completions = WorkerCompletionSender::EmbeddedDurability {
++                handle: spec.completion_handle,
++            };
++            handles_meta.push((
++                command_tx,
++                Arc::clone(&slots),
++                Arc::clone(&sync_progress),
++            ));
++            thread_specs.push((
++                spec.wal_file,
++                spec.buffer_pool,
++                command_rx,
++                completions,
++                slots,
++                sync_progress,
++                spec.async_write_min_bytes,
++                spec.allow_out_of_order_groups,
++                spec.make_handler,
++            ));
++        }
++
++        let worker_wake = Arc::clone(&wake);
++        let ring_size = (RING_SIZE * lane_count).min(1024) as u32;
++        let join = thread::Builder::new()
++            .name("wal-io-worker".to_owned())
++            .spawn(move || {
++                let mut exit_guards = Vec::with_capacity(thread_specs.len());
++                let mut raw_fds = Vec::with_capacity(thread_specs.len());
++                let mut files_keepalive = Vec::with_capacity(thread_specs.len());
++                let mut runtimes = Vec::with_capacity(thread_specs.len());
++
++                for (
++                    wal_file,
++                    buffer_pool,
++                    commands,
++                    completions,
++                    slots,
++                    sync_progress,
++                    async_write_min_bytes,
++                    allow_out_of_order_groups,
++                    make_handler,
++                ) in thread_specs
++                {
++                    let failure_handle = completions.failure_handle();
++                    let keepalive = failure_handle.as_ref().map(|_| completions.clone());
++                    exit_guards.push(WorkerCompletionExitGuard::new(
++                        Arc::clone(&slots),
++                        failure_handle,
++                        keepalive,
++                    ));
++                    raw_fds.push(wal_file.as_raw_fd());
++                    files_keepalive.push(wal_file);
++                    let handler = make_handler(Arc::clone(&sync_progress));
++                    let mut core =
++                        WorkerCore::<B>::with_limits(allow_out_of_order_groups, slots.limit());
++                    core.set_max_active_durability_ops(handler.max_active_durability_ops());
++                    if handler.link_frontier_sync() {
++                        if core.max_active_durability_ops != 1
++                            || handler.sqe_durability_mode() != WalSqeDurabilityMode::BufferedFsync
++                        {
++                            let _ = startup_tx.send(Err(anyhow!(
++                                "linked FRONTIER requires one durability cycle and io_uring DATASYNC"
++                            )));
++                            return Err(anyhow!(
++                                "shared WAL worker linked FRONTIER validation failed"
++                            ));
++                        }
++                        core.enable_linked_frontier();
++                    }
++                    core.set_data_writev_max_iovecs(handler.data_writev_max_iovecs());
++                    let durability_ready_data_drain_cap = handler.durability_ready_data_drain_cap();
++                    let writev_coalesce_policy = handler.data_writev_coalesce_policy();
++                    runtimes.push(SharedLaneRuntime {
++                        buffer_pool,
++                        commands,
++                        completions,
++                        slots,
++                        sync_progress,
++                        async_write_min_bytes,
++                        core,
++                        group_permits: AHashMap::new(),
++                        shutdown_reply: None,
++                        stopping: false,
++                        closed: false,
++                        durability_handler: handler,
++                        durability_ready_data_drain_cap,
++                        writev_coalesce_policy,
++                        writev_coalesce_state: WritevCoalesceState::default(),
++                    });
++                }
++
++                #[cfg(all(feature = "bench", target_os = "linux"))]
++                let bench_io_affinity = match configure_bench_io_worker_affinity() {
++                    Ok(affinity) => affinity,
++                    Err(error) => {
++                        let _ = startup_tx.send(Err(
++                            error.context("failed to configure shared WAL I/O worker affinity")
++                        ));
++                        return Err(anyhow!(
++                            "shared WAL I/O worker affinity configuration failed"
++                        ));
++                    }
++                };
++
++                let configured_ring = io_uring::IoUring::builder()
++                    .setup_coop_taskrun()
++                    .setup_single_issuer()
++                    .build(ring_size);
++                let configured_ring = match configured_ring {
++                    Err(error) if error.raw_os_error() == Some(libc::EINVAL) => {
++                        io_uring::IoUring::new(ring_size)
++                    }
++                    result => result,
++                };
++                let mut ring = match configured_ring {
++                    Ok(ring) => ring,
++                    Err(error) => {
++                        let _ = startup_tx.send(Err(
++                            anyhow!(error).context("failed to create shared WAL io_uring")
++                        ));
++                        return Err(anyhow!("shared WAL io_uring initialization failed"));
++                    }
++                };
++                #[cfg(all(feature = "bench", target_os = "linux"))]
++                if let Some((iowq_affinity, inherited_mask)) = bench_io_affinity.as_ref()
++                    && let Err(error) =
++                        register_bench_iowq_affinity(&ring, iowq_affinity, inherited_mask)
++                {
++                    let _ = startup_tx
++                        .send(Err(error.context("failed to set io_uring worker affinity")));
++                    return Err(anyhow!(
++                        "shared WAL io_uring worker affinity initialization failed"
++                    ));
++                }
++                if let Err(error) = ring.submitter().register_files(&raw_fds) {
++                    let _ = startup_tx.send(Err(
++                        anyhow!(error).context("failed to register shared WAL files with io_uring")
++                    ));
++                    return Err(anyhow!("shared WAL io_uring file registration failed"));
++                }
++                for (lane, file) in runtimes.iter().zip(files_keepalive.iter()) {
++                    if lane.durability_handler.sqe_durability_mode()
++                        == WalSqeDurabilityMode::DirectDsync
++                        && let Err(error) = probe_io_uring_rwf_dsync(file)
++                    {
++                        let _ = startup_tx.send(Err(error));
++                        return Err(anyhow!("shared WAL io_uring RWF_DSYNC probe failed"));
++                    }
++                }
++                startup_tx
++                    .send(Ok(()))
++                    .map_err(|_| anyhow!("shared WAL worker startup receiver was dropped"))?;
++
++                let result = run_shared_worker(&mut ring, &mut runtimes, &worker_wake);
++                match &result {
++                    Ok(()) => {
++                        for guard in &mut exit_guards {
++                            guard.complete();
++                        }
++                    }
++                    Err(_) => {
++                        for guard in &mut exit_guards {
++                            if let Some(handle) = &guard.failure_handle {
++                                handle.embedded_worker_failed_after_cleanup();
++                                guard.failure_reported();
++                            }
++                        }
++                    }
++                }
++                drop(files_keepalive);
++                result
++            })
++            .context("failed to spawn shared WAL I/O worker")?;
++
++        match startup_rx.recv() {
++            Ok(Ok(())) => {
++                let shared_join = Arc::new(SharedWorkerThreadJoin {
++                    remaining_lanes: AtomicUsize::new(lane_count),
++                    join: Mutex::new(Some(join)),
++                });
++                Ok(handles_meta
++                    .into_iter()
++                    .map(|(commands, slots, sync_progress)| Self {
++                        commands,
++                        slots,
++                        wake: Arc::clone(&wake),
++                        sync_progress,
++                        completions: None,
++                        failure_events: None,
++                        join: Some(WorkerThreadJoin::Shared(Arc::clone(&shared_join))),
++                        shutdown_sent: false,
++                    })
++                    .collect())
++            }
++            Ok(Err(error)) => {
++                let _ = join.join();
++                Err(error).context("failed to start shared WAL I/O worker")
++            }
++            Err(receive_error) => match join.join() {
++                Ok(Err(worker_error)) => Err(worker_error)
++                    .context("shared WAL worker exited before reporting its startup result"),
++                Err(_) => Err(anyhow!(
++                    "shared WAL worker panicked before reporting its startup result: {receive_error}"
++                )),
++                Ok(Ok(())) => Err(anyhow!(
++                    "shared WAL worker exited before reporting its startup result: {receive_error}"
++                )),
++            },
++        }
++    }
++
+     /// Queue a preallocated group. Backpressure counts queued and in-flight
+     /// groups together, not just groups already submitted to the ring.
+     pub(crate) fn submit_group(&self, group: WriteGroup<B>) -> Result<u64> {
+@@ -4928,9 +5207,21 @@ impl<B: WorkerBuffer> IoWorker<B> {
+             Ok(())
+         };
+         let join_result = match self.join.take() {
+-            Some(join) => join
++            Some(WorkerThreadJoin::Dedicated(join)) => join
+                 .join()
+                 .map_err(|_| anyhow!("WAL I/O worker panicked"))?,
++            Some(WorkerThreadJoin::Shared(shared)) => {
++                if shared.remaining_lanes.fetch_sub(1, Ordering::AcqRel) == 1 {
++                    match shared.join.lock().take() {
++                        Some(join) => join
++                            .join()
++                            .map_err(|_| anyhow!("shared WAL I/O worker panicked"))?,
++                        None => Ok(()),
++                    }
++                } else {
++                    Ok(())
++                }
++            }
+             None => Ok(()),
+         };
+ 
+@@ -5112,6 +5403,670 @@ impl<B: WorkerBuffer> Drop for IoWorker<B> {
+     }
+ }
+ 
++struct SharedLaneRuntime<B: WorkerBuffer> {
++    buffer_pool: Arc<ArrayQueue<B>>,
++    commands: Receiver<WorkerCommand<B>>,
++    completions: WorkerCompletionSender,
++    slots: Arc<GroupSlots>,
++    sync_progress: Arc<WalSyncProgress>,
++    async_write_min_bytes: Option<usize>,
++    core: WorkerCore<B>,
++    group_permits: AHashMap<GroupId, GroupPermit>,
++    shutdown_reply: Option<Sender<Result<(), String>>>,
++    stopping: bool,
++    closed: bool,
++    durability_handler: Box<dyn DurabilityCqeHandler<B> + Send>,
++    durability_ready_data_drain_cap: Option<usize>,
++    writev_coalesce_policy: DataWritevCoalescePolicy,
++    writev_coalesce_state: WritevCoalesceState,
++}
++
++fn run_shared_worker<B: WorkerBuffer>(
++    ring: &mut io_uring::IoUring,
++    lanes: &mut [SharedLaneRuntime<B>],
++    wake: &WorkerWake,
++) -> Result<()> {
++    let mut ring_staged = VecDeque::<(u8, WorkerSqeTag)>::new();
++    let result = run_shared_worker_loop(ring, lanes, wake, &mut ring_staged);
++    if let Err(error) = &result {
++        let reason = format!("shared WAL I/O worker stopped: {error:#}");
++        for (slot_idx, lane) in lanes.iter_mut().enumerate() {
++            close_group_admission(&lane.slots);
++            let staged_for_lane: Vec<WorkerSqeTag> = ring_staged
++                .iter()
++                .filter_map(|&(s, tag)| (usize::from(s) == slot_idx).then_some(tag))
++                .collect();
++            if !staged_for_lane.is_empty()
++                && let Ok(events) = lane.core.mark_staged_tags_ambiguous(&staged_for_lane)
++            {
++                let io_event = lane.sync_progress.begin_io_event();
++                let mut batch = CompletionBatch::default();
++                let _ = process_worker_events(
++                    events,
++                    &lane.buffer_pool,
++                    &mut lane.group_permits,
++                    &lane.completions,
++                    &io_event,
++                    &mut batch,
++                    Some(lane.durability_handler.as_mut() as &mut dyn DurabilityCqeHandler<B>),
++                );
++                let _ = batch.flush(&lane.completions);
++            }
++            fail_shutdown_reply(&mut lane.shutdown_reply, &reason);
++            for failed in lane.core.failed_group_results(&reason) {
++                lane.completions.send_terminal(failed);
++            }
++            for command in lane.commands.try_iter() {
++                match command {
++                    WorkerCommand::Group { id, group, permit } => {
++                        let tickets = group.tickets.clone();
++                        drop(group);
++                        drop(permit);
++                        lane.completions.send_terminal(GroupWriteResult {
++                            group_id: id.0,
++                            tickets,
++                            write_count: 0,
++                            write_bytes: 0,
++                            error: Some(reason.clone()),
++                        });
++                    }
++                    WorkerCommand::Rebase { reply, .. } => {
++                        let _ = reply.send(Err(reason.clone()));
++                    }
++                    WorkerCommand::Wake => {}
++                    #[cfg(feature = "bench")]
++                    WorkerCommand::FlushDiagnostics(reply) => {
++                        let _ = reply.send(());
++                    }
++                    WorkerCommand::Shutdown(reply) => {
++                        let _ = reply.send(Err(reason.clone()));
++                    }
++                }
++            }
++        }
++    }
++
++    result
++}
++
++fn run_shared_worker_loop<B: WorkerBuffer>(
++    ring: &mut io_uring::IoUring,
++    lanes: &mut [SharedLaneRuntime<B>],
++    wake: &WorkerWake,
++    ring_staged: &mut VecDeque<(u8, WorkerSqeTag)>,
++) -> Result<()> {
++    let lane_count = lanes.len();
++    let mut staged_sqes = Vec::<StagedSqe>::with_capacity(RING_SIZE);
++    let mut completed_cqes = Vec::<(u64, i32)>::with_capacity(RING_SIZE * lane_count);
++    let mut per_lane_cqes: Vec<Vec<(u64, i32)>> = (0..lane_count)
++        .map(|_| Vec::with_capacity(RING_SIZE))
++        .collect();
++    let mut worker_events = Vec::<WorkerEvent<B>>::with_capacity(RING_SIZE);
++    let mut per_lane_submitted = vec![0_u64; lane_count];
++    let mut rr_offset = 0_usize;
++
++    // Bind exactly one CPU sampler per shared worker thread (attached to lane 0's sink)
++    // so stage timings and loop counts are never double-counted across sibling lanes.
++    #[cfg(feature = "bench")]
++    let mut sampler = lanes[0]
++        .durability_handler
++        .cpu_sink()
++        .and_then(cpu::Sampler::new);
++
++    loop {
++        #[cfg(feature = "bench")]
++        let _iteration = sampler.as_mut().and_then(cpu::Sampler::begin);
++        #[cfg(feature = "bench")]
++        let _cpu_loop_glue = cpu::enter(|s| &mut s.loop_glue);
++
++        let mut deferred_has_more_work = false;
++        for step in 0..lane_count {
++            let idx = (rr_offset + step) % lane_count;
++            let lane = &mut lanes[idx];
++            if lane.closed || lane.stopping {
++                continue;
++            }
++            #[cfg(feature = "bench")]
++            let _cpu_command_drain = cpu::enter(|s| &mut s.command_drain);
++            let had_ready_durability_op = lane.core.has_ready_durability_op();
++            let data_drain_cap = lane
++                .durability_ready_data_drain_cap
++                .filter(|_| had_ready_durability_op);
++            let mut drained_data_groups = 0_usize;
++            while lane.core.can_receive_command(lane.stopping)
++                && data_drain_cap.is_none_or(|cap| drained_data_groups < cap)
++            {
++                match lane.commands.try_recv() {
++                    Ok(WorkerCommand::Group { id, group, permit }) => {
++                        #[cfg(feature = "bench")]
++                        let timeline_sample_every =
++                            lane.sync_progress.completion_timeline_sample_every();
++                        #[cfg(not(feature = "bench"))]
++                        let timeline_sample_every = 0;
++                        ensure!(
++                            lane.completions.supports_completion_timeline()
++                                || timeline_sample_every == 0,
++                            "WAL completion timeline diagnostics are unsupported with Cursor direct completion"
++                        );
++                        enqueue_group_command(
++                            id,
++                            group,
++                            permit,
++                            &mut lane.core,
++                            &mut lane.group_permits,
++                            &lane.completions,
++                            timeline_sample_every,
++                        )?;
++                        drained_data_groups += 1;
++                    }
++                    Ok(WorkerCommand::Rebase { cursor, reply }) => {
++                        lane.writev_coalesce_state.clear();
++                        if ring_staged.iter().any(|&(s, _)| usize::from(s) == idx) {
++                            let _ =
++                                reply.send(Err("WAL I/O worker is not quiescent for rebase".to_owned()));
++                        } else {
++                            let _ = reply.send(handle_rebase_command(
++                                cursor,
++                                &mut lane.core,
++                                &VecDeque::new(),
++                                &lane.group_permits,
++                                &lane.completions,
++                                &lane.sync_progress,
++                                lane.stopping,
++                            ));
++                        }
++                    }
++                    Ok(WorkerCommand::Wake) => {}
++                    #[cfg(feature = "bench")]
++                    Ok(WorkerCommand::FlushDiagnostics(reply)) => {
++                        lane.durability_handler.on_worker_idle_flush_diagnostics();
++                        let _ = reply.send(());
++                    }
++                    Ok(WorkerCommand::Shutdown(reply)) => {
++                        lane.shutdown_reply = Some(reply);
++                        lane.stopping = true;
++                        break;
++                    }
++                    Err(crossbeam_channel::TryRecvError::Empty) => break,
++                    Err(crossbeam_channel::TryRecvError::Disconnected) => {
++                        lane.stopping = true;
++                        break;
++                    }
++                }
++            }
++            #[cfg(feature = "bench")]
++            drop(_cpu_command_drain);
++
++            if !lane.stopping && lane.durability_handler.has_pending_deferred_data() {
++                #[cfg(feature = "bench")]
++                let _cpu_deferred_poll_glue = cpu::enter(|s| &mut s.deferred_poll_glue);
++                let remaining_cap = data_drain_cap
++                    .map_or(usize::MAX, |cap| cap.saturating_sub(drained_data_groups))
++                    .min(lane.core.available_group_slots());
++                if remaining_cap > 0 {
++                    let (deferred_groups, has_more) = lane
++                        .durability_handler
++                        .poll_deferred_data_groups(remaining_cap, Instant::now())?;
++                    deferred_has_more_work |= has_more;
++                    #[cfg(feature = "bench")]
++                    let timeline_sample_every =
++                        lane.sync_progress.completion_timeline_sample_every();
++                    #[cfg(not(feature = "bench"))]
++                    let timeline_sample_every = 0;
++                    for group in deferred_groups {
++                        #[cfg(feature = "bench")]
++                        let offset = group.first_data_offset();
++                        enqueue_worker_placed_group(
++                            group,
++                            &mut lane.core,
++                            &lane.completions,
++                            timeline_sample_every,
++                        )?;
++                        #[cfg(feature = "bench")]
++                        {
++                            lane.durability_handler.on_deferred_enqueue(offset);
++                            drained_data_groups += 1;
++                        }
++                    }
++                }
++            }
++            #[cfg(feature = "bench")]
++            if had_ready_durability_op {
++                let cap_hit = data_drain_cap.is_some_and(|cap| drained_data_groups >= cap)
++                    && (!lane.commands.is_empty()
++                        || lane.durability_handler.has_pending_deferred_data());
++                let deferred_commands = if cap_hit { lane.commands.len() } else { 0 };
++                lane.durability_handler.on_durability_ready_data_drain(
++                    drained_data_groups,
++                    cap_hit,
++                    deferred_commands,
++                );
++            }
++        }
++
++        if ring_staged.is_empty() {
++            #[cfg(feature = "bench")]
++            let _cpu_sqe_stage = cpu::enter(|s| &mut s.sqe_stage);
++            let submission_queue = ring.submission();
++            let mut available = submission_queue.capacity() - submission_queue.len();
++            drop(submission_queue);
++            for step in 0..lane_count {
++                if available == 0 {
++                    break;
++                }
++                let idx = (rr_offset + step) % lane_count;
++                let lane = &mut lanes[idx];
++                if lane.closed {
++                    continue;
++                }
++                let durability_mode = lane.durability_handler.sqe_durability_mode();
++                let has_admitted_not_ready = lane.writev_coalesce_policy.is_enabled()
++                    && lane.durability_handler.has_admitted_not_ready_tickets();
++                #[cfg(feature = "bench")]
++                let mut on_coalesce_event = |event: DataWritevCoalesceEvent| {
++                    lane.durability_handler
++                        .on_data_writev_coalesce_event(event);
++                };
++                #[cfg(feature = "bench")]
++                let state = {
++                    use crate::wal::v8::arrival::Durability;
++                    if lane.core.has_ready_durability_op() {
++                        Durability::Ready
++                    } else if lane.core.has_active_durability_op() {
++                        Durability::Inflight
++                    } else {
++                        Durability::Idle
++                    }
++                };
++                lane.core
++                    .stage_sqes_into_with_coalescing(
++                        available,
++                        &mut staged_sqes,
++                        lane.writev_coalesce_policy,
++                        &mut lane.writev_coalesce_state,
++                        has_admitted_not_ready,
++                        lane.stopping,
++                        None,
++                        #[cfg(feature = "bench")]
++                        &mut on_coalesce_event,
++                    )
++                    .map_err(|error| {
++                        anyhow!("invalid shared WAL worker scheduling state: {error:?}")
++                    })?;
++                #[cfg(test)]
++                lane.durability_handler.on_test_sqes_staged(&staged_sqes);
++                for staged in staged_sqes.drain(..) {
++                    #[cfg(feature = "bench")]
++                    if let StagedSqe::Data(ref submission) = staged {
++                        lane.durability_handler.on_arrival_stage(
++                            state,
++                            submission.file_offset + submission.write_len as u64,
++                            submission.write_len,
++                            submission.writev_diag,
++                        );
++                        lane.durability_handler
++                            .on_data_sqe_staged(submission.writev_diag);
++                    }
++                    #[cfg(test)]
++                    if let StagedSqe::Data(ref submission) = staged
++                        && submission.iovecs_ptr.is_some()
++                        && submission.iovecs_len > 1
++                    {
++                        lane.durability_handler
++                            .record_test_data_writev_sqe(submission.iovecs_len as usize);
++                    }
++                    let (tag, sqe) = build_staged_sqe_for_fd(
++                        staged,
++                        idx as u32,
++                        idx as u8,
++                        lane.async_write_min_bytes,
++                        durability_mode,
++                        true,
++                    )?;
++                    let sqe = if tag.kind == WorkerSqeKind::FrontierWrite
++                        && lane.core.linked_pair.is_some()
++                    {
++                        sqe.flags(io_uring::squeue::Flags::IO_LINK)
++                    } else {
++                        sqe
++                    };
++                    // SAFETY: each lane's `core` owns its DirectBuf until its CQE is
++                    // consumed. The ring is private to this worker thread and has no SQPOLL.
++                    unsafe {
++                        ring.submission().push(&sqe).map_err(|_| {
++                            anyhow!("shared WAL io_uring submission queue unexpectedly full")
++                        })?;
++                    }
++                    ring_staged.push_back((idx as u8, tag));
++                    available -= 1;
++                }
++            }
++        }
++
++        if !ring_staged.is_empty() {
++            #[cfg(feature = "bench")]
++            let _cpu_ring_submit = cpu::enter(|s| &mut s.ring_submit);
++            while !ring_staged.is_empty() {
++                #[cfg(feature = "bench")]
++                let submit_started_at = lanes
++                    .iter()
++                    .any(|l| {
++                        !l.closed && l.durability_handler.worker_critical_path_enabled()
++                    })
++                    .then(Instant::now);
++                let submitted = retry_interrupted(|| ring.submit())
++                    .context("failed to submit shared WAL writes to io_uring")?;
++                #[cfg(feature = "bench")]
++                let submit_done_at = submit_started_at.map(|_| Instant::now());
++                ensure!(
++                    submitted <= ring_staged.len(),
++                    "io_uring submitted more shared WAL writes than staged"
++                );
++                if submitted > 0 {
++                    let &(last_slot, last_tag) = &ring_staged[submitted - 1];
++                    let last_lane = &lanes[usize::from(last_slot)];
++                    if let Some(pair) = &last_lane.core.linked_pair {
++                        ensure!(
++                            last_tag != WorkerSqeTag::frontier_write(pair.token),
++                            "partial shared WAL submission split a linked durability pair"
++                        );
++                    }
++                }
++                per_lane_submitted.fill(0);
++                for _ in 0..submitted {
++                    let (slot_idx, tag) = ring_staged
++                        .pop_front()
++                        .expect("validated submitted prefix remains staged");
++                    let idx = usize::from(slot_idx);
++                    let lane = &mut lanes[idx];
++                    #[cfg(feature = "bench")]
++                    match tag.kind {
++                        WorkerSqeKind::FrontierWrite => {
++                            lane.durability_handler
++                                .on_durability_sqe_submitted_count(DurabilitySqeKind::FrontierWrite);
++                            if let Some((start, done)) = submit_started_at.zip(submit_done_at) {
++                                lane.durability_handler.on_durability_sqe_submitted(
++                                    DurabilitySqeKind::FrontierWrite,
++                                    tag.token,
++                                    start,
++                                    done,
++                                );
++                            }
++                        }
++                        WorkerSqeKind::Fsync => {
++                            lane.durability_handler
++                                .on_durability_sqe_submitted_count(DurabilitySqeKind::Fsync);
++                            if lane.core.linked_pair.is_some() {
++                                lane.durability_handler.on_linked_fsync_submitted();
++                            }
++                            if let Some((start, done)) = submit_started_at.zip(submit_done_at) {
++                                lane.durability_handler.on_durability_sqe_submitted(
++                                    DurabilitySqeKind::Fsync,
++                                    tag.token,
++                                    start,
++                                    done,
++                                );
++                            }
++                        }
++                        WorkerSqeKind::Data => {
++                            let buffers = lane.core.data_sqe_buffer_count(RequestId(tag.token));
++                            lane.durability_handler.on_data_sqe_submitted(buffers);
++                        }
++                    }
++                    lane.core.mark_tag_submitted(tag).map_err(|error| {
++                        anyhow!("invalid shared WAL worker submission state: {error:?}")
++                    })?;
++                    per_lane_submitted[idx] += 1;
++                }
++                for (idx, &count) in per_lane_submitted.iter().enumerate() {
++                    if count == 0 {
++                        continue;
++                    }
++                    let lane = &mut lanes[idx];
++                    #[cfg(feature = "bench")]
++                    if let Some(started) = submit_started_at
++                        && lane.durability_handler.worker_critical_path_enabled()
++                    {
++                        lane.durability_handler
++                            .on_worker_sqe_submit(started.elapsed(), count as usize);
++                    }
++                    let mut io_event = lane.sync_progress.begin_io_event();
++                    let at = io_event.event_timestamp();
++                    io_event.set_event_at(at);
++                    io_event.record_write_submission(
++                        count,
++                        lane.core.inflight_group_count() as u64,
++                        lane.core.outstanding_sqe_count() as u64,
++                    );
++                }
++                ensure!(
++                    submitted > 0,
++                    "io_uring made no progress with staged shared WAL writes"
++                );
++            }
++            #[cfg(all(test, feature = "chaos-testing"))]
++            crate::chaos::failpoint::before_parallel_wal_completion_drain();
++        }
++
++        let completion_count = {
++            #[cfg(feature = "bench")]
++            let mut _cpu_cq = cpu::enter(|s| &mut s.cq_reap);
++            drain_completions_into(ring, &mut completed_cqes);
++            #[cfg(feature = "bench")]
++            cpu::count(|w| {
++                w.cqes += completed_cqes.len() as u64;
++                w.empty_cq_polls += u64::from(completed_cqes.is_empty())
++            });
++            #[cfg(feature = "bench")]
++            _cpu_cq.transition(|s| &mut s.completion);
++            let completion_count = completed_cqes.len();
++            if completion_count > 0 {
++                for buf in &mut per_lane_cqes {
++                    buf.clear();
++                }
++                for &(raw_user_data, cqe_result) in &completed_cqes {
++                    let (slot_idx, tag) = decode_shared_sqe_user_data(raw_user_data)
++                        .map_err(|error| anyhow!("invalid shared WAL CQE tag: {error:?}"))?;
++                    let idx = usize::from(slot_idx);
++                    ensure!(
++                        idx < lane_count,
++                        "shared WAL CQE slot {idx} out of range ({lane_count})"
++                    );
++                    let encoded = tag
++                        .encode()
++                        .map_err(|error| anyhow!("invalid re-encoded WAL CQE tag: {error:?}"))?;
++                    per_lane_cqes[idx].push((encoded, cqe_result));
++                }
++                for idx in 0..lane_count {
++                    if per_lane_cqes[idx].is_empty() {
++                        continue;
++                    }
++                    let lane = &mut lanes[idx];
++                    let mut completion_event = lane.sync_progress.begin_io_event();
++                    let completion_at = completion_event.event_timestamp();
++                    completion_event.set_event_at(completion_at);
++                    completion_event
++                        .record_write_completions(per_lane_cqes[idx].len() as u64);
++                    #[cfg(feature = "bench")]
++                    let completion_result = process_completions_impl(
++                        &per_lane_cqes[idx],
++                        &mut lane.core,
++                        &lane.buffer_pool,
++                        &mut lane.group_permits,
++                        &lane.completions,
++                        &lane.slots,
++                        &completion_event,
++                        Some(lane.durability_handler.as_mut() as &mut dyn DurabilityCqeHandler<B>),
++                        &mut worker_events,
++                        // SAFETY: this thread exclusively owns `ring` and does not mutate CQ here.
++                        Some(&|| unsafe { ring.completion_shared().len() }),
++                    );
++                    #[cfg(not(feature = "bench"))]
++                    let completion_result = process_completions_impl(
++                        &per_lane_cqes[idx],
++                        &mut lane.core,
++                        &lane.buffer_pool,
++                        &mut lane.group_permits,
++                        &lane.completions,
++                        &lane.slots,
++                        &completion_event,
++                        Some(lane.durability_handler.as_mut() as &mut dyn DurabilityCqeHandler<B>),
++                        &mut worker_events,
++                    );
++                    completion_result?;
++                    #[cfg(feature = "bench")]
++                    lane.durability_handler
++                        .on_post_cqe_batch_after_fsync(lane.core.inflight_data_sqe_count());
++                }
++            }
++            completion_count
++        };
++
++        #[cfg(feature = "bench")]
++        let _cpu_durability = cpu::enter(|s| &mut s.durability);
++        #[cfg_attr(not(feature = "bench"), allow(unused_mut))]
++        let mut prepare_has_more_work = false;
++        let mut any_ready_durability = false;
++        let mut earliest_deadline: Option<Instant> = None;
++        let now = Instant::now();
++        let mut all_closed = true;
++        for (idx, lane) in lanes.iter_mut().enumerate() {
++            if lane.closed {
++                continue;
++            }
++            if !lane.core.can_accept_durability_op() {
++                #[cfg(feature = "bench")]
++                {
++                    prepare_has_more_work |= lane.durability_handler.poll_prepare_next_cycle()?;
++                }
++            } else {
++                #[cfg(feature = "bench")]
++                lane.durability_handler
++                    .set_inflight_data_sqes(lane.core.inflight_data_sqe_count());
++                let next_op = lane.durability_handler.poll_durability(now)?;
++                let op_id = next_op.identity();
++                if let Err(error) = lane.core.apply_durability_next_op(next_op) {
++                    if let Some((kind, token)) = op_id {
++                        lane.durability_handler
++                            .on_durability_enqueue_failed(kind, token);
++                    }
++                    return Err(anyhow!(
++                        "failed to enqueue scheduled shared WAL durability SQE: {error:?}"
++                    ));
++                }
++            }
++
++            let mut durability_idle = lane.durability_handler.durability_is_idle();
++            let mut durability_deadline = lane.durability_handler.next_durability_deadline();
++            if lane.core.ready_write_count == 0 && lane.writev_coalesce_state.deadline().is_some() {
++                #[cfg(feature = "bench")]
++                let mut on_coalesce_event = |event: DataWritevCoalesceEvent| {
++                    lane.durability_handler
++                        .on_data_writev_coalesce_event(event);
++                };
++                clear_writev_coalesce_state_as_flush_or_stop(
++                    &mut lane.writev_coalesce_state,
++                    None,
++                    #[cfg(feature = "bench")]
++                    &mut on_coalesce_event,
++                );
++            }
++            durability_deadline = merge_writev_coalesce_wake_deadline(
++                durability_deadline,
++                lane.writev_coalesce_state.deadline(),
++                lane.core.outstanding_sqe_count(),
++            );
++
++            let lane_has_staged = ring_staged.iter().any(|&(s, _)| usize::from(s) == idx);
++            if lane.stopping
++                && lane.core.is_idle()
++                && !lane_has_staged
++                && !durability_idle
++                && !lane.durability_handler.has_active_durability_work()
++                && lane.durability_handler.has_pending_deferred_data()
++            {
++                lane.durability_handler
++                    .on_shutdown_abandon_unrunnable_deferred();
++                durability_idle = lane.durability_handler.durability_is_idle();
++                durability_deadline = lane.durability_handler.next_durability_deadline();
++            }
++
++            if lane.stopping
++                && !lane_has_staged
++                && !durability_idle
++                && lane.durability_handler.is_durability_poisoned()
++                && let Ok(events) = lane.core.close()
++            {
++                settle_durability_events(&events, lane.durability_handler.as_mut())?;
++                let io_event = lane.sync_progress.begin_io_event();
++                let mut batch = CompletionBatch::default();
++                process_worker_events(
++                    events,
++                    &lane.buffer_pool,
++                    &mut lane.group_permits,
++                    &lane.completions,
++                    &io_event,
++                    &mut batch,
++                    None,
++                )?;
++                batch.flush(&lane.completions)?;
++                durability_idle = lane.durability_handler.durability_is_idle();
++                durability_deadline = lane.durability_handler.next_durability_deadline();
++            }
++
++            if lane.stopping
++                && lane.core.is_idle()
++                && !lane_has_staged
++                && durability_idle
++                && durability_deadline.is_none()
++            {
++                if let Some(reply) = lane.shutdown_reply.take() {
++                    let _ = reply.send(Ok(()));
++                }
++                lane.closed = true;
++                continue;
++            }
++
++            all_closed = false;
++            any_ready_durability |= lane.core.has_ready_durability_op();
++            if let Some(deadline) = durability_deadline {
++                earliest_deadline = Some(match earliest_deadline {
++                    Some(existing) => existing.min(deadline),
++                    None => deadline,
++                });
++            }
++        }
++        #[cfg(feature = "bench")]
++        drop(_cpu_durability);
++
++        if all_closed {
++            return Ok(());
++        }
++
++        rr_offset = (rr_offset + 1) % lane_count;
++
++        if completion_count == 0
++            && ring_staged.is_empty()
++            && !any_ready_durability
++            && !prepare_has_more_work
++            && !deferred_has_more_work
++        {
++            #[cfg(feature = "bench")]
++            let _cpu_poll = cpu::enter(|s| &mut s.poll);
++            wait_for_worker_progress(ring.as_raw_fd(), wake, earliest_deadline, || {
++                lanes.iter().any(|lane| {
++                    !lane.closed
++                        && ((lane.core.can_receive_command(lane.stopping)
++                            && !lane.commands.is_empty())
++                            || (!lane.stopping
++                                && lane.durability_handler.has_pending_deferred_data()))
++                })
++            })
++            .context("failed while waiting for shared WAL I/O progress")?;
++        }
++    }
++}
++
+ #[allow(clippy::too_many_arguments)]
+ fn run_worker<B: WorkerBuffer>(
+     ring: &mut io_uring::IoUring,
+@@ -5927,17 +6882,41 @@ pub(crate) fn build_staged_sqe(
+     staged: StagedSqe,
+     async_write_min_bytes: Option<usize>,
+     durability_mode: WalSqeDurabilityMode,
++) -> Result<(WorkerSqeTag, io_uring::squeue::Entry)> {
++    build_staged_sqe_for_fd(
++        staged,
++        WAL_FD_INDEX,
++        0,
++        async_write_min_bytes,
++        durability_mode,
++        false,
++    )
++}
++
++fn build_staged_sqe_for_fd(
++    staged: StagedSqe,
++    fd_index: u32,
++    slot_idx: u8,
++    async_write_min_bytes: Option<usize>,
++    durability_mode: WalSqeDurabilityMode,
++    shared: bool,
+ ) -> Result<(WorkerSqeTag, io_uring::squeue::Entry)> {
+     let rw_flags = match durability_mode {
+         WalSqeDurabilityMode::BufferedFsync => 0,
+         WalSqeDurabilityMode::DirectDsync => libc::RWF_DSYNC,
+     };
++    let encode_tag = |tag: WorkerSqeTag| {
++        if shared {
++            encode_shared_sqe_user_data(slot_idx, tag)
++        } else {
++            tag.encode()
++        }
++    };
+     match staged {
+         StagedSqe::Data(submission) => {
+             let tag = WorkerSqeTag::data(submission.request_id);
+-            let user_data = tag
+-                .encode()
+-                .map_err(|error| anyhow!("invalid WAL DATA SQE tag: {error:?}"))?;
++            let user_data =
++                encode_tag(tag).map_err(|error| anyhow!("invalid WAL DATA SQE tag: {error:?}"))?;
+             let flags =
+                 if async_write_min_bytes.is_some_and(|minimum| submission.write_len >= minimum) {
+                     io_uring::squeue::Flags::ASYNC
+@@ -5946,7 +6925,7 @@ pub(crate) fn build_staged_sqe(
+                 };
+             let sqe = if let Some(iovecs_ptr) = submission.iovecs_ptr {
+                 io_uring::opcode::Writev::new(
+-                    io_uring::types::Fixed(WAL_FD_INDEX),
++                    io_uring::types::Fixed(fd_index),
+                     iovecs_ptr,
+                     submission.iovecs_len,
+                 )
+@@ -5957,7 +6936,7 @@ pub(crate) fn build_staged_sqe(
+                 .user_data(user_data)
+             } else {
+                 io_uring::opcode::Write::new(
+-                    io_uring::types::Fixed(WAL_FD_INDEX),
++                    io_uring::types::Fixed(fd_index),
+                     submission.buffer_ptr,
+                     submission.write_len as u32,
+                 )
+@@ -5974,12 +6953,11 @@ pub(crate) fn build_staged_sqe(
+                 kind: submission.kind,
+                 token: submission.token,
+             };
+-            let user_data = tag
+-                .encode()
++            let user_data = encode_tag(tag)
+                 .map_err(|error| anyhow!("invalid WAL durability SQE tag: {error:?}"))?;
+             let sqe = match submission.kind {
+                 WorkerSqeKind::FrontierWrite => io_uring::opcode::Write::new(
+-                    io_uring::types::Fixed(WAL_FD_INDEX),
++                    io_uring::types::Fixed(fd_index),
+                     submission.buffer_ptr,
+                     submission.write_len as u32,
+                 )
+@@ -5988,7 +6966,7 @@ pub(crate) fn build_staged_sqe(
+                 .build()
+                 .user_data(user_data),
+                 WorkerSqeKind::Fsync => {
+-                    io_uring::opcode::Fsync::new(io_uring::types::Fixed(WAL_FD_INDEX))
++                    io_uring::opcode::Fsync::new(io_uring::types::Fixed(fd_index))
+                         .flags(io_uring::types::FsyncFlags::DATASYNC)
+                         .build()
+                         .user_data(user_data)
+@@ -8698,7 +9676,7 @@ mod tests {
+             sync_progress: Arc::new(WalSyncProgress::default()),
+             completions: Some(completions),
+             failure_events: Some(failure_events),
+-            join: Some(join),
++            join: Some(super::WorkerThreadJoin::Dedicated(join)),
+             shutdown_sent: false,
+         };
+ 
+@@ -13448,4 +14426,37 @@ mod tests {
+         assert_eq!(core.group_count(), 0);
+         Ok(())
+     }
++
++    #[test]
++    fn shared_sqe_user_data_round_trips_and_checks_bounds() -> Result<()> {
++        for slot in [0_u8, 1, 7, 63] {
++            for tag in [
++                super::WorkerSqeTag::data(super::RequestId(0)),
++                super::WorkerSqeTag::frontier_write(42),
++                super::WorkerSqeTag::fsync(super::SHARED_SQE_TOKEN_MASK),
++            ] {
++                let raw = super::encode_shared_sqe_user_data(slot, tag)
++                    .map_err(|e| anyhow!("encode failed: {e:?}"))?;
++                let (decoded_slot, decoded_tag) = super::decode_shared_sqe_user_data(raw)
++                    .map_err(|e| anyhow!("decode failed: {e:?}"))?;
++                assert_eq!(decoded_slot, slot);
++                assert_eq!(decoded_tag, tag);
++            }
++        }
++        assert!(
++            super::encode_shared_sqe_user_data(
++                64,
++                super::WorkerSqeTag::data(super::RequestId(1)),
++            )
++            .is_err()
++        );
++        assert!(
++            super::encode_shared_sqe_user_data(
++                0,
++                super::WorkerSqeTag::fsync(super::SHARED_SQE_TOKEN_MASK + 1),
++            )
++            .is_err()
++        );
++        Ok(())
++    }
+ }
+diff --git a/kv-engine/src/wal/v8/leader.rs b/kv-engine/src/wal/v8/leader.rs
+index 162dc148895e877d884500a98b698d8f50d8f54a..b88e4f3a4d9958991e177c4d46fc476d009a0919 100644
+--- a/kv-engine/src/wal/v8/leader.rs
++++ b/kv-engine/src/wal/v8/leader.rs
+@@ -1417,6 +1417,21 @@ impl WalV8CoalesceTargetPolicy {
+                 );
+                 Ok(Some(Self::PointOnly(8)))
+             }
++            other if other.starts_with("point-target") => {
++                let raw = &other["point-target".len()..];
++                let target = raw.parse::<usize>().with_context(|| {
++                    format!("invalid TOYKV_WAL_V8_COALESCING {other:?}; expected `dynamic` or `point-target<1..=64>`")
++                })?;
++                ensure!(
++                    (1..=64).contains(&target),
++                    "invalid TOYKV_WAL_V8_COALESCING {other:?}; expected target in 1..=64"
++                );
++                ensure!(
++                    progress_mode == WalV8ProgressMode::Cursor && direct_completion_enabled,
++                    "TOYKV_WAL_V8_COALESCING={other} requires Cursor progress mode and direct completion"
++                );
++                Ok(Some(Self::PointOnly(target)))
++            }
+             _ => anyhow::bail!(
+                 "invalid TOYKV_WAL_V8_COALESCING {value:?}; expected `dynamic` or `point-target8`"
+             ),
+@@ -2083,6 +2098,46 @@ fn data_writev_max_iovecs_from_environment() -> Result<Option<usize>> {
+     )
+ }
+ 
++fn placement_batch_config_from_environment() -> Result<(usize, u64)> {
++    let min_tickets = match std::env::var_os("TOYKV_WAL_V8_PLACEMENT_BATCH_MIN_TICKETS") {
++        None => 0_usize,
++        Some(raw) => {
++            let text = raw
++                .to_str()
++                .context("TOYKV_WAL_V8_PLACEMENT_BATCH_MIN_TICKETS must be valid UTF-8")?;
++            let parsed = text
++                .parse::<usize>()
++                .context("invalid TOYKV_WAL_V8_PLACEMENT_BATCH_MIN_TICKETS")?;
++            ensure!(
++                parsed == 0 || (2..=32).contains(&parsed),
++                "TOYKV_WAL_V8_PLACEMENT_BATCH_MIN_TICKETS must be 0 or in 2..=32, got {parsed}"
++            );
++            parsed
++        }
++    };
++    let max_wait_us = match std::env::var_os("TOYKV_WAL_V8_PLACEMENT_BATCH_MAX_WAIT_US") {
++        None => 0_u64,
++        Some(raw) => {
++            let text = raw
++                .to_str()
++                .context("TOYKV_WAL_V8_PLACEMENT_BATCH_MAX_WAIT_US must be valid UTF-8")?;
++            let parsed = text
++                .parse::<u64>()
++                .context("invalid TOYKV_WAL_V8_PLACEMENT_BATCH_MAX_WAIT_US")?;
++            ensure!(
++                parsed <= 1_000,
++                "TOYKV_WAL_V8_PLACEMENT_BATCH_MAX_WAIT_US must be in 0..=1000, got {parsed}"
++            );
++            parsed
++        }
++    };
++    ensure!(
++        (min_tickets > 0) == (max_wait_us > 0),
++        "TOYKV_WAL_V8_PLACEMENT_BATCH_MIN_TICKETS={min_tickets} and TOYKV_WAL_V8_PLACEMENT_BATCH_MAX_WAIT_US={max_wait_us} must both be 0 or both be non-zero"
++    );
++    Ok((min_tickets, max_wait_us))
++}
++
+ fn data_writev_coalesce_target_from_value(value: Option<&std::ffi::OsStr>) -> Result<usize> {
+     let Some(raw) = value else {
+         return Ok(0);
+@@ -2415,6 +2470,10 @@ pub(crate) enum WalV8WorkerCoalesceMode {
+     Fixed50Us,
+     #[cfg(feature = "bench")]
+     Fixed100Us,
++    FixedUs {
++        us: u64,
++        unconditional: bool,
++    },
+ }
+ 
+ impl WalV8WorkerCoalesceMode {
+@@ -2468,6 +2527,7 @@ impl WalV8WorkerCoalesceMode {
+             Self::Fixed50Us => Duration::from_micros(50),
+             #[cfg(feature = "bench")]
+             Self::Fixed100Us => Duration::from_micros(100),
++            Self::FixedUs { us, .. } => Duration::from_micros(us),
+         }
+     }
+ 
+@@ -2482,6 +2542,7 @@ impl WalV8WorkerCoalesceMode {
+             Self::Fixed25Us => "25us",
+             Self::Fixed50Us => "50us",
+             Self::Fixed100Us => "100us",
++            Self::FixedUs { .. } => "fixed_us",
+         }
+     }
+ }
+@@ -3036,6 +3097,27 @@ fn resolve_durability_settings_from_values(
+     } else {
+         base.worker_coalesce_mode
+     };
++    let worker_coalesce_mode = if let Some(raw_us) =
++        std::env::var_os("TOYKV_WAL_V8_WORKER_COALESCE_US")
++    {
++        let text = raw_us
++            .to_str()
++            .context("TOYKV_WAL_V8_WORKER_COALESCE_US must be valid UTF-8")?;
++        let us = text
++            .parse::<u64>()
++            .context("invalid TOYKV_WAL_V8_WORKER_COALESCE_US")?;
++        ensure!(
++            us <= 1_000,
++            "TOYKV_WAL_V8_WORKER_COALESCE_US must be in 0..=1000, got {us}"
++        );
++        let unconditional = match std::env::var_os("TOYKV_WAL_V8_WORKER_COALESCE_UNCONDITIONAL") {
++            Some(v) => matches!(v.to_str(), Some("1" | "true" | "TRUE")),
++            None => false,
++        };
++        WalV8WorkerCoalesceMode::FixedUs { us, unconditional }
++    } else {
++        worker_coalesce_mode
++    };
+     #[cfg(feature = "bench")]
+     let worker_coordinator_retry_us =
+         if std::env::var_os(WAL_V8_WORKER_COORDINATOR_RETRY_US_ENV).is_some() {
+@@ -9576,11 +9658,12 @@ struct WalV8CoalesceOutcome {
+ 
+ type WalV8WorkerDurabilityFactory = Box<
+     dyn FnOnce(
+-        Arc<crate::wal::parallel_worker::WalSyncProgress>,
+-        Arc<crossbeam_queue::SegQueue<u64>>,
+-        Arc<Condvar>,
+-        Arc<ArrayQueue<WalV8DataBuffer>>,
+-    ) -> Box<dyn DurabilityCqeHandler<WalV8DataBuffer> + Send>,
++            Arc<crate::wal::parallel_worker::WalSyncProgress>,
++            Arc<crossbeam_queue::SegQueue<u64>>,
++            Arc<Condvar>,
++            Arc<ArrayQueue<WalV8DataBuffer>>,
++        ) -> Box<dyn DurabilityCqeHandler<WalV8DataBuffer> + Send>
++        + Send,
+ >;
+ 
+ struct WalV8ParallelIoConfig {
+@@ -9999,6 +10082,115 @@ impl WalV8ParallelIo {
+         }))
+     }
+ 
++    #[allow(clippy::too_many_arguments)]
++    fn from_shared_embedded_worker(
++        worker: IoWorker<WalV8DataBuffer>,
++        coordinator: WalV8ParallelCoordinator,
++        first_ticket: u64,
++        pending_frontier_offsets: Arc<crossbeam_queue::SegQueue<u64>>,
++        frames_ready: Arc<Condvar>,
++        progress_tokens: Option<Receiver<()>>,
++        extent_preallocator: Option<Arc<WalV8ExtentPreallocator>>,
++        #[cfg(feature = "bench")] extent_preparation: Option<Arc<WalV8SlidingExtentPreparation>>,
++        coalesce_ready_target: WalV8CoalesceTargetPolicy,
++        #[cfg(feature = "bench")] submit_any_ready_ticket: bool,
++        #[cfg(feature = "bench")] point_direct_frame_enabled: bool,
++        deferred_placement: bool,
++        page_packing: bool,
++        deferred_incoming: Option<
++            Arc<
++                crossbeam_queue::SegQueue<
++                    super::placement::DeferredDataTicket<WalV8DeferredDataBuffer>,
++                >,
++            >,
++        >,
++    ) -> Arc<Self> {
++        let wake_handle = worker.wake_handle();
++        coordinator.set_embedded_worker_wake(Arc::clone(&wake_handle));
++        if let Some(preallocator) = extent_preallocator.as_ref() {
++            preallocator.set_embedded_worker_wake(Arc::clone(&wake_handle));
++        }
++        let client = worker.client();
++        let progress = worker.sync_progress();
++        progress.initialize_frontiers(first_ticket);
++        progress.suppress_commit_group_metrics();
++        #[cfg(not(feature = "bench"))]
++        let submit_any_ready_ticket = false;
++
++        Arc::new(Self {
++            data_backend: WalV8DataBackend::Worker {
++                client,
++                worker: Mutex::new(Some(worker)),
++                generation: std::sync::atomic::AtomicU64::new(0),
++            },
++            submission: Mutex::new(WalV8SubmissionState {
++                next_ticket: first_ticket,
++                next_file_offset: None,
++                pending: BTreeMap::new(),
++                frontier_offsets: BTreeSet::new(),
++                submit_any_ready_ticket,
++                packing: false,
++                #[cfg(test)]
++                group_wait_cutoff: None,
++                #[cfg(test)]
++                submitted_group_snapshots: Vec::new(),
++                #[cfg(test)]
++                ordered_single_frame_submit_count: 0,
++                #[cfg(feature = "bench")]
++                data_submit_hol: None,
++            }),
++            in_flight_credit_transfers: std::sync::atomic::AtomicUsize::new(0),
++            pending_frontier_offsets,
++            frames_ready,
++            #[cfg(test)]
++            group_join_micros: std::sync::atomic::AtomicU64::new(
++                DATA_GROUP_JOIN_BUDGET.as_micros() as u64,
++            ),
++            coordinator,
++            progress,
++            #[cfg(feature = "bench")]
++            point_direct_frame_enabled,
++            deferred_placement,
++            page_packing,
++            deferred_incoming,
++            worker_wake: Some(wake_handle),
++            #[cfg(feature = "bench")]
++            profile: arc_swap::ArcSwapOption::empty(),
++            #[cfg(feature = "bench")]
++            hol_diagnostics_enabled: std::sync::atomic::AtomicBool::new(false),
++            extent_preallocator,
++            #[cfg(feature = "bench")]
++            extent_preparation,
++            completion_events: None,
++            direct_completions: None,
++            solo_local_completion: Mutex::new(None),
++            #[cfg(test)]
++            solo_write_hook: Mutex::new(None),
++            #[cfg(test)]
++            frontier_write_fail_once: AtomicBool::new(false),
++            #[cfg(test)]
++            fdatasync_fail_once: AtomicBool::new(false),
++            coalesce_ready_target,
++            #[cfg(feature = "bench")]
++            coalesce_ready_target_hits: AtomicU64::new(0),
++            #[cfg(feature = "bench")]
++            coalesce_target_eligible_cycles: AtomicU64::new(0),
++            #[cfg(feature = "bench")]
++            coalesce_target_mixed_fallback_cycles: AtomicU64::new(0),
++            #[cfg(feature = "bench")]
++            coalesce_target_initial_hits: AtomicU64::new(0),
++            #[cfg(feature = "bench")]
++            coalesce_target_after_wake_hits: AtomicU64::new(0),
++            #[cfg(test)]
++            progress_wait_hook: Mutex::new(None),
++            #[cfg(test)]
++            completion_reap_hook: Arc::new(Mutex::new(None)),
++            progress_tokens,
++            shutdown_started: Arc::new(AtomicBool::new(false)),
++            completion_thread: Mutex::new(None),
++        })
++    }
++
+     fn advance_and_snapshot(
+         &self,
+         driver: &mut WalV8DurabilityDriver,
+@@ -12899,9 +13091,16 @@ impl WalV8DurabilityStateMachine {
+                 WalV8CoalesceTargetPolicy::Always(target) => ready_len >= target,
+                 WalV8CoalesceTargetPolicy::PointOnly(target) => !has_batch && ready_len >= target,
+             };
++            let unconditional = matches!(
++                worker_coalesce_mode,
++                WalV8WorkerCoalesceMode::FixedUs {
++                    unconditional: true,
++                    ..
++                }
++            );
+             if now < deadline
+                 && !target_reached
+-                && has_more_admitted
++                && (unconditional || has_more_admitted)
+                 && (!inflight_aware || inflight_data_sqes > 0)
+             {
+                 return Ok(DurabilityNextOp::None);
+@@ -12947,9 +13146,16 @@ impl WalV8DurabilityStateMachine {
+                 WalV8CoalesceTargetPolicy::PointOnly(target) => !has_batch && ready_len >= target,
+             };
+             let coalesce_budget = worker_coalesce_mode.budget(last_sync_latency, has_batch);
++            let unconditional = matches!(
++                worker_coalesce_mode,
++                WalV8WorkerCoalesceMode::FixedUs {
++                    unconditional: true,
++                    ..
++                }
++            );
+             let should_coalesce = !coalesce_budget.is_zero()
+                 && !target_reached
+-                && has_more_admitted
++                && (unconditional || has_more_admitted)
+                 && (!inflight_aware || inflight_data_sqes > 0);
+             if should_coalesce {
+                 self.enter_coalescing(now + coalesce_budget)?;
+@@ -14299,6 +14505,9 @@ struct WalV8WorkerDurabilityHandler {
+     >,
+     deferred_queue: Option<super::placement::WalV8DeferredPlacementQueue<WalV8DeferredDataBuffer>>,
+     deferred_page_packing: bool,
++    placement_batch_min_tickets: usize,
++    placement_batch_max_wait_us: u64,
++    deferred_placement_hold_deadline: Option<(u64, Instant)>,
+     data_buffer_pool: Option<Arc<ArrayQueue<WalV8DataBuffer>>>,
+     pending_extent_tickets: VecDeque<super::placement::PlacedDataTicket<WalV8DeferredDataBuffer>>,
+     deferred_frontier_offsets: BTreeSet<u64>,
+@@ -14395,6 +14604,9 @@ impl WalV8WorkerDurabilityHandler {
+             deferred_incoming: None,
+             deferred_queue: None,
+             deferred_page_packing: false,
++            placement_batch_min_tickets: 0,
++            placement_batch_max_wait_us: 0,
++            deferred_placement_hold_deadline: None,
+             data_buffer_pool: None,
+             pending_extent_tickets: VecDeque::new(),
+             deferred_frontier_offsets: BTreeSet::new(),
+@@ -14576,6 +14788,7 @@ impl WalV8WorkerDurabilityHandler {
+         }
+         self.deferred_retry_after = None;
+         self.deferred_tail_hold_deadline = None;
++        self.deferred_placement_hold_deadline = None;
+         self.deferred_extent_pending_deadline = None;
+         #[cfg(feature = "bench")]
+         {
+@@ -16405,6 +16618,34 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
+ 
+         #[cfg(feature = "bench")]
+         drop(_cpu_deferred_stage);
++        if self.deferred_page_packing
++            && self.placement_batch_min_tickets > 1
++            && self.placement_batch_max_wait_us > 0
++            && !extent_blocked
++            && self.pending_extent_tickets.is_empty()
++            && ready_tickets.is_empty()
++            && !self.state_machine.coordinator.is_closed()
++            && !self.state_machine.coordinator.is_poisoned()
++        {
++            let head_ticket = queue.next_place_ticket();
++            let contiguous = queue.contiguous_ready_count(self.placement_batch_min_tickets);
++            if contiguous > 0 && contiguous < self.placement_batch_min_tickets {
++                let hold_deadline = match self.deferred_placement_hold_deadline {
++                    Some((t, d)) if t == head_ticket => d,
++                    _ => now + Duration::from_micros(self.placement_batch_max_wait_us),
++                };
++                if now < hold_deadline {
++                    self.deferred_placement_hold_deadline = Some((head_ticket, hold_deadline));
++                    self.deferred_retry_after = Some(hold_deadline);
++                    return Ok((Vec::new(), false));
++                }
++                self.deferred_placement_hold_deadline = None;
++            } else {
++                self.deferred_placement_hold_deadline = None;
++            }
++        } else if self.deferred_placement_hold_deadline.is_some() {
++            self.deferred_placement_hold_deadline = None;
++        }
+         let mut budget_exhausted = false;
+         if !extent_blocked
+             && self.pending_extent_tickets.is_empty()
+@@ -17411,6 +17652,236 @@ impl WalV8AdmissionPublisher for WalV8LeaderAdmissionPublisher<'_> {
+     }
+ }
+ 
++struct PreparedParallelLaneParts {
++    worker_file: File,
++    worker_durability_enabled: bool,
++    requested_segment_driver_enabled: bool,
++    frontier_file: File,
++    sync_file: File,
++    header: WalV8Header,
++    physical_header_digest: [u8; 32],
++    initial_prefix_digest: digest::WalV8Digest,
++    coordinator: WalV8ParallelCoordinator,
++    extent_preallocator: Option<Arc<WalV8ExtentPreallocator>>,
++    #[cfg(feature = "bench")]
++    extent_preparation: Option<Arc<WalV8SlidingExtentPreparation>>,
++    worker_durability_factory: Option<WalV8WorkerDurabilityFactory>,
++    reservation_owner: Option<Arc<WalV8ReservationOwner>>,
++    frontier: Arc<Mutex<WalV8ParallelFrontier>>,
++    durable_seal_end: Arc<AtomicU64>,
++    ticket_resources: Arc<Mutex<BTreeMap<u64, WalV8TicketResources>>>,
++    max_file_size: u64,
++    installed_dev: u64,
++    installed_ino: u64,
++    initial_ticket: u64,
++    #[cfg(feature = "bench")]
++    io_diagnostics: WalIoDiagnostics,
++    #[cfg(feature = "bench")]
++    worker_critical_path: Option<Arc<Mutex<crate::wal::WalWorkerCriticalPathSnapshot>>>,
++    #[cfg(feature = "bench")]
++    worker_durability_counters: Arc<WorkerDurabilityCounters>,
++    point_buffer_preallocation_enabled: bool,
++    effective_config: WalV8EffectiveConfig,
++    effective_page_packing: bool,
++    deferred_incoming: Option<
++        Arc<
++            crossbeam_queue::SegQueue<
++                super::placement::DeferredDataTicket<WalV8DeferredDataBuffer>,
++            >,
++        >,
++    >,
++    #[cfg(feature = "bench")]
++    link_frontier_sync: bool,
++    #[cfg(feature = "bench")]
++    profile: arc_swap::ArcSwapOption<crate::mem_table::WriteProfile>,
++    #[cfg(test)]
++    worker_group_limit: Option<usize>,
++    #[cfg(test)]
++    before_off_lock_resource_retire_hook: Arc<WalV8DriverTestHook>,
++    #[cfg(test)]
++    after_publish_before_frontier_update_hook: Arc<WalV8DriverTestHook>,
++    #[cfg(test)]
++    on_data_completion_deferred_hook: Arc<WalV8DriverTestHook>,
++    #[cfg(test)]
++    test_data_writev_sqe_count: Arc<AtomicU64>,
++    #[cfg(all(feature = "bench", test))]
++    worker_sync_fdatasync_fail_once: Arc<AtomicBool>,
++    #[cfg(all(feature = "bench", test))]
++    worker_sync_fdatasync_calls: Arc<AtomicU64>,
++}
++
++/// Opaque specification for one embedded-durability lane sharing a multi-lane worker thread.
++pub(crate) struct WalV8SharedLaneSpec(
++    crate::wal::parallel_worker::SharedEmbeddedLaneSpec<WalV8DataBuffer>,
++);
++
++/// Spawn one shared `io_uring` worker thread for `lanes` and finish their parallel writers.
++pub(crate) fn spawn_shared_worker_lanes(
++    lanes: Vec<(WalV8SharedLaneSpec, WalV8PendingSharedParallelWriter)>,
++) -> Result<Vec<WalV8ParallelWriter>> {
++    let mut specs = Vec::with_capacity(lanes.len());
++    let mut pendings = Vec::with_capacity(lanes.len());
++    for (spec, pending) in lanes {
++        specs.push(spec.0);
++        pendings.push(pending);
++    }
++    let workers = IoWorker::spawn_shared_embedded_durability_group(specs)?;
++    pendings
++        .into_iter()
++        .zip(workers)
++        .map(|(pending, worker)| pending.finish(worker))
++        .collect()
++}
++
++/// Prepared lane state waiting for its shared [`IoWorker`] handle.
++pub(crate) struct WalV8PendingSharedParallelWriter {
++    requested_segment_driver_enabled: bool,
++    frontier_file: File,
++    sync_file: File,
++    header: WalV8Header,
++    physical_header_digest: [u8; 32],
++    initial_prefix_digest: digest::WalV8Digest,
++    coordinator: WalV8ParallelCoordinator,
++    pending_frontier_offsets: Arc<crossbeam_queue::SegQueue<u64>>,
++    frames_ready: Arc<Condvar>,
++    progress_tokens: Option<Receiver<()>>,
++    extent_preallocator: Option<Arc<WalV8ExtentPreallocator>>,
++    #[cfg(feature = "bench")]
++    extent_preparation: Option<Arc<WalV8SlidingExtentPreparation>>,
++    reservation_owner: Option<Arc<WalV8ReservationOwner>>,
++    frontier: Arc<Mutex<WalV8ParallelFrontier>>,
++    durable_seal_end: Arc<AtomicU64>,
++    ticket_resources: Arc<Mutex<BTreeMap<u64, WalV8TicketResources>>>,
++    max_file_size: u64,
++    installed_dev: u64,
++    installed_ino: u64,
++    initial_ticket: u64,
++    #[cfg(feature = "bench")]
++    io_diagnostics: WalIoDiagnostics,
++    #[cfg(feature = "bench")]
++    worker_critical_path: Option<Arc<Mutex<crate::wal::WalWorkerCriticalPathSnapshot>>>,
++    #[cfg(feature = "bench")]
++    worker_durability_counters: Arc<WorkerDurabilityCounters>,
++    point_buffer_preallocation_enabled: bool,
++    effective_config: WalV8EffectiveConfig,
++    effective_page_packing: bool,
++    deferred_incoming: Option<
++        Arc<
++            crossbeam_queue::SegQueue<
++                super::placement::DeferredDataTicket<WalV8DeferredDataBuffer>,
++            >,
++        >,
++    >,
++    #[cfg(feature = "bench")]
++    link_frontier_sync: bool,
++    #[cfg(feature = "bench")]
++    profile: arc_swap::ArcSwapOption<crate::mem_table::WriteProfile>,
++    #[cfg(test)]
++    before_off_lock_resource_retire_hook: Arc<WalV8DriverTestHook>,
++    #[cfg(test)]
++    after_publish_before_frontier_update_hook: Arc<WalV8DriverTestHook>,
++    #[cfg(test)]
++    on_data_completion_deferred_hook: Arc<WalV8DriverTestHook>,
++    #[cfg(test)]
++    test_data_writev_sqe_count: Arc<AtomicU64>,
++    #[cfg(all(feature = "bench", test))]
++    worker_sync_fdatasync_fail_once: Arc<AtomicBool>,
++    #[cfg(all(feature = "bench", test))]
++    worker_sync_fdatasync_calls: Arc<AtomicU64>,
++}
++
++impl WalV8PendingSharedParallelWriter {
++    fn finish(self, worker: IoWorker<WalV8DataBuffer>) -> Result<WalV8ParallelWriter> {
++        let io = WalV8ParallelIo::from_shared_embedded_worker(
++            worker,
++            self.coordinator.clone(),
++            self.initial_ticket,
++            self.pending_frontier_offsets,
++            self.frames_ready,
++            self.progress_tokens,
++            self.extent_preallocator,
++            #[cfg(feature = "bench")]
++            self.extent_preparation,
++            self.effective_config.coalesce_policy,
++            #[cfg(feature = "bench")]
++            self.effective_config.data_submit_ready_order,
++            #[cfg(feature = "bench")]
++            self.effective_config.point_direct_frame_enabled,
++            self.effective_config.deferred_placement,
++            self.effective_page_packing,
++            self.deferred_incoming,
++        );
++        #[cfg(feature = "bench")]
++        if let Some(profile) = self.profile.load_full() {
++            io.set_profile(profile);
++        }
++
++        Ok(WalV8ParallelWriter {
++            segment_driver_enabled: false,
++            worker_durability_enabled: true,
++            requested_segment_driver_enabled: self.requested_segment_driver_enabled,
++            #[cfg(test)]
++            before_driver_progress_wait: Mutex::new(None),
++            #[cfg(test)]
++            before_driver_sync: Mutex::new(None),
++            #[cfg(test)]
++            before_sync_frontier_barrier: Mutex::new(None),
++            #[cfg(test)]
++            before_close_frontier_barrier: Mutex::new(None),
++            #[cfg(test)]
++            before_off_lock_resource_retire_hook: self.before_off_lock_resource_retire_hook,
++            #[cfg(test)]
++            after_publish_before_frontier_update_hook:
++                self.after_publish_before_frontier_update_hook,
++            #[cfg(test)]
++            on_data_completion_deferred_hook: self.on_data_completion_deferred_hook,
++            #[cfg(test)]
++            test_data_writev_sqe_count: self.test_data_writev_sqe_count,
++            #[cfg(all(feature = "bench", test))]
++            worker_sync_fdatasync_fail_once: self.worker_sync_fdatasync_fail_once,
++            #[cfg(all(feature = "bench", test))]
++            worker_sync_fdatasync_calls: self.worker_sync_fdatasync_calls,
++            frontier_file: self.frontier_file,
++            sync_file: self.sync_file,
++            header: self.header,
++            physical_header_digest: self.physical_header_digest,
++            initial_prefix_digest: self.initial_prefix_digest,
++            coordinator: self.coordinator,
++            io,
++            reservation_owner: self.reservation_owner,
++            frontier: self.frontier,
++            durable_seal_end: self.durable_seal_end,
++            ticket_resources: self.ticket_resources,
++            max_file_size: self.max_file_size,
++            installed_dev: self.installed_dev,
++            installed_ino: self.installed_ino,
++            #[cfg(feature = "bench")]
++            initial_ticket: self.initial_ticket,
++            #[cfg(feature = "bench")]
++            io_diagnostics: self.io_diagnostics,
++            #[cfg(feature = "bench")]
++            worker_critical_path: self.worker_critical_path,
++            #[cfg(feature = "bench")]
++            worker_durability_counters: self.worker_durability_counters,
++            point_buffer_preallocation_enabled: self.point_buffer_preallocation_enabled,
++            effective_config: self.effective_config,
++            #[cfg(feature = "bench")]
++            link_frontier_sync: self.link_frontier_sync,
++            #[cfg(test)]
++            point_buffer_preallocation_test_override: AtomicBool::new(false),
++            #[cfg(feature = "bench")]
++            point_buffer_preallocation_attempts: AtomicU64::new(0),
++            #[cfg(any(test, feature = "bench"))]
++            point_buffer_preallocation_hits: AtomicU64::new(0),
++            #[cfg(feature = "bench")]
++            point_buffer_preallocation_fallbacks: AtomicU64::new(0),
++            point_buffer_preallocations_in_flight: Arc::new(AtomicUsize::new(0)),
++            #[cfg(feature = "bench")]
++            profile: self.profile,
++        })
++    }
++}
++
+ impl WalV8LeaderWriter {
+     /// Resume a writer with image-bound source and recovery-workspace charges
+     /// using an already-resolved inflight ticket window when provided.
+@@ -17823,6 +18294,111 @@ impl WalV8LeaderWriter {
+         )
+     }
+ 
++    /// Prepare one embedded-durability lane to run on a shared multi-lane [`IoWorker`].
++    pub(crate) fn prepare_shared_worker_lane(
++        self,
++        worker_file: File,
++        requested: WalV8RequestedConfig,
++    ) -> Result<(WalV8SharedLaneSpec, WalV8PendingSharedParallelWriter)> {
++        let prepared = self.prepare_parallel_lane_parts(
++            worker_file,
++            requested,
++            #[cfg(test)]
++            None,
++            #[cfg(test)]
++            None,
++        )?;
++        ensure!(
++            prepared.effective_config.data_backend == WalV8DataBackendKind::Worker
++                && prepared.worker_durability_enabled,
++            "shared multi-lane WAL worker requires embedded Worker durability"
++        );
++        let factory = prepared
++            .worker_durability_factory
++            .context("shared multi-lane WAL worker missing durability handler factory")?;
++        let pending_frontier_offsets = Arc::new(crossbeam_queue::SegQueue::new());
++        let frames_ready = Arc::new(Condvar::new());
++        prepared
++            .coordinator
++            .set_frames_ready_condvar(Arc::clone(&frames_ready));
++        let progress_tokens = prepared.coordinator.take_progress_token_receiver()?;
++        let pool_cap = if prepared.effective_page_packing {
++            prepared.coordinator.max_inflight_tickets().clamp(64, 512)
++        } else {
++            1
++        };
++        let buffer_pool = Arc::new(ArrayQueue::<WalV8DataBuffer>::new(pool_cap));
++        let offsets = Arc::clone(&pending_frontier_offsets);
++        let ready_cv = Arc::clone(&frames_ready);
++        let pool_for_factory = Arc::clone(&buffer_pool);
++        #[cfg(feature = "bench")]
++        let submit_any_ready_ticket = prepared.effective_config.data_submit_ready_order;
++        #[cfg(not(feature = "bench"))]
++        let submit_any_ready_ticket = false;
++        let spec = crate::wal::parallel_worker::SharedEmbeddedLaneSpec {
++            wal_file: Arc::new(prepared.worker_file),
++            buffer_pool,
++            async_write_min_bytes: None,
++            allow_out_of_order_groups: submit_any_ready_ticket,
++            completion_handle: prepared.coordinator.worker_completion_handle(),
++            group_limit: prepared.coordinator.max_inflight_tickets(),
++            make_handler: Box::new(move |progress| {
++                factory(progress, offsets, ready_cv, pool_for_factory)
++            }),
++        };
++        let pending = WalV8PendingSharedParallelWriter {
++            requested_segment_driver_enabled: prepared.requested_segment_driver_enabled,
++            frontier_file: prepared.frontier_file,
++            sync_file: prepared.sync_file,
++            header: prepared.header,
++            physical_header_digest: prepared.physical_header_digest,
++            initial_prefix_digest: prepared.initial_prefix_digest,
++            coordinator: prepared.coordinator,
++            pending_frontier_offsets,
++            frames_ready,
++            progress_tokens,
++            extent_preallocator: prepared.extent_preallocator,
++            #[cfg(feature = "bench")]
++            extent_preparation: prepared.extent_preparation,
++            reservation_owner: prepared.reservation_owner,
++            frontier: prepared.frontier,
++            durable_seal_end: prepared.durable_seal_end,
++            ticket_resources: prepared.ticket_resources,
++            max_file_size: prepared.max_file_size,
++            installed_dev: prepared.installed_dev,
++            installed_ino: prepared.installed_ino,
++            initial_ticket: prepared.initial_ticket,
++            #[cfg(feature = "bench")]
++            io_diagnostics: prepared.io_diagnostics,
++            #[cfg(feature = "bench")]
++            worker_critical_path: prepared.worker_critical_path,
++            #[cfg(feature = "bench")]
++            worker_durability_counters: prepared.worker_durability_counters,
++            point_buffer_preallocation_enabled: prepared.point_buffer_preallocation_enabled,
++            effective_config: prepared.effective_config,
++            effective_page_packing: prepared.effective_page_packing,
++            deferred_incoming: prepared.deferred_incoming,
++            #[cfg(feature = "bench")]
++            link_frontier_sync: prepared.link_frontier_sync,
++            #[cfg(feature = "bench")]
++            profile: prepared.profile,
++            #[cfg(test)]
++            before_off_lock_resource_retire_hook: prepared.before_off_lock_resource_retire_hook,
++            #[cfg(test)]
++            after_publish_before_frontier_update_hook:
++                prepared.after_publish_before_frontier_update_hook,
++            #[cfg(test)]
++            on_data_completion_deferred_hook: prepared.on_data_completion_deferred_hook,
++            #[cfg(test)]
++            test_data_writev_sqe_count: prepared.test_data_writev_sqe_count,
++            #[cfg(all(feature = "bench", test))]
++            worker_sync_fdatasync_fail_once: prepared.worker_sync_fdatasync_fail_once,
++            #[cfg(all(feature = "bench", test))]
++            worker_sync_fdatasync_calls: prepared.worker_sync_fdatasync_calls,
++        };
++        Ok((WalV8SharedLaneSpec(spec), pending))
++    }
++
+     pub(crate) fn into_parallel_with_worker_file_and_progress_mode(
+         self,
+         worker_file: File,
+@@ -17873,12 +18449,122 @@ impl WalV8LeaderWriter {
+     }
+ 
+     fn into_parallel_with_worker_file_config_and_overrides(
+-        mut self,
++        self,
+         worker_file: File,
+         requested: WalV8RequestedConfig,
+         #[cfg(test)] worker_group_limit: Option<usize>,
+         #[cfg(test)] extent_strategy_override: Option<(WalV8ExtentPreparationStrategy, u64)>,
+     ) -> Result<WalV8ParallelWriter> {
++        let prepared = self.prepare_parallel_lane_parts(
++            worker_file,
++            requested,
++            #[cfg(test)]
++            extent_strategy_override,
++            #[cfg(test)]
++            worker_group_limit,
++        )?;
++        let io = WalV8ParallelIo::spawn(
++            prepared.worker_file,
++            prepared.coordinator.clone(),
++            prepared.initial_ticket,
++            prepared.extent_preallocator,
++            WalV8ParallelIoConfig {
++                data_backend: prepared.effective_config.data_backend,
++                solo_direct_serial_point: prepared.effective_config.solo_direct_serial_point,
++                frontier_mode: prepared.effective_config.frontier_mode,
++                #[cfg(feature = "bench")]
++                extent_preparation: prepared.extent_preparation,
++                direct_completion_enabled: prepared.effective_config.direct_completion_enabled,
++                coalesce_ready_target: prepared.effective_config.coalesce_policy,
++                worker_durability_factory: prepared.worker_durability_factory,
++                #[cfg(feature = "bench")]
++                data_submit_ready_order: prepared.effective_config.data_submit_ready_order,
++                #[cfg(feature = "bench")]
++                point_direct_frame_enabled: prepared.effective_config.point_direct_frame_enabled,
++                deferred_placement: prepared.effective_config.deferred_placement,
++                page_packing: prepared.effective_page_packing,
++                deferred_incoming: prepared.deferred_incoming,
++                #[cfg(test)]
++                worker_group_limit: prepared.worker_group_limit,
++            },
++        )?;
++        #[cfg(feature = "bench")]
++        if let Some(profile) = prepared.profile.load_full() {
++            io.set_profile(profile);
++        }
++
++        Ok(WalV8ParallelWriter {
++            segment_driver_enabled: false,
++            worker_durability_enabled: prepared.worker_durability_enabled,
++            requested_segment_driver_enabled: prepared.requested_segment_driver_enabled,
++            #[cfg(test)]
++            before_driver_progress_wait: Mutex::new(None),
++            #[cfg(test)]
++            before_driver_sync: Mutex::new(None),
++            #[cfg(test)]
++            before_sync_frontier_barrier: Mutex::new(None),
++            #[cfg(test)]
++            before_close_frontier_barrier: Mutex::new(None),
++            #[cfg(test)]
++            before_off_lock_resource_retire_hook: prepared.before_off_lock_resource_retire_hook,
++            #[cfg(test)]
++            after_publish_before_frontier_update_hook:
++                prepared.after_publish_before_frontier_update_hook,
++            #[cfg(test)]
++            on_data_completion_deferred_hook: prepared.on_data_completion_deferred_hook,
++            #[cfg(test)]
++            test_data_writev_sqe_count: prepared.test_data_writev_sqe_count,
++            #[cfg(all(feature = "bench", test))]
++            worker_sync_fdatasync_fail_once: prepared.worker_sync_fdatasync_fail_once,
++            #[cfg(all(feature = "bench", test))]
++            worker_sync_fdatasync_calls: prepared.worker_sync_fdatasync_calls,
++            frontier_file: prepared.frontier_file,
++            sync_file: prepared.sync_file,
++            header: prepared.header,
++            physical_header_digest: prepared.physical_header_digest,
++            initial_prefix_digest: prepared.initial_prefix_digest,
++            coordinator: prepared.coordinator,
++            io,
++            reservation_owner: prepared.reservation_owner,
++            frontier: prepared.frontier,
++            durable_seal_end: prepared.durable_seal_end,
++            ticket_resources: prepared.ticket_resources,
++            max_file_size: prepared.max_file_size,
++            installed_dev: prepared.installed_dev,
++            installed_ino: prepared.installed_ino,
++            #[cfg(feature = "bench")]
++            initial_ticket: prepared.initial_ticket,
++            #[cfg(feature = "bench")]
++            io_diagnostics: prepared.io_diagnostics,
++            #[cfg(feature = "bench")]
++            worker_critical_path: prepared.worker_critical_path,
++            #[cfg(feature = "bench")]
++            worker_durability_counters: prepared.worker_durability_counters,
++            point_buffer_preallocation_enabled: prepared.point_buffer_preallocation_enabled,
++            effective_config: prepared.effective_config,
++            #[cfg(feature = "bench")]
++            link_frontier_sync: prepared.link_frontier_sync,
++            #[cfg(test)]
++            point_buffer_preallocation_test_override: AtomicBool::new(false),
++            #[cfg(feature = "bench")]
++            point_buffer_preallocation_attempts: AtomicU64::new(0),
++            #[cfg(any(test, feature = "bench"))]
++            point_buffer_preallocation_hits: AtomicU64::new(0),
++            #[cfg(feature = "bench")]
++            point_buffer_preallocation_fallbacks: AtomicU64::new(0),
++            point_buffer_preallocations_in_flight: Arc::new(AtomicUsize::new(0)),
++            #[cfg(feature = "bench")]
++            profile: prepared.profile,
++        })
++    }
++
++    fn prepare_parallel_lane_parts(
++        mut self,
++        worker_file: File,
++        requested: WalV8RequestedConfig,
++        #[cfg(test)] extent_strategy_override: Option<(WalV8ExtentPreparationStrategy, u64)>,
++        #[cfg(test)] worker_group_limit: Option<usize>,
++    ) -> Result<PreparedParallelLaneParts> {
+         validate_positional_write_handle(&worker_file)
+             .context("validate v8 WAL I/O worker handle")?;
+         let worker_metadata = worker_file
+@@ -18276,6 +18962,8 @@ impl WalV8LeaderWriter {
+                     };
+                 let worker_durability_ready_data_drain_cap =
+                     effective_config.durability_ready_data_drain_cap;
++                let (placement_batch_min_tickets, placement_batch_max_wait_us) =
++                    placement_batch_config_from_environment()?;
+                 #[cfg(feature = "bench")]
+                 let sync_fdatasync_file =
+                     if requested.worker_fsync_mode == WalV8WorkerFsyncMode::SyncFdatasync {
+@@ -18363,6 +19051,8 @@ impl WalV8LeaderWriter {
+                         handler.data_writev_coalesce_policy = worker_data_writev_coalesce_policy;
+                         handler.durability_ready_data_drain_cap =
+                             worker_durability_ready_data_drain_cap;
++                        handler.placement_batch_min_tickets = placement_batch_min_tickets;
++                        handler.placement_batch_max_wait_us = placement_batch_max_wait_us;
+                         if let Some(incoming) = deferred_incoming_for_handler {
+                             handler.enable_deferred_placement(
+                                 incoming,
+@@ -18377,67 +19067,20 @@ impl WalV8LeaderWriter {
+             } else {
+                 None
+             };
+-        let io = WalV8ParallelIo::spawn(
++        Ok(PreparedParallelLaneParts {
+             worker_file,
+-            self.coordinator.clone(),
+-            initial_ticket,
+-            extent_preallocator,
+-            WalV8ParallelIoConfig {
+-                data_backend: effective_config.data_backend,
+-                solo_direct_serial_point: effective_config.solo_direct_serial_point,
+-                frontier_mode: effective_config.frontier_mode,
+-                #[cfg(feature = "bench")]
+-                extent_preparation: _extent_preparation,
+-                direct_completion_enabled: effective_config.direct_completion_enabled,
+-                coalesce_ready_target,
+-                worker_durability_factory,
+-                #[cfg(feature = "bench")]
+-                data_submit_ready_order: effective_config.data_submit_ready_order,
+-                #[cfg(feature = "bench")]
+-                point_direct_frame_enabled: effective_config.point_direct_frame_enabled,
+-                deferred_placement: effective_config.deferred_placement,
+-                page_packing: effective_page_packing,
+-                deferred_incoming,
+-                #[cfg(test)]
+-                worker_group_limit,
+-            },
+-        )?;
+-        #[cfg(feature = "bench")]
+-        if let Some(profile) = profile {
+-            io.set_profile(profile);
+-        }
+-
+-        Ok(WalV8ParallelWriter {
+-            segment_driver_enabled: false,
+             worker_durability_enabled,
+             requested_segment_driver_enabled: requested.segment_durability_driver_enabled,
+-            #[cfg(test)]
+-            before_driver_progress_wait: Mutex::new(None),
+-            #[cfg(test)]
+-            before_driver_sync: Mutex::new(None),
+-            #[cfg(test)]
+-            before_sync_frontier_barrier: Mutex::new(None),
+-            #[cfg(test)]
+-            before_close_frontier_barrier: Mutex::new(None),
+-            #[cfg(test)]
+-            before_off_lock_resource_retire_hook,
+-            #[cfg(test)]
+-            after_publish_before_frontier_update_hook,
+-            #[cfg(test)]
+-            on_data_completion_deferred_hook,
+-            #[cfg(test)]
+-            test_data_writev_sqe_count,
+-            #[cfg(all(feature = "bench", test))]
+-            worker_sync_fdatasync_fail_once,
+-            #[cfg(all(feature = "bench", test))]
+-            worker_sync_fdatasync_calls,
+             frontier_file,
+             sync_file: self.sync_file,
+             header: self.header,
+             physical_header_digest: self.physical_header_digest,
+             initial_prefix_digest: self.initial_prefix_digest,
+             coordinator: self.coordinator,
+-            io,
++            extent_preallocator,
++            #[cfg(feature = "bench")]
++            extent_preparation: _extent_preparation,
++            worker_durability_factory,
+             reservation_owner: self.reservation_owner,
+             frontier,
+             durable_seal_end: Arc::clone(&self.durable_seal_end),
+@@ -18445,7 +19088,6 @@ impl WalV8LeaderWriter {
+             max_file_size: self.max_file_size,
+             installed_dev: self.installed_dev,
+             installed_ino: self.installed_ino,
+-            #[cfg(feature = "bench")]
+             initial_ticket,
+             #[cfg(feature = "bench")]
+             io_diagnostics,
+@@ -18455,19 +19097,26 @@ impl WalV8LeaderWriter {
+             worker_durability_counters,
+             point_buffer_preallocation_enabled,
+             effective_config,
++            effective_page_packing,
++            deferred_incoming,
+             #[cfg(feature = "bench")]
+             link_frontier_sync,
+-            #[cfg(test)]
+-            point_buffer_preallocation_test_override: AtomicBool::new(false),
+-            #[cfg(feature = "bench")]
+-            point_buffer_preallocation_attempts: AtomicU64::new(0),
+-            #[cfg(any(test, feature = "bench"))]
+-            point_buffer_preallocation_hits: AtomicU64::new(0),
+-            #[cfg(feature = "bench")]
+-            point_buffer_preallocation_fallbacks: AtomicU64::new(0),
+-            point_buffer_preallocations_in_flight: Arc::new(AtomicUsize::new(0)),
+             #[cfg(feature = "bench")]
+             profile: self.profile,
++            #[cfg(test)]
++            worker_group_limit,
++            #[cfg(test)]
++            before_off_lock_resource_retire_hook,
++            #[cfg(test)]
++            after_publish_before_frontier_update_hook,
++            #[cfg(test)]
++            on_data_completion_deferred_hook,
++            #[cfg(test)]
++            test_data_writev_sqe_count,
++            #[cfg(all(feature = "bench", test))]
++            worker_sync_fdatasync_fail_once,
++            #[cfg(all(feature = "bench", test))]
++            worker_sync_fdatasync_calls,
+         })
+     }
+ 
+diff --git a/kv-engine/src/wal/v8/multi_lane.rs b/kv-engine/src/wal/v8/multi_lane.rs
+index af591bcccb88d35135290f363ac0af81c469a265..347e52d0ad1941f7b54848ab0c7ffd611ea6c619 100644
+--- a/kv-engine/src/wal/v8/multi_lane.rs
++++ b/kv-engine/src/wal/v8/multi_lane.rs
+@@ -28,6 +28,9 @@ pub(crate) const MAX_WAL_V8_LANES: u8 = 16;
+ /// Environment override for rollout and benchmark matrices (`1|2|4|...`).
+ pub(crate) const TOYKV_WAL_V8_LANES_ENV: &str = "TOYKV_WAL_V8_LANES";
+ 
++/// Environment override decoupling WAL worker OS threads from lane count (`1..=lane_count`).
++pub(crate) const TOYKV_WAL_V8_WORKERS_ENV: &str = "TOYKV_WAL_V8_WORKERS";
++
+ static NEXT_THREAD_LANE: AtomicUsize = AtomicUsize::new(0);
+ 
+ thread_local! {
+@@ -71,6 +74,88 @@ fn resolve_wal_v8_lane_count_with_env(configured: usize, env_override: Option<&s
+         .map_err(|_| anyhow::anyhow!("V8 WAL lane count {raw} exceeds u8 representation"))
+ }
+ 
++#[cfg(test)]
++thread_local! {
++    static TEST_WAL_V8_WORKER_COUNT_OVERRIDE: std::cell::Cell<Option<u8>> =
++        const { std::cell::Cell::new(None) };
++}
++
++#[cfg(test)]
++pub(crate) fn with_test_wal_v8_worker_count<R>(workers: u8, f: impl FnOnce() -> R) -> R {
++    let previous = TEST_WAL_V8_WORKER_COUNT_OVERRIDE.with(|slot| slot.replace(Some(workers)));
++    let _reset = scopeguard_reset(previous);
++    f()
++}
++
++#[cfg(test)]
++struct TestWorkerCountReset(Option<u8>);
++
++#[cfg(test)]
++impl Drop for TestWorkerCountReset {
++    fn drop(&mut self) {
++        TEST_WAL_V8_WORKER_COUNT_OVERRIDE.with(|slot| slot.set(self.0));
++    }
++}
++
++#[cfg(test)]
++fn scopeguard_reset(previous: Option<u8>) -> TestWorkerCountReset {
++    TestWorkerCountReset(previous)
++}
++
++/// Resolve the effective V8 WAL I/O worker thread count from `TOYKV_WAL_V8_WORKERS`.
++///
++/// Defaults to `lane_count` (one dedicated worker per lane) when unset.
++pub(crate) fn resolve_wal_v8_worker_count(lane_count: u8) -> Result<u8> {
++    #[cfg(test)]
++    if let Some(workers) = TEST_WAL_V8_WORKER_COUNT_OVERRIDE.with(std::cell::Cell::get) {
++        ensure!(
++            (1..=lane_count).contains(&workers),
++            "test V8 WAL worker count {workers} is outside supported range 1..={lane_count}"
++        );
++        return Ok(workers);
++    }
++    let env_override = match std::env::var(TOYKV_WAL_V8_WORKERS_ENV) {
++        Ok(value) => Some(value),
++        Err(std::env::VarError::NotPresent) => None,
++        Err(std::env::VarError::NotUnicode(_)) => {
++            anyhow::bail!("{TOYKV_WAL_V8_WORKERS_ENV} must be valid UTF-8");
++        }
++    };
++    resolve_wal_v8_worker_count_with_env(lane_count, env_override.as_deref())
++}
++
++fn resolve_wal_v8_worker_count_with_env(
++    lane_count: u8,
++    env_override: Option<&str>,
++) -> Result<u8> {
++    ensure!(
++        lane_count >= 1,
++        "V8 WAL lane count must be at least 1, got {lane_count}"
++    );
++    let raw = match env_override {
++        Some(value) => {
++            let trimmed = value.trim();
++            ensure!(
++                !trimmed.is_empty(),
++                "{TOYKV_WAL_V8_WORKERS_ENV} must not be empty"
++            );
++            trimmed.parse::<usize>().map_err(|_| {
++                anyhow::anyhow!(
++                    "{TOYKV_WAL_V8_WORKERS_ENV} value '{trimmed}' is not a valid worker count"
++                )
++            })?
++        }
++        None => usize::from(lane_count),
++    };
++    ensure!(
++        (1..=usize::from(lane_count)).contains(&raw),
++        "V8 WAL worker count {raw} is outside supported range 1..={lane_count}"
++    );
++
++    u8::try_from(raw)
++        .map_err(|_| anyhow::anyhow!("V8 WAL worker count {raw} exceeds u8 representation"))
++}
++
+ /// Select the directory backing `lane_id`, striping round-robin across `lane_dirs`
+ /// or falling back to `default_dir` when `lane_dirs` is empty.
+ pub(crate) fn lane_dir_for_lane<'a>(
+@@ -615,6 +700,14 @@ impl MultiLaneV8Wal {
+         Ok(())
+     }
+ 
++    #[cfg(feature = "bench")]
++    pub(crate) fn benchmark_lane_io_diagnostics(&self) -> Vec<crate::wal::WalIoDiagnostics> {
++        self.lanes
++            .iter()
++            .map(|slot| slot.owner.io_diagnostics())
++            .collect()
++    }
++
+     fn slot(&self, lane_id: u8) -> Result<&LaneSlot> {
+         self.lanes
+             .get(usize::from(lane_id))
+@@ -921,6 +1014,20 @@ mod tests {
+         Ok(())
+     }
+ 
++    #[test]
++    fn resolve_wal_v8_worker_count_validates_bounds() -> Result<()> {
++        assert_eq!(resolve_wal_v8_worker_count_with_env(4, None)?, 4);
++        assert_eq!(resolve_wal_v8_worker_count_with_env(4, Some("2"))?, 2);
++        assert_eq!(resolve_wal_v8_worker_count_with_env(4, Some(" 1 "))?, 1);
++        assert_eq!(resolve_wal_v8_worker_count_with_env(4, Some("4"))?, 4);
++        assert!(resolve_wal_v8_worker_count_with_env(4, Some("")).is_err());
++        assert!(resolve_wal_v8_worker_count_with_env(4, Some("0")).is_err());
++        assert!(resolve_wal_v8_worker_count_with_env(4, Some("5")).is_err());
++        assert!(resolve_wal_v8_worker_count_with_env(4, Some("abc")).is_err());
++        assert!(resolve_wal_v8_worker_count_with_env(0, None).is_err());
++        Ok(())
++    }
++
+     #[test]
+     fn multi_lane_v8_wal_rejects_invalid_lane_sets() -> Result<()> {
+         let dir = tempfile::tempdir()?;
+diff --git a/kv-engine/src/wal/v8/placement.rs b/kv-engine/src/wal/v8/placement.rs
+index 0c347e2762749cdbfab212aaf2d6717b64b93c89..e934c44b46ceaa40e21eb6606810f74e8fd93d84 100644
+--- a/kv-engine/src/wal/v8/placement.rs
++++ b/kv-engine/src/wal/v8/placement.rs
+@@ -133,6 +133,27 @@ impl<B> WalV8DeferredPlacementQueue<B> {
+         self.buffered == 0
+     }
+ 
++    pub(crate) fn contiguous_ready_count(&self, cap: usize) -> usize {
++        let limit = cap.min(self.buffered).min(self.slots.len());
++        let len = self.slots.len();
++        let mut count = 0_usize;
++        while count < limit {
++            let Some(expected) = self.next_place_ticket.checked_add(count as u64) else {
++                break;
++            };
++            let slot_idx = (expected % len as u64) as usize;
++            if self.slots[slot_idx]
++                .as_ref()
++                .is_some_and(|item| item.ticket == expected)
++            {
++                count += 1;
++            } else {
++                break;
++            }
++        }
++        count
++    }
++
+     pub(crate) fn clear(&mut self) {
+         for slot in &mut self.slots {
+             *slot = None;
+diff --git a/kv-engine/src/wal/worker_cpu.rs b/kv-engine/src/wal/worker_cpu.rs
+index 56537aefa646f57a7f0bfc45292eea8f40b1d5cb..bb73ceb24f743aef2dcd0de0e560a6a25ae3bd4e 100644
+--- a/kv-engine/src/wal/worker_cpu.rs
++++ b/kv-engine/src/wal/worker_cpu.rs
+@@ -25,6 +25,7 @@ pub struct Work {
+     pub buffer_recycles: u64,
+     pub wakeups: u64,
+     pub empty_cq_polls: u64,
++    pub empty_work_loops: u64,
+     pub sampler_clock_reads: u64,
+     pub auxiliary_clock_reads: u64,
+ }
+@@ -113,11 +114,24 @@ impl Snapshot {
+ pub(crate) type Sink = Arc<Mutex<Option<Snapshot>>>;
+ type Select = fn(&mut Stages) -> &mut Stage;
+ 
++fn work_progress_tuple(work: &Work) -> (u64, u64, u64, u64, u64, u64, u64) {
++    (
++        work.incoming_tickets,
++        work.placed_tickets,
++        work.groups_built,
++        work.data_sqes,
++        work.cqes,
++        work.durability_groups,
++        work.retired_tickets,
++    )
++}
++
+ struct Sample {
+     start: u64,
+     last: u64,
+     stage: Select,
+     total: Snapshot,
++    start_work: (u64, u64, u64, u64, u64, u64, u64),
+     valid: bool,
+ }
+ 
+@@ -139,6 +153,9 @@ impl Sample {
+         }
+         self.total.cpu_ns += now - self.start;
+         self.total.work.sampled_loops += 1;
++        if work_progress_tuple(&self.total.work) == self.start_work {
++            self.total.work.empty_work_loops += 1;
++        }
+         Some(self.total)
+     }
+ }
+@@ -283,6 +300,7 @@ impl Sampler {
+             start,
+             last: start,
+             stage: |s| &mut s.other,
++            start_work: work_progress_tuple(&total.work),
+             total,
+             valid: start != 0,
+         }));
+@@ -333,6 +351,7 @@ mod tests {
+             start: 10,
+             last: 10,
+             stage: |s| &mut s.other,
++            start_work: (0, 0, 0, 0, 0, 0, 0),
+             total: Snapshot::default(),
+             valid: true,
+         }
