@@ -6142,8 +6142,24 @@ impl MemTable {
         let mut lane0_owner: Option<Arc<crate::wal::v8::resource::WalV8ReservationOwner>> = None;
         let mut lane0_path: Option<PathBuf> = None;
         let resolved_max_inflight = wal_v8_config.resolved_max_inflight_tickets();
+        let lane_count = u8::try_from(lanes.len()).map_err(|_| {
+            anyhow::anyhow!("multi-lane V8 WAL lane count {} exceeds u8", lanes.len())
+        })?;
+        let worker_count = crate::wal::v8::multi_lane::resolve_wal_v8_worker_count(lane_count)?;
+        let use_shared_workers = usize::from(worker_count) < lanes.len();
+        let mut shared_buckets: Vec<
+            Vec<(
+                usize,
+                crate::wal::v8::leader::WalV8SharedLaneSpec,
+                crate::wal::v8::leader::WalV8PendingSharedParallelWriter,
+            )>,
+        > = if use_shared_workers {
+            (0..usize::from(worker_count)).map(|_| Vec::new()).collect()
+        } else {
+            Vec::new()
+        };
 
-        for (path, installed) in lanes {
+        for (lane_pos, (path, installed)) in lanes.into_iter().enumerate() {
             max_commit_ts = max_commit_ts.max(installed.active_boundary.last_commit_ts);
             if let Some(current) = installed.last_recorded_at {
                 recovered_recorded_at =
@@ -6196,16 +6212,52 @@ impl MemTable {
                 reservation_owner,
                 Some(resolved_max_inflight),
             )?;
-            let parallel =
-                writer.into_parallel_with_worker_file_and_config(worker_file, wal_v8_config)?;
-            let enable_segment_driver = !parallel.worker_durability_enabled();
-            let parallel_owner = Arc::new(
-                crate::wal::v8::leader::WalV8ParallelOwner::with_driver_mode(
-                    parallel,
-                    enable_segment_driver,
-                )?,
-            );
-            owners.push(parallel_owner);
+            if use_shared_workers {
+                let (spec, pending) =
+                    writer.prepare_shared_worker_lane(worker_file, wal_v8_config)?;
+                let bucket_idx = usize::from(lane_id) % usize::from(worker_count);
+                shared_buckets[bucket_idx].push((lane_pos, spec, pending));
+            } else {
+                let parallel =
+                    writer.into_parallel_with_worker_file_and_config(worker_file, wal_v8_config)?;
+                let enable_segment_driver = !parallel.worker_durability_enabled();
+                let parallel_owner = Arc::new(
+                    crate::wal::v8::leader::WalV8ParallelOwner::with_driver_mode(
+                        parallel,
+                        enable_segment_driver,
+                    )?,
+                );
+                owners.push(parallel_owner);
+            }
+        }
+
+        if use_shared_workers {
+            let mut finished: Vec<Option<Arc<crate::wal::v8::leader::WalV8ParallelOwner>>> =
+                (0..usize::from(lane_count)).map(|_| None).collect();
+            for bucket in shared_buckets {
+                if bucket.is_empty() {
+                    continue;
+                }
+                let mut positions = Vec::with_capacity(bucket.len());
+                let mut lane_items = Vec::with_capacity(bucket.len());
+                for (pos, spec, pending) in bucket {
+                    positions.push(pos);
+                    lane_items.push((spec, pending));
+                }
+                let parallels = crate::wal::v8::leader::spawn_shared_worker_lanes(lane_items)?;
+                for (pos, parallel) in positions.into_iter().zip(parallels) {
+                    let parallel_owner = Arc::new(
+                        crate::wal::v8::leader::WalV8ParallelOwner::with_driver_mode(
+                            parallel, false,
+                        )?,
+                    );
+                    finished[pos] = Some(parallel_owner);
+                }
+            }
+            owners = finished
+                .into_iter()
+                .map(|slot| slot.expect("every multi-lane WAL slot must be initialized"))
+                .collect();
         }
 
         let multi_lane = crate::wal::v8::multi_lane::MultiLaneV8Wal::new(owners)?;
@@ -7612,6 +7664,16 @@ impl MemTable {
     #[allow(dead_code)]
     pub(crate) fn v8_multi_lane(&self) -> Option<&Arc<crate::wal::v8::multi_lane::MultiLaneV8Wal>> {
         self.wal.as_ref().and_then(Wal::v8_multi_lane)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn v8_wal_worker_thread_ids_for_test(
+        &self,
+    ) -> Option<Vec<Option<std::thread::ThreadId>>> {
+        self.wal
+            .as_ref()
+            .and_then(Wal::v8_multi_lane)
+            .map(|multi| multi.worker_thread_ids_for_test())
     }
 
     #[allow(dead_code)]

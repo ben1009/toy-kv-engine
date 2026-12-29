@@ -28,6 +28,9 @@ pub(crate) const MAX_WAL_V8_LANES: u8 = 16;
 /// Environment override for rollout and benchmark matrices (`1|2|4|...`).
 pub(crate) const TOYKV_WAL_V8_LANES_ENV: &str = "TOYKV_WAL_V8_LANES";
 
+/// Environment override decoupling WAL worker OS threads from lane count (`1..=lane_count`).
+pub(crate) const TOYKV_WAL_V8_WORKERS_ENV: &str = "TOYKV_WAL_V8_WORKERS";
+
 static NEXT_THREAD_LANE: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
@@ -69,6 +72,85 @@ fn resolve_wal_v8_lane_count_with_env(configured: usize, env_override: Option<&s
 
     u8::try_from(raw)
         .map_err(|_| anyhow::anyhow!("V8 WAL lane count {raw} exceeds u8 representation"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_WAL_V8_WORKER_COUNT_OVERRIDE: std::cell::Cell<Option<u8>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_wal_v8_worker_count<R>(workers: u8, f: impl FnOnce() -> R) -> R {
+    let previous = TEST_WAL_V8_WORKER_COUNT_OVERRIDE.with(|slot| slot.replace(Some(workers)));
+    let _reset = scopeguard_reset(previous);
+    f()
+}
+
+#[cfg(test)]
+struct TestWorkerCountReset(Option<u8>);
+
+#[cfg(test)]
+impl Drop for TestWorkerCountReset {
+    fn drop(&mut self) {
+        TEST_WAL_V8_WORKER_COUNT_OVERRIDE.with(|slot| slot.set(self.0));
+    }
+}
+
+#[cfg(test)]
+fn scopeguard_reset(previous: Option<u8>) -> TestWorkerCountReset {
+    TestWorkerCountReset(previous)
+}
+
+/// Resolve the effective V8 WAL I/O worker thread count from `TOYKV_WAL_V8_WORKERS`.
+///
+/// Defaults to `lane_count` (one dedicated worker per lane) when unset.
+pub(crate) fn resolve_wal_v8_worker_count(lane_count: u8) -> Result<u8> {
+    #[cfg(test)]
+    if let Some(workers) = TEST_WAL_V8_WORKER_COUNT_OVERRIDE.with(std::cell::Cell::get) {
+        ensure!(
+            (1..=lane_count).contains(&workers),
+            "test V8 WAL worker count {workers} is outside supported range 1..={lane_count}"
+        );
+        return Ok(workers);
+    }
+    let env_override = match std::env::var(TOYKV_WAL_V8_WORKERS_ENV) {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            anyhow::bail!("{TOYKV_WAL_V8_WORKERS_ENV} must be valid UTF-8");
+        }
+    };
+    resolve_wal_v8_worker_count_with_env(lane_count, env_override.as_deref())
+}
+
+fn resolve_wal_v8_worker_count_with_env(lane_count: u8, env_override: Option<&str>) -> Result<u8> {
+    ensure!(
+        lane_count >= 1,
+        "V8 WAL lane count must be at least 1, got {lane_count}"
+    );
+    let raw = match env_override {
+        Some(value) => {
+            let trimmed = value.trim();
+            ensure!(
+                !trimmed.is_empty(),
+                "{TOYKV_WAL_V8_WORKERS_ENV} must not be empty"
+            );
+            trimmed.parse::<usize>().map_err(|_| {
+                anyhow::anyhow!(
+                    "{TOYKV_WAL_V8_WORKERS_ENV} value '{trimmed}' is not a valid worker count"
+                )
+            })?
+        }
+        None => usize::from(lane_count),
+    };
+    ensure!(
+        (1..=usize::from(lane_count)).contains(&raw),
+        "V8 WAL worker count {raw} is outside supported range 1..={lane_count}"
+    );
+
+    u8::try_from(raw)
+        .map_err(|_| anyhow::anyhow!("V8 WAL worker count {raw} exceeds u8 representation"))
 }
 
 /// Select the directory backing `lane_id`, striping round-robin across `lane_dirs`
@@ -298,6 +380,14 @@ impl MultiLaneV8Wal {
     #[cfg(test)]
     pub(crate) fn admission_contentions(&self, lane_id: u8) -> Result<usize> {
         Ok(self.slot(lane_id)?.contended.load(Ordering::Acquire))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn worker_thread_ids_for_test(&self) -> Vec<Option<std::thread::ThreadId>> {
+        self.lanes
+            .iter()
+            .map(|slot| slot.owner.worker_thread_id_for_test())
+            .collect()
     }
 
     #[cfg(test)]
@@ -918,6 +1008,20 @@ mod tests {
         );
         multi.set_lane_availability(0, LaneAvailability::Closed)?;
 
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_wal_v8_worker_count_validates_bounds() -> Result<()> {
+        assert_eq!(resolve_wal_v8_worker_count_with_env(4, None)?, 4);
+        assert_eq!(resolve_wal_v8_worker_count_with_env(4, Some("2"))?, 2);
+        assert_eq!(resolve_wal_v8_worker_count_with_env(4, Some(" 1 "))?, 1);
+        assert_eq!(resolve_wal_v8_worker_count_with_env(4, Some("4"))?, 4);
+        assert!(resolve_wal_v8_worker_count_with_env(4, Some("")).is_err());
+        assert!(resolve_wal_v8_worker_count_with_env(4, Some("0")).is_err());
+        assert!(resolve_wal_v8_worker_count_with_env(4, Some("5")).is_err());
+        assert!(resolve_wal_v8_worker_count_with_env(4, Some("abc")).is_err());
+        assert!(resolve_wal_v8_worker_count_with_env(0, None).is_err());
         Ok(())
     }
 

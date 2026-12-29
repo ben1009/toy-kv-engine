@@ -404,6 +404,17 @@ pub(crate) type PointReclaim =
     Box<dyn FnOnce() -> Result<(WalV8AdmissionResources, WalV8AsyncResourceCredit)> + Send>;
 
 impl WalV8ParallelOwner {
+    #[cfg(test)]
+    pub(crate) fn worker_thread_id_for_test(&self) -> Option<thread::ThreadId> {
+        match &self.io.data_backend {
+            WalV8DataBackend::Worker { worker, .. } => worker
+                .lock()
+                .as_ref()
+                .and_then(IoWorker::worker_thread_id_for_test),
+            WalV8DataBackend::SoloDirect { .. } | WalV8DataBackend::Adaptive(_) => None,
+        }
+    }
+
     // The initial ledger reservation only updates accounting. Reclamation
     // can truncate and sync the WAL, so transfer that work to the executor.
     pub(crate) fn prepare_native_point(
@@ -9576,11 +9587,12 @@ struct WalV8CoalesceOutcome {
 
 type WalV8WorkerDurabilityFactory = Box<
     dyn FnOnce(
-        Arc<crate::wal::parallel_worker::WalSyncProgress>,
-        Arc<crossbeam_queue::SegQueue<u64>>,
-        Arc<Condvar>,
-        Arc<ArrayQueue<WalV8DataBuffer>>,
-    ) -> Box<dyn DurabilityCqeHandler<WalV8DataBuffer> + Send>,
+            Arc<crate::wal::parallel_worker::WalSyncProgress>,
+            Arc<crossbeam_queue::SegQueue<u64>>,
+            Arc<Condvar>,
+            Arc<ArrayQueue<WalV8DataBuffer>>,
+        ) -> Box<dyn DurabilityCqeHandler<WalV8DataBuffer> + Send>
+        + Send,
 >;
 
 struct WalV8ParallelIoConfig {
@@ -9997,6 +10009,115 @@ impl WalV8ParallelIo {
             shutdown_started,
             completion_thread: Mutex::new(completion_thread),
         }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_shared_embedded_worker(
+        worker: IoWorker<WalV8DataBuffer>,
+        coordinator: WalV8ParallelCoordinator,
+        first_ticket: u64,
+        pending_frontier_offsets: Arc<crossbeam_queue::SegQueue<u64>>,
+        frames_ready: Arc<Condvar>,
+        progress_tokens: Option<Receiver<()>>,
+        extent_preallocator: Option<Arc<WalV8ExtentPreallocator>>,
+        #[cfg(feature = "bench")] extent_preparation: Option<Arc<WalV8SlidingExtentPreparation>>,
+        coalesce_ready_target: WalV8CoalesceTargetPolicy,
+        #[cfg(feature = "bench")] submit_any_ready_ticket: bool,
+        #[cfg(feature = "bench")] point_direct_frame_enabled: bool,
+        deferred_placement: bool,
+        page_packing: bool,
+        deferred_incoming: Option<
+            Arc<
+                crossbeam_queue::SegQueue<
+                    super::placement::DeferredDataTicket<WalV8DeferredDataBuffer>,
+                >,
+            >,
+        >,
+    ) -> Arc<Self> {
+        let wake_handle = worker.wake_handle();
+        coordinator.set_embedded_worker_wake(Arc::clone(&wake_handle));
+        if let Some(preallocator) = extent_preallocator.as_ref() {
+            preallocator.set_embedded_worker_wake(Arc::clone(&wake_handle));
+        }
+        let client = worker.client();
+        let progress = worker.sync_progress();
+        progress.initialize_frontiers(first_ticket);
+        progress.suppress_commit_group_metrics();
+        #[cfg(not(feature = "bench"))]
+        let submit_any_ready_ticket = false;
+
+        Arc::new(Self {
+            data_backend: WalV8DataBackend::Worker {
+                client,
+                worker: Mutex::new(Some(worker)),
+                generation: std::sync::atomic::AtomicU64::new(0),
+            },
+            submission: Mutex::new(WalV8SubmissionState {
+                next_ticket: first_ticket,
+                next_file_offset: None,
+                pending: BTreeMap::new(),
+                frontier_offsets: BTreeSet::new(),
+                submit_any_ready_ticket,
+                packing: false,
+                #[cfg(test)]
+                group_wait_cutoff: None,
+                #[cfg(test)]
+                submitted_group_snapshots: Vec::new(),
+                #[cfg(test)]
+                ordered_single_frame_submit_count: 0,
+                #[cfg(feature = "bench")]
+                data_submit_hol: None,
+            }),
+            in_flight_credit_transfers: std::sync::atomic::AtomicUsize::new(0),
+            pending_frontier_offsets,
+            frames_ready,
+            #[cfg(test)]
+            group_join_micros: std::sync::atomic::AtomicU64::new(
+                DATA_GROUP_JOIN_BUDGET.as_micros() as u64,
+            ),
+            coordinator,
+            progress,
+            #[cfg(feature = "bench")]
+            point_direct_frame_enabled,
+            deferred_placement,
+            page_packing,
+            deferred_incoming,
+            worker_wake: Some(wake_handle),
+            #[cfg(feature = "bench")]
+            profile: arc_swap::ArcSwapOption::empty(),
+            #[cfg(feature = "bench")]
+            hol_diagnostics_enabled: std::sync::atomic::AtomicBool::new(false),
+            extent_preallocator,
+            #[cfg(feature = "bench")]
+            extent_preparation,
+            completion_events: None,
+            direct_completions: None,
+            solo_local_completion: Mutex::new(None),
+            #[cfg(test)]
+            solo_write_hook: Mutex::new(None),
+            #[cfg(test)]
+            frontier_write_fail_once: AtomicBool::new(false),
+            #[cfg(test)]
+            fdatasync_fail_once: AtomicBool::new(false),
+            coalesce_ready_target,
+            #[cfg(feature = "bench")]
+            coalesce_ready_target_hits: AtomicU64::new(0),
+            #[cfg(feature = "bench")]
+            coalesce_target_eligible_cycles: AtomicU64::new(0),
+            #[cfg(feature = "bench")]
+            coalesce_target_mixed_fallback_cycles: AtomicU64::new(0),
+            #[cfg(feature = "bench")]
+            coalesce_target_initial_hits: AtomicU64::new(0),
+            #[cfg(feature = "bench")]
+            coalesce_target_after_wake_hits: AtomicU64::new(0),
+            #[cfg(test)]
+            progress_wait_hook: Mutex::new(None),
+            #[cfg(test)]
+            completion_reap_hook: Arc::new(Mutex::new(None)),
+            progress_tokens,
+            shutdown_started: Arc::new(AtomicBool::new(false)),
+            completion_thread: Mutex::new(None),
+        })
     }
 
     fn advance_and_snapshot(
@@ -17411,6 +17532,236 @@ impl WalV8AdmissionPublisher for WalV8LeaderAdmissionPublisher<'_> {
     }
 }
 
+struct PreparedParallelLaneParts {
+    worker_file: File,
+    worker_durability_enabled: bool,
+    requested_segment_driver_enabled: bool,
+    frontier_file: File,
+    sync_file: File,
+    header: WalV8Header,
+    physical_header_digest: [u8; 32],
+    initial_prefix_digest: digest::WalV8Digest,
+    coordinator: WalV8ParallelCoordinator,
+    extent_preallocator: Option<Arc<WalV8ExtentPreallocator>>,
+    #[cfg(feature = "bench")]
+    extent_preparation: Option<Arc<WalV8SlidingExtentPreparation>>,
+    worker_durability_factory: Option<WalV8WorkerDurabilityFactory>,
+    reservation_owner: Option<Arc<WalV8ReservationOwner>>,
+    frontier: Arc<Mutex<WalV8ParallelFrontier>>,
+    durable_seal_end: Arc<AtomicU64>,
+    ticket_resources: Arc<Mutex<BTreeMap<u64, WalV8TicketResources>>>,
+    max_file_size: u64,
+    installed_dev: u64,
+    installed_ino: u64,
+    initial_ticket: u64,
+    #[cfg(feature = "bench")]
+    io_diagnostics: WalIoDiagnostics,
+    #[cfg(feature = "bench")]
+    worker_critical_path: Option<Arc<Mutex<crate::wal::WalWorkerCriticalPathSnapshot>>>,
+    #[cfg(feature = "bench")]
+    worker_durability_counters: Arc<WorkerDurabilityCounters>,
+    point_buffer_preallocation_enabled: bool,
+    effective_config: WalV8EffectiveConfig,
+    effective_page_packing: bool,
+    deferred_incoming: Option<
+        Arc<
+            crossbeam_queue::SegQueue<
+                super::placement::DeferredDataTicket<WalV8DeferredDataBuffer>,
+            >,
+        >,
+    >,
+    #[cfg(feature = "bench")]
+    link_frontier_sync: bool,
+    #[cfg(feature = "bench")]
+    profile: arc_swap::ArcSwapOption<crate::mem_table::WriteProfile>,
+    #[cfg(test)]
+    worker_group_limit: Option<usize>,
+    #[cfg(test)]
+    before_off_lock_resource_retire_hook: Arc<WalV8DriverTestHook>,
+    #[cfg(test)]
+    after_publish_before_frontier_update_hook: Arc<WalV8DriverTestHook>,
+    #[cfg(test)]
+    on_data_completion_deferred_hook: Arc<WalV8DriverTestHook>,
+    #[cfg(test)]
+    test_data_writev_sqe_count: Arc<AtomicU64>,
+    #[cfg(all(feature = "bench", test))]
+    worker_sync_fdatasync_fail_once: Arc<AtomicBool>,
+    #[cfg(all(feature = "bench", test))]
+    worker_sync_fdatasync_calls: Arc<AtomicU64>,
+}
+
+/// Opaque specification for one embedded-durability lane sharing a multi-lane worker thread.
+pub(crate) struct WalV8SharedLaneSpec(
+    crate::wal::parallel_worker::SharedEmbeddedLaneSpec<WalV8DataBuffer>,
+);
+
+/// Spawn one shared `io_uring` worker thread for `lanes` and finish their parallel writers.
+pub(crate) fn spawn_shared_worker_lanes(
+    lanes: Vec<(WalV8SharedLaneSpec, WalV8PendingSharedParallelWriter)>,
+) -> Result<Vec<WalV8ParallelWriter>> {
+    let mut specs = Vec::with_capacity(lanes.len());
+    let mut pending_writers = Vec::with_capacity(lanes.len());
+    for (spec, pending) in lanes {
+        specs.push(spec.0);
+        pending_writers.push(pending);
+    }
+    let workers = IoWorker::spawn_shared_embedded_durability_group(specs)?;
+    pending_writers
+        .into_iter()
+        .zip(workers)
+        .map(|(pending, worker)| pending.finish(worker))
+        .collect()
+}
+
+/// Prepared lane state waiting for its shared [`IoWorker`] handle.
+pub(crate) struct WalV8PendingSharedParallelWriter {
+    requested_segment_driver_enabled: bool,
+    frontier_file: File,
+    sync_file: File,
+    header: WalV8Header,
+    physical_header_digest: [u8; 32],
+    initial_prefix_digest: digest::WalV8Digest,
+    coordinator: WalV8ParallelCoordinator,
+    pending_frontier_offsets: Arc<crossbeam_queue::SegQueue<u64>>,
+    frames_ready: Arc<Condvar>,
+    progress_tokens: Option<Receiver<()>>,
+    extent_preallocator: Option<Arc<WalV8ExtentPreallocator>>,
+    #[cfg(feature = "bench")]
+    extent_preparation: Option<Arc<WalV8SlidingExtentPreparation>>,
+    reservation_owner: Option<Arc<WalV8ReservationOwner>>,
+    frontier: Arc<Mutex<WalV8ParallelFrontier>>,
+    durable_seal_end: Arc<AtomicU64>,
+    ticket_resources: Arc<Mutex<BTreeMap<u64, WalV8TicketResources>>>,
+    max_file_size: u64,
+    installed_dev: u64,
+    installed_ino: u64,
+    initial_ticket: u64,
+    #[cfg(feature = "bench")]
+    io_diagnostics: WalIoDiagnostics,
+    #[cfg(feature = "bench")]
+    worker_critical_path: Option<Arc<Mutex<crate::wal::WalWorkerCriticalPathSnapshot>>>,
+    #[cfg(feature = "bench")]
+    worker_durability_counters: Arc<WorkerDurabilityCounters>,
+    point_buffer_preallocation_enabled: bool,
+    effective_config: WalV8EffectiveConfig,
+    effective_page_packing: bool,
+    deferred_incoming: Option<
+        Arc<
+            crossbeam_queue::SegQueue<
+                super::placement::DeferredDataTicket<WalV8DeferredDataBuffer>,
+            >,
+        >,
+    >,
+    #[cfg(feature = "bench")]
+    link_frontier_sync: bool,
+    #[cfg(feature = "bench")]
+    profile: arc_swap::ArcSwapOption<crate::mem_table::WriteProfile>,
+    #[cfg(test)]
+    before_off_lock_resource_retire_hook: Arc<WalV8DriverTestHook>,
+    #[cfg(test)]
+    after_publish_before_frontier_update_hook: Arc<WalV8DriverTestHook>,
+    #[cfg(test)]
+    on_data_completion_deferred_hook: Arc<WalV8DriverTestHook>,
+    #[cfg(test)]
+    test_data_writev_sqe_count: Arc<AtomicU64>,
+    #[cfg(all(feature = "bench", test))]
+    worker_sync_fdatasync_fail_once: Arc<AtomicBool>,
+    #[cfg(all(feature = "bench", test))]
+    worker_sync_fdatasync_calls: Arc<AtomicU64>,
+}
+
+impl WalV8PendingSharedParallelWriter {
+    fn finish(self, worker: IoWorker<WalV8DataBuffer>) -> Result<WalV8ParallelWriter> {
+        let io = WalV8ParallelIo::from_shared_embedded_worker(
+            worker,
+            self.coordinator.clone(),
+            self.initial_ticket,
+            self.pending_frontier_offsets,
+            self.frames_ready,
+            self.progress_tokens,
+            self.extent_preallocator,
+            #[cfg(feature = "bench")]
+            self.extent_preparation,
+            self.effective_config.coalesce_policy,
+            #[cfg(feature = "bench")]
+            self.effective_config.data_submit_ready_order,
+            #[cfg(feature = "bench")]
+            self.effective_config.point_direct_frame_enabled,
+            self.effective_config.deferred_placement,
+            self.effective_page_packing,
+            self.deferred_incoming,
+        );
+        #[cfg(feature = "bench")]
+        if let Some(profile) = self.profile.load_full() {
+            io.set_profile(profile);
+        }
+
+        Ok(WalV8ParallelWriter {
+            segment_driver_enabled: false,
+            worker_durability_enabled: true,
+            requested_segment_driver_enabled: self.requested_segment_driver_enabled,
+            #[cfg(test)]
+            before_driver_progress_wait: Mutex::new(None),
+            #[cfg(test)]
+            before_driver_sync: Mutex::new(None),
+            #[cfg(test)]
+            before_sync_frontier_barrier: Mutex::new(None),
+            #[cfg(test)]
+            before_close_frontier_barrier: Mutex::new(None),
+            #[cfg(test)]
+            before_off_lock_resource_retire_hook: self.before_off_lock_resource_retire_hook,
+            #[cfg(test)]
+            after_publish_before_frontier_update_hook: self
+                .after_publish_before_frontier_update_hook,
+            #[cfg(test)]
+            on_data_completion_deferred_hook: self.on_data_completion_deferred_hook,
+            #[cfg(test)]
+            test_data_writev_sqe_count: self.test_data_writev_sqe_count,
+            #[cfg(all(feature = "bench", test))]
+            worker_sync_fdatasync_fail_once: self.worker_sync_fdatasync_fail_once,
+            #[cfg(all(feature = "bench", test))]
+            worker_sync_fdatasync_calls: self.worker_sync_fdatasync_calls,
+            frontier_file: self.frontier_file,
+            sync_file: self.sync_file,
+            header: self.header,
+            physical_header_digest: self.physical_header_digest,
+            initial_prefix_digest: self.initial_prefix_digest,
+            coordinator: self.coordinator,
+            io,
+            reservation_owner: self.reservation_owner,
+            frontier: self.frontier,
+            durable_seal_end: self.durable_seal_end,
+            ticket_resources: self.ticket_resources,
+            max_file_size: self.max_file_size,
+            installed_dev: self.installed_dev,
+            installed_ino: self.installed_ino,
+            #[cfg(feature = "bench")]
+            initial_ticket: self.initial_ticket,
+            #[cfg(feature = "bench")]
+            io_diagnostics: self.io_diagnostics,
+            #[cfg(feature = "bench")]
+            worker_critical_path: self.worker_critical_path,
+            #[cfg(feature = "bench")]
+            worker_durability_counters: self.worker_durability_counters,
+            point_buffer_preallocation_enabled: self.point_buffer_preallocation_enabled,
+            effective_config: self.effective_config,
+            #[cfg(feature = "bench")]
+            link_frontier_sync: self.link_frontier_sync,
+            #[cfg(test)]
+            point_buffer_preallocation_test_override: AtomicBool::new(false),
+            #[cfg(feature = "bench")]
+            point_buffer_preallocation_attempts: AtomicU64::new(0),
+            #[cfg(any(test, feature = "bench"))]
+            point_buffer_preallocation_hits: AtomicU64::new(0),
+            #[cfg(feature = "bench")]
+            point_buffer_preallocation_fallbacks: AtomicU64::new(0),
+            point_buffer_preallocations_in_flight: Arc::new(AtomicUsize::new(0)),
+            #[cfg(feature = "bench")]
+            profile: self.profile,
+        })
+    }
+}
+
 impl WalV8LeaderWriter {
     /// Resume a writer with image-bound source and recovery-workspace charges
     /// using an already-resolved inflight ticket window when provided.
@@ -17823,6 +18174,111 @@ impl WalV8LeaderWriter {
         )
     }
 
+    /// Prepare one embedded-durability lane to run on a shared multi-lane [`IoWorker`].
+    pub(crate) fn prepare_shared_worker_lane(
+        self,
+        worker_file: File,
+        requested: WalV8RequestedConfig,
+    ) -> Result<(WalV8SharedLaneSpec, WalV8PendingSharedParallelWriter)> {
+        let prepared = self.prepare_parallel_lane_parts(
+            worker_file,
+            requested,
+            #[cfg(test)]
+            None,
+            #[cfg(test)]
+            None,
+        )?;
+        ensure!(
+            prepared.effective_config.data_backend == WalV8DataBackendKind::Worker
+                && prepared.worker_durability_enabled,
+            "shared multi-lane WAL worker requires embedded Worker durability"
+        );
+        let factory = prepared
+            .worker_durability_factory
+            .context("shared multi-lane WAL worker missing durability handler factory")?;
+        let pending_frontier_offsets = Arc::new(crossbeam_queue::SegQueue::new());
+        let frames_ready = Arc::new(Condvar::new());
+        prepared
+            .coordinator
+            .set_frames_ready_condvar(Arc::clone(&frames_ready));
+        let progress_tokens = prepared.coordinator.take_progress_token_receiver()?;
+        let pool_cap = if prepared.effective_page_packing {
+            prepared.coordinator.max_inflight_tickets().clamp(64, 512)
+        } else {
+            1
+        };
+        let buffer_pool = Arc::new(ArrayQueue::<WalV8DataBuffer>::new(pool_cap));
+        let offsets = Arc::clone(&pending_frontier_offsets);
+        let ready_cv = Arc::clone(&frames_ready);
+        let pool_for_factory = Arc::clone(&buffer_pool);
+        #[cfg(feature = "bench")]
+        let submit_any_ready_ticket = prepared.effective_config.data_submit_ready_order;
+        #[cfg(not(feature = "bench"))]
+        let submit_any_ready_ticket = false;
+        let spec = crate::wal::parallel_worker::SharedEmbeddedLaneSpec {
+            wal_file: Arc::new(prepared.worker_file),
+            buffer_pool,
+            async_write_min_bytes: None,
+            allow_out_of_order_groups: submit_any_ready_ticket,
+            completion_handle: prepared.coordinator.worker_completion_handle(),
+            group_limit: prepared.coordinator.max_inflight_tickets(),
+            make_handler: Box::new(move |progress| {
+                factory(progress, offsets, ready_cv, pool_for_factory)
+            }),
+        };
+        let pending = WalV8PendingSharedParallelWriter {
+            requested_segment_driver_enabled: prepared.requested_segment_driver_enabled,
+            frontier_file: prepared.frontier_file,
+            sync_file: prepared.sync_file,
+            header: prepared.header,
+            physical_header_digest: prepared.physical_header_digest,
+            initial_prefix_digest: prepared.initial_prefix_digest,
+            coordinator: prepared.coordinator,
+            pending_frontier_offsets,
+            frames_ready,
+            progress_tokens,
+            extent_preallocator: prepared.extent_preallocator,
+            #[cfg(feature = "bench")]
+            extent_preparation: prepared.extent_preparation,
+            reservation_owner: prepared.reservation_owner,
+            frontier: prepared.frontier,
+            durable_seal_end: prepared.durable_seal_end,
+            ticket_resources: prepared.ticket_resources,
+            max_file_size: prepared.max_file_size,
+            installed_dev: prepared.installed_dev,
+            installed_ino: prepared.installed_ino,
+            initial_ticket: prepared.initial_ticket,
+            #[cfg(feature = "bench")]
+            io_diagnostics: prepared.io_diagnostics,
+            #[cfg(feature = "bench")]
+            worker_critical_path: prepared.worker_critical_path,
+            #[cfg(feature = "bench")]
+            worker_durability_counters: prepared.worker_durability_counters,
+            point_buffer_preallocation_enabled: prepared.point_buffer_preallocation_enabled,
+            effective_config: prepared.effective_config,
+            effective_page_packing: prepared.effective_page_packing,
+            deferred_incoming: prepared.deferred_incoming,
+            #[cfg(feature = "bench")]
+            link_frontier_sync: prepared.link_frontier_sync,
+            #[cfg(feature = "bench")]
+            profile: prepared.profile,
+            #[cfg(test)]
+            before_off_lock_resource_retire_hook: prepared.before_off_lock_resource_retire_hook,
+            #[cfg(test)]
+            after_publish_before_frontier_update_hook: prepared
+                .after_publish_before_frontier_update_hook,
+            #[cfg(test)]
+            on_data_completion_deferred_hook: prepared.on_data_completion_deferred_hook,
+            #[cfg(test)]
+            test_data_writev_sqe_count: prepared.test_data_writev_sqe_count,
+            #[cfg(all(feature = "bench", test))]
+            worker_sync_fdatasync_fail_once: prepared.worker_sync_fdatasync_fail_once,
+            #[cfg(all(feature = "bench", test))]
+            worker_sync_fdatasync_calls: prepared.worker_sync_fdatasync_calls,
+        };
+        Ok((WalV8SharedLaneSpec(spec), pending))
+    }
+
     pub(crate) fn into_parallel_with_worker_file_and_progress_mode(
         self,
         worker_file: File,
@@ -17873,12 +18329,122 @@ impl WalV8LeaderWriter {
     }
 
     fn into_parallel_with_worker_file_config_and_overrides(
-        mut self,
+        self,
         worker_file: File,
         requested: WalV8RequestedConfig,
         #[cfg(test)] worker_group_limit: Option<usize>,
         #[cfg(test)] extent_strategy_override: Option<(WalV8ExtentPreparationStrategy, u64)>,
     ) -> Result<WalV8ParallelWriter> {
+        let prepared = self.prepare_parallel_lane_parts(
+            worker_file,
+            requested,
+            #[cfg(test)]
+            extent_strategy_override,
+            #[cfg(test)]
+            worker_group_limit,
+        )?;
+        let io = WalV8ParallelIo::spawn(
+            prepared.worker_file,
+            prepared.coordinator.clone(),
+            prepared.initial_ticket,
+            prepared.extent_preallocator,
+            WalV8ParallelIoConfig {
+                data_backend: prepared.effective_config.data_backend,
+                solo_direct_serial_point: prepared.effective_config.solo_direct_serial_point,
+                frontier_mode: prepared.effective_config.frontier_mode,
+                #[cfg(feature = "bench")]
+                extent_preparation: prepared.extent_preparation,
+                direct_completion_enabled: prepared.effective_config.direct_completion_enabled,
+                coalesce_ready_target: prepared.effective_config.coalesce_policy,
+                worker_durability_factory: prepared.worker_durability_factory,
+                #[cfg(feature = "bench")]
+                data_submit_ready_order: prepared.effective_config.data_submit_ready_order,
+                #[cfg(feature = "bench")]
+                point_direct_frame_enabled: prepared.effective_config.point_direct_frame_enabled,
+                deferred_placement: prepared.effective_config.deferred_placement,
+                page_packing: prepared.effective_page_packing,
+                deferred_incoming: prepared.deferred_incoming,
+                #[cfg(test)]
+                worker_group_limit: prepared.worker_group_limit,
+            },
+        )?;
+        #[cfg(feature = "bench")]
+        if let Some(profile) = prepared.profile.load_full() {
+            io.set_profile(profile);
+        }
+
+        Ok(WalV8ParallelWriter {
+            segment_driver_enabled: false,
+            worker_durability_enabled: prepared.worker_durability_enabled,
+            requested_segment_driver_enabled: prepared.requested_segment_driver_enabled,
+            #[cfg(test)]
+            before_driver_progress_wait: Mutex::new(None),
+            #[cfg(test)]
+            before_driver_sync: Mutex::new(None),
+            #[cfg(test)]
+            before_sync_frontier_barrier: Mutex::new(None),
+            #[cfg(test)]
+            before_close_frontier_barrier: Mutex::new(None),
+            #[cfg(test)]
+            before_off_lock_resource_retire_hook: prepared.before_off_lock_resource_retire_hook,
+            #[cfg(test)]
+            after_publish_before_frontier_update_hook: prepared
+                .after_publish_before_frontier_update_hook,
+            #[cfg(test)]
+            on_data_completion_deferred_hook: prepared.on_data_completion_deferred_hook,
+            #[cfg(test)]
+            test_data_writev_sqe_count: prepared.test_data_writev_sqe_count,
+            #[cfg(all(feature = "bench", test))]
+            worker_sync_fdatasync_fail_once: prepared.worker_sync_fdatasync_fail_once,
+            #[cfg(all(feature = "bench", test))]
+            worker_sync_fdatasync_calls: prepared.worker_sync_fdatasync_calls,
+            frontier_file: prepared.frontier_file,
+            sync_file: prepared.sync_file,
+            header: prepared.header,
+            physical_header_digest: prepared.physical_header_digest,
+            initial_prefix_digest: prepared.initial_prefix_digest,
+            coordinator: prepared.coordinator,
+            io,
+            reservation_owner: prepared.reservation_owner,
+            frontier: prepared.frontier,
+            durable_seal_end: prepared.durable_seal_end,
+            ticket_resources: prepared.ticket_resources,
+            max_file_size: prepared.max_file_size,
+            installed_dev: prepared.installed_dev,
+            installed_ino: prepared.installed_ino,
+            #[cfg(feature = "bench")]
+            initial_ticket: prepared.initial_ticket,
+            #[cfg(feature = "bench")]
+            io_diagnostics: prepared.io_diagnostics,
+            #[cfg(feature = "bench")]
+            worker_critical_path: prepared.worker_critical_path,
+            #[cfg(feature = "bench")]
+            worker_durability_counters: prepared.worker_durability_counters,
+            point_buffer_preallocation_enabled: prepared.point_buffer_preallocation_enabled,
+            effective_config: prepared.effective_config,
+            #[cfg(feature = "bench")]
+            link_frontier_sync: prepared.link_frontier_sync,
+            #[cfg(test)]
+            point_buffer_preallocation_test_override: AtomicBool::new(false),
+            #[cfg(feature = "bench")]
+            point_buffer_preallocation_attempts: AtomicU64::new(0),
+            #[cfg(any(test, feature = "bench"))]
+            point_buffer_preallocation_hits: AtomicU64::new(0),
+            #[cfg(feature = "bench")]
+            point_buffer_preallocation_fallbacks: AtomicU64::new(0),
+            point_buffer_preallocations_in_flight: Arc::new(AtomicUsize::new(0)),
+            #[cfg(feature = "bench")]
+            profile: prepared.profile,
+        })
+    }
+
+    fn prepare_parallel_lane_parts(
+        mut self,
+        worker_file: File,
+        requested: WalV8RequestedConfig,
+        #[cfg(test)] extent_strategy_override: Option<(WalV8ExtentPreparationStrategy, u64)>,
+        #[cfg(test)] worker_group_limit: Option<usize>,
+    ) -> Result<PreparedParallelLaneParts> {
         validate_positional_write_handle(&worker_file)
             .context("validate v8 WAL I/O worker handle")?;
         let worker_metadata = worker_file
@@ -18377,48 +18943,44 @@ impl WalV8LeaderWriter {
             } else {
                 None
             };
-        let io = WalV8ParallelIo::spawn(
+        Ok(PreparedParallelLaneParts {
             worker_file,
-            self.coordinator.clone(),
-            initial_ticket,
-            extent_preallocator,
-            WalV8ParallelIoConfig {
-                data_backend: effective_config.data_backend,
-                solo_direct_serial_point: effective_config.solo_direct_serial_point,
-                frontier_mode: effective_config.frontier_mode,
-                #[cfg(feature = "bench")]
-                extent_preparation: _extent_preparation,
-                direct_completion_enabled: effective_config.direct_completion_enabled,
-                coalesce_ready_target,
-                worker_durability_factory,
-                #[cfg(feature = "bench")]
-                data_submit_ready_order: effective_config.data_submit_ready_order,
-                #[cfg(feature = "bench")]
-                point_direct_frame_enabled: effective_config.point_direct_frame_enabled,
-                deferred_placement: effective_config.deferred_placement,
-                page_packing: effective_page_packing,
-                deferred_incoming,
-                #[cfg(test)]
-                worker_group_limit,
-            },
-        )?;
-        #[cfg(feature = "bench")]
-        if let Some(profile) = profile {
-            io.set_profile(profile);
-        }
-
-        Ok(WalV8ParallelWriter {
-            segment_driver_enabled: false,
             worker_durability_enabled,
             requested_segment_driver_enabled: requested.segment_durability_driver_enabled,
+            frontier_file,
+            sync_file: self.sync_file,
+            header: self.header,
+            physical_header_digest: self.physical_header_digest,
+            initial_prefix_digest: self.initial_prefix_digest,
+            coordinator: self.coordinator,
+            extent_preallocator,
+            #[cfg(feature = "bench")]
+            extent_preparation: _extent_preparation,
+            worker_durability_factory,
+            reservation_owner: self.reservation_owner,
+            frontier,
+            durable_seal_end: Arc::clone(&self.durable_seal_end),
+            ticket_resources,
+            max_file_size: self.max_file_size,
+            installed_dev: self.installed_dev,
+            installed_ino: self.installed_ino,
+            initial_ticket,
+            #[cfg(feature = "bench")]
+            io_diagnostics,
+            #[cfg(feature = "bench")]
+            worker_critical_path,
+            #[cfg(feature = "bench")]
+            worker_durability_counters,
+            point_buffer_preallocation_enabled,
+            effective_config,
+            effective_page_packing,
+            deferred_incoming,
+            #[cfg(feature = "bench")]
+            link_frontier_sync,
+            #[cfg(feature = "bench")]
+            profile: self.profile,
             #[cfg(test)]
-            before_driver_progress_wait: Mutex::new(None),
-            #[cfg(test)]
-            before_driver_sync: Mutex::new(None),
-            #[cfg(test)]
-            before_sync_frontier_barrier: Mutex::new(None),
-            #[cfg(test)]
-            before_close_frontier_barrier: Mutex::new(None),
+            worker_group_limit,
             #[cfg(test)]
             before_off_lock_resource_retire_hook,
             #[cfg(test)]
@@ -18431,43 +18993,6 @@ impl WalV8LeaderWriter {
             worker_sync_fdatasync_fail_once,
             #[cfg(all(feature = "bench", test))]
             worker_sync_fdatasync_calls,
-            frontier_file,
-            sync_file: self.sync_file,
-            header: self.header,
-            physical_header_digest: self.physical_header_digest,
-            initial_prefix_digest: self.initial_prefix_digest,
-            coordinator: self.coordinator,
-            io,
-            reservation_owner: self.reservation_owner,
-            frontier,
-            durable_seal_end: Arc::clone(&self.durable_seal_end),
-            ticket_resources,
-            max_file_size: self.max_file_size,
-            installed_dev: self.installed_dev,
-            installed_ino: self.installed_ino,
-            #[cfg(feature = "bench")]
-            initial_ticket,
-            #[cfg(feature = "bench")]
-            io_diagnostics,
-            #[cfg(feature = "bench")]
-            worker_critical_path,
-            #[cfg(feature = "bench")]
-            worker_durability_counters,
-            point_buffer_preallocation_enabled,
-            effective_config,
-            #[cfg(feature = "bench")]
-            link_frontier_sync,
-            #[cfg(test)]
-            point_buffer_preallocation_test_override: AtomicBool::new(false),
-            #[cfg(feature = "bench")]
-            point_buffer_preallocation_attempts: AtomicU64::new(0),
-            #[cfg(any(test, feature = "bench"))]
-            point_buffer_preallocation_hits: AtomicU64::new(0),
-            #[cfg(feature = "bench")]
-            point_buffer_preallocation_fallbacks: AtomicU64::new(0),
-            point_buffer_preallocations_in_flight: Arc::new(AtomicUsize::new(0)),
-            #[cfg(feature = "bench")]
-            profile: self.profile,
         })
     }
 

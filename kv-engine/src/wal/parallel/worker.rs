@@ -823,6 +823,32 @@ struct BufferId(u64);
 
 const SQE_KIND_SHIFT: u32 = 62;
 pub(crate) const SQE_TOKEN_MASK: u64 = (1_u64 << SQE_KIND_SHIFT) - 1;
+const SHARED_SQE_SLOT_SHIFT: u32 = 56;
+const SHARED_SQE_SLOT_BITS: u32 = SQE_KIND_SHIFT - SHARED_SQE_SLOT_SHIFT;
+const MAX_SHARED_WORKER_LANES: usize = 1_usize << SHARED_SQE_SLOT_BITS;
+const SHARED_SQE_SLOT_MASK: u64 = (MAX_SHARED_WORKER_LANES as u64) - 1;
+const SHARED_SQE_TOKEN_MASK: u64 = (1_u64 << SHARED_SQE_SLOT_SHIFT) - 1;
+
+fn encode_shared_sqe_user_data(slot_idx: u8, tag: WorkerSqeTag) -> Result<u64, WorkerError> {
+    if usize::from(slot_idx) >= MAX_SHARED_WORKER_LANES || tag.token > SHARED_SQE_TOKEN_MASK {
+        return Err(WorkerError::InvalidSqeTag);
+    }
+    Ok(((tag.kind as u64) << SQE_KIND_SHIFT)
+        | (u64::from(slot_idx) << SHARED_SQE_SLOT_SHIFT)
+        | tag.token)
+}
+
+fn decode_shared_sqe_user_data(raw: u64) -> Result<(u8, WorkerSqeTag), WorkerError> {
+    let kind = match raw >> SQE_KIND_SHIFT {
+        0 => WorkerSqeKind::Data,
+        1 => WorkerSqeKind::FrontierWrite,
+        2 => WorkerSqeKind::Fsync,
+        _ => return Err(WorkerError::InvalidSqeTag),
+    };
+    let slot_idx = ((raw >> SHARED_SQE_SLOT_SHIFT) & SHARED_SQE_SLOT_MASK) as u8;
+    let token = raw & SHARED_SQE_TOKEN_MASK;
+    Ok((slot_idx, WorkerSqeTag { kind, token }))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -4242,8 +4268,32 @@ impl WorkerWake {
     }
 }
 
-/// A handle to one dedicated WAL write thread. The thread creates and owns its
-/// registered ring and retains the WAL file until it has reaped all CQEs.
+struct SharedWorkerThreadJoin {
+    remaining_lanes: AtomicUsize,
+    thread_id: thread::ThreadId,
+    join: Mutex<Option<JoinHandle<Result<()>>>>,
+}
+
+enum WorkerThreadJoin {
+    Dedicated(JoinHandle<Result<()>>),
+    Shared(Arc<SharedWorkerThreadJoin>),
+}
+
+/// Configuration for one independent WAL lane hosted on a shared [`IoWorker`] thread.
+pub(crate) struct SharedEmbeddedLaneSpec<B: WorkerBuffer> {
+    pub(crate) wal_file: Arc<File>,
+    pub(crate) buffer_pool: Arc<ArrayQueue<B>>,
+    pub(crate) async_write_min_bytes: Option<usize>,
+    pub(crate) allow_out_of_order_groups: bool,
+    pub(crate) completion_handle: WalV8WorkerCompletionHandle,
+    pub(crate) group_limit: usize,
+    pub(crate) make_handler:
+        Box<dyn FnOnce(Arc<WalSyncProgress>) -> Box<dyn DurabilityCqeHandler<B> + Send> + Send>,
+}
+
+/// A handle to one WAL lane's write worker (dedicated or shared). The worker
+/// thread creates and owns its registered ring and retains the WAL file(s)
+/// until all CQEs are reaped.
 pub(crate) struct IoWorker<B: WorkerBuffer = DirectBuf> {
     commands: Sender<WorkerCommand<B>>,
     slots: Arc<GroupSlots>,
@@ -4251,7 +4301,7 @@ pub(crate) struct IoWorker<B: WorkerBuffer = DirectBuf> {
     sync_progress: Arc<WalSyncProgress>,
     completions: Option<Receiver<GroupWriteResult>>,
     failure_events: Option<Sender<GroupWriteResult>>,
-    join: Option<JoinHandle<Result<()>>>,
+    join: Option<WorkerThreadJoin>,
     shutdown_sent: bool,
 }
 
@@ -4796,7 +4846,7 @@ impl<B: WorkerBuffer> IoWorker<B> {
                 sync_progress,
                 completions: completion_receiver,
                 failure_events,
-                join: Some(join),
+                join: Some(WorkerThreadJoin::Dedicated(join)),
                 shutdown_sent: false,
             }),
             Ok(Err(error)) => {
@@ -4811,6 +4861,234 @@ impl<B: WorkerBuffer> IoWorker<B> {
                 )),
                 Ok(Ok(())) => Err(anyhow!(
                     "WAL worker exited before reporting its startup result: {receive_error}"
+                )),
+            },
+        }
+    }
+
+    /// Spawn one shared `io_uring` worker thread multiplexing multiple embedded-durability lanes.
+    pub(crate) fn spawn_shared_embedded_durability_group(
+        specs: Vec<SharedEmbeddedLaneSpec<B>>,
+    ) -> Result<Vec<Self>> {
+        ensure!(
+            !specs.is_empty() && specs.len() <= MAX_SHARED_WORKER_LANES,
+            "shared WAL worker lane count {} is outside supported range 1..={MAX_SHARED_WORKER_LANES}",
+            specs.len()
+        );
+        let lane_count = specs.len();
+        let wake =
+            Arc::new(WorkerWake::new().context("failed to create shared WAL worker wakeup")?);
+        let (startup_tx, startup_rx) = bounded::<Result<()>>(1);
+
+        let mut handles_meta = Vec::with_capacity(lane_count);
+        let mut thread_specs = Vec::with_capacity(lane_count);
+        for spec in specs {
+            let (command_tx, command_rx) = unbounded();
+            let slots = Arc::new(GroupSlots::with_limit(spec.group_limit));
+            let sync_progress = Arc::new(WalSyncProgress::default());
+            let completions = WorkerCompletionSender::EmbeddedDurability {
+                handle: spec.completion_handle,
+            };
+            handles_meta.push((command_tx, Arc::clone(&slots), Arc::clone(&sync_progress)));
+            thread_specs.push((
+                spec.wal_file,
+                spec.buffer_pool,
+                command_rx,
+                completions,
+                slots,
+                sync_progress,
+                spec.async_write_min_bytes,
+                spec.allow_out_of_order_groups,
+                spec.make_handler,
+            ));
+        }
+
+        let worker_wake = Arc::clone(&wake);
+        let ring_size = (RING_SIZE * lane_count).min(1024) as u32;
+        let join = thread::Builder::new()
+            .name("wal-io-worker".to_owned())
+            .spawn(move || {
+                let mut exit_guards = Vec::with_capacity(thread_specs.len());
+                let mut raw_fds = Vec::with_capacity(thread_specs.len());
+                let mut files_keepalive = Vec::with_capacity(thread_specs.len());
+                let mut runtimes = Vec::with_capacity(thread_specs.len());
+
+                for (
+                    wal_file,
+                    buffer_pool,
+                    commands,
+                    completions,
+                    slots,
+                    sync_progress,
+                    async_write_min_bytes,
+                    allow_out_of_order_groups,
+                    make_handler,
+                ) in thread_specs
+                {
+                    let failure_handle = completions.failure_handle();
+                    let keepalive = failure_handle.as_ref().map(|_| completions.clone());
+                    exit_guards.push(WorkerCompletionExitGuard::new(
+                        Arc::clone(&slots),
+                        failure_handle,
+                        keepalive,
+                    ));
+                    raw_fds.push(wal_file.as_raw_fd());
+                    files_keepalive.push(wal_file);
+                    let handler = make_handler(Arc::clone(&sync_progress));
+                    let mut core =
+                        WorkerCore::<B>::with_limits(allow_out_of_order_groups, slots.limit());
+                    core.set_max_active_durability_ops(handler.max_active_durability_ops());
+                    if handler.link_frontier_sync() {
+                        if core.max_active_durability_ops != 1
+                            || handler.sqe_durability_mode() != WalSqeDurabilityMode::BufferedFsync
+                        {
+                            let _ = startup_tx.send(Err(anyhow!(
+                                "linked FRONTIER requires one durability cycle and io_uring DATASYNC"
+                            )));
+                            return Err(anyhow!(
+                                "shared WAL worker linked FRONTIER validation failed"
+                            ));
+                        }
+                        core.enable_linked_frontier();
+                    }
+                    core.set_data_writev_max_iovecs(handler.data_writev_max_iovecs());
+                    let durability_ready_data_drain_cap = handler.durability_ready_data_drain_cap();
+                    let writev_coalesce_policy = handler.data_writev_coalesce_policy();
+                    runtimes.push(SharedLaneRuntime {
+                        buffer_pool,
+                        commands,
+                        completions,
+                        slots,
+                        sync_progress,
+                        async_write_min_bytes,
+                        core,
+                        group_permits: AHashMap::new(),
+                        shutdown_reply: None,
+                        stopping: false,
+                        closed: false,
+                        durability_handler: handler,
+                        durability_ready_data_drain_cap,
+                        writev_coalesce_policy,
+                        writev_coalesce_state: WritevCoalesceState::default(),
+                    });
+                }
+
+                #[cfg(all(feature = "bench", target_os = "linux"))]
+                let bench_io_affinity = match configure_bench_io_worker_affinity() {
+                    Ok(affinity) => affinity,
+                    Err(error) => {
+                        let _ = startup_tx.send(Err(
+                            error.context("failed to configure shared WAL I/O worker affinity")
+                        ));
+                        return Err(anyhow!(
+                            "shared WAL I/O worker affinity configuration failed"
+                        ));
+                    }
+                };
+
+                let configured_ring = io_uring::IoUring::builder()
+                    .setup_coop_taskrun()
+                    .setup_single_issuer()
+                    .build(ring_size);
+                let configured_ring = match configured_ring {
+                    Err(error) if error.raw_os_error() == Some(libc::EINVAL) => {
+                        io_uring::IoUring::new(ring_size)
+                    }
+                    result => result,
+                };
+                let mut ring = match configured_ring {
+                    Ok(ring) => ring,
+                    Err(error) => {
+                        let _ = startup_tx.send(Err(
+                            anyhow!(error).context("failed to create shared WAL io_uring")
+                        ));
+                        return Err(anyhow!("shared WAL io_uring initialization failed"));
+                    }
+                };
+                #[cfg(all(feature = "bench", target_os = "linux"))]
+                if let Some((iowq_affinity, inherited_mask)) = bench_io_affinity.as_ref()
+                    && let Err(error) =
+                        register_bench_iowq_affinity(&ring, iowq_affinity, inherited_mask)
+                {
+                    let _ = startup_tx
+                        .send(Err(error.context("failed to set io_uring worker affinity")));
+                    return Err(anyhow!(
+                        "shared WAL io_uring worker affinity initialization failed"
+                    ));
+                }
+                if let Err(error) = ring.submitter().register_files(&raw_fds) {
+                    let _ = startup_tx.send(Err(
+                        anyhow!(error).context("failed to register shared WAL files with io_uring")
+                    ));
+                    return Err(anyhow!("shared WAL io_uring file registration failed"));
+                }
+                for (lane, file) in runtimes.iter().zip(files_keepalive.iter()) {
+                    if lane.durability_handler.sqe_durability_mode()
+                        == WalSqeDurabilityMode::DirectDsync
+                        && let Err(error) = probe_io_uring_rwf_dsync(file)
+                    {
+                        let _ = startup_tx.send(Err(error));
+                        return Err(anyhow!("shared WAL io_uring RWF_DSYNC probe failed"));
+                    }
+                }
+                startup_tx
+                    .send(Ok(()))
+                    .map_err(|_| anyhow!("shared WAL worker startup receiver was dropped"))?;
+
+                let result = run_shared_worker(&mut ring, &mut runtimes, &worker_wake);
+                match &result {
+                    Ok(()) => {
+                        for guard in &mut exit_guards {
+                            guard.complete();
+                        }
+                    }
+                    Err(_) => {
+                        for guard in &mut exit_guards {
+                            if let Some(handle) = &guard.failure_handle {
+                                handle.embedded_worker_failed_after_cleanup();
+                                guard.failure_reported();
+                            }
+                        }
+                    }
+                }
+                drop(files_keepalive);
+                result
+            })
+            .context("failed to spawn shared WAL I/O worker")?;
+
+        match startup_rx.recv() {
+            Ok(Ok(())) => {
+                let shared_join = Arc::new(SharedWorkerThreadJoin {
+                    remaining_lanes: AtomicUsize::new(lane_count),
+                    thread_id: join.thread().id(),
+                    join: Mutex::new(Some(join)),
+                });
+                Ok(handles_meta
+                    .into_iter()
+                    .map(|(commands, slots, sync_progress)| Self {
+                        commands,
+                        slots,
+                        wake: Arc::clone(&wake),
+                        sync_progress,
+                        completions: None,
+                        failure_events: None,
+                        join: Some(WorkerThreadJoin::Shared(Arc::clone(&shared_join))),
+                        shutdown_sent: false,
+                    })
+                    .collect())
+            }
+            Ok(Err(error)) => {
+                let _ = join.join();
+                Err(error).context("failed to start shared WAL I/O worker")
+            }
+            Err(receive_error) => match join.join() {
+                Ok(Err(worker_error)) => Err(worker_error)
+                    .context("shared WAL worker exited before reporting its startup result"),
+                Err(_) => Err(anyhow!(
+                    "shared WAL worker panicked before reporting its startup result: {receive_error}"
+                )),
+                Ok(Ok(())) => Err(anyhow!(
+                    "shared WAL worker exited before reporting its startup result: {receive_error}"
                 )),
             },
         }
@@ -4867,6 +5145,14 @@ impl<B: WorkerBuffer> IoWorker<B> {
     #[cfg(test)]
     pub(crate) fn close_group_admission_for_test(&self) {
         close_group_admission(&self.slots);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn worker_thread_id_for_test(&self) -> Option<thread::ThreadId> {
+        match self.join.as_ref()? {
+            WorkerThreadJoin::Dedicated(join) => Some(join.thread().id()),
+            WorkerThreadJoin::Shared(shared) => Some(shared.thread_id),
+        }
     }
 
     pub(crate) fn wake_handle(&self) -> Arc<dyn Fn() + Send + Sync> {
@@ -4928,9 +5214,21 @@ impl<B: WorkerBuffer> IoWorker<B> {
             Ok(())
         };
         let join_result = match self.join.take() {
-            Some(join) => join
+            Some(WorkerThreadJoin::Dedicated(join)) => join
                 .join()
                 .map_err(|_| anyhow!("WAL I/O worker panicked"))?,
+            Some(WorkerThreadJoin::Shared(shared)) => {
+                if shared.remaining_lanes.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    match shared.join.lock().take() {
+                        Some(join) => join
+                            .join()
+                            .map_err(|_| anyhow!("shared WAL I/O worker panicked"))?,
+                        None => Ok(()),
+                    }
+                } else {
+                    Ok(())
+                }
+            }
             None => Ok(()),
         };
 
@@ -5108,6 +5406,692 @@ impl<B: WorkerBuffer> Drop for IoWorker<B> {
             && let Err(error) = self.shutdown_and_join()
         {
             log::error!("failed to shut down WAL I/O worker: {error:#}");
+        }
+    }
+}
+
+struct SharedLaneRuntime<B: WorkerBuffer> {
+    buffer_pool: Arc<ArrayQueue<B>>,
+    commands: Receiver<WorkerCommand<B>>,
+    completions: WorkerCompletionSender,
+    slots: Arc<GroupSlots>,
+    sync_progress: Arc<WalSyncProgress>,
+    async_write_min_bytes: Option<usize>,
+    core: WorkerCore<B>,
+    group_permits: AHashMap<GroupId, GroupPermit>,
+    shutdown_reply: Option<Sender<Result<(), String>>>,
+    stopping: bool,
+    closed: bool,
+    durability_handler: Box<dyn DurabilityCqeHandler<B> + Send>,
+    durability_ready_data_drain_cap: Option<usize>,
+    writev_coalesce_policy: DataWritevCoalescePolicy,
+    writev_coalesce_state: WritevCoalesceState,
+}
+
+fn run_shared_worker<B: WorkerBuffer>(
+    ring: &mut io_uring::IoUring,
+    lanes: &mut [SharedLaneRuntime<B>],
+    wake: &WorkerWake,
+) -> Result<()> {
+    let mut ring_staged = VecDeque::<(u8, WorkerSqeTag)>::new();
+    let result = run_shared_worker_loop(ring, lanes, wake, &mut ring_staged);
+    if let Err(error) = &result {
+        let reason = format!("shared WAL I/O worker stopped: {error:#}");
+        for (slot_idx, lane) in lanes.iter_mut().enumerate() {
+            close_group_admission(&lane.slots);
+            let staged_for_lane: Vec<WorkerSqeTag> = ring_staged
+                .iter()
+                .filter_map(|&(s, tag)| (usize::from(s) == slot_idx).then_some(tag))
+                .collect();
+            if !staged_for_lane.is_empty()
+                && let Ok(events) = lane.core.mark_staged_tags_ambiguous(&staged_for_lane)
+            {
+                let io_event = lane.sync_progress.begin_io_event();
+                let mut batch = CompletionBatch::default();
+                let _ = process_worker_events(
+                    events,
+                    &lane.buffer_pool,
+                    &mut lane.group_permits,
+                    &lane.completions,
+                    &io_event,
+                    &mut batch,
+                    Some(lane.durability_handler.as_mut() as &mut dyn DurabilityCqeHandler<B>),
+                );
+                let _ = batch.flush(&lane.completions);
+            }
+            fail_shutdown_reply(&mut lane.shutdown_reply, &reason);
+            for failed in lane.core.failed_group_results(&reason) {
+                lane.completions.send_terminal(failed);
+            }
+            for command in lane.commands.try_iter() {
+                match command {
+                    WorkerCommand::Group { id, group, permit } => {
+                        let tickets = group.tickets.clone();
+                        drop(group);
+                        drop(permit);
+                        lane.completions.send_terminal(GroupWriteResult {
+                            group_id: id.0,
+                            tickets,
+                            write_count: 0,
+                            write_bytes: 0,
+                            error: Some(reason.clone()),
+                        });
+                    }
+                    WorkerCommand::Rebase { reply, .. } => {
+                        let _ = reply.send(Err(reason.clone()));
+                    }
+                    WorkerCommand::Wake => {}
+                    #[cfg(feature = "bench")]
+                    WorkerCommand::FlushDiagnostics(reply) => {
+                        let _ = reply.send(());
+                    }
+                    WorkerCommand::Shutdown(reply) => {
+                        let _ = reply.send(Err(reason.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    result
+}
+
+fn run_shared_worker_loop<B: WorkerBuffer>(
+    ring: &mut io_uring::IoUring,
+    lanes: &mut [SharedLaneRuntime<B>],
+    wake: &WorkerWake,
+    ring_staged: &mut VecDeque<(u8, WorkerSqeTag)>,
+) -> Result<()> {
+    let lane_count = lanes.len();
+    let mut staged_sqes = Vec::<StagedSqe>::with_capacity(RING_SIZE);
+    let mut completed_cqes = Vec::<(u64, i32)>::with_capacity(RING_SIZE * lane_count);
+    let mut per_lane_cqes: Vec<Vec<(u64, i32)>> = (0..lane_count)
+        .map(|_| Vec::with_capacity(RING_SIZE))
+        .collect();
+    let mut worker_events = Vec::<WorkerEvent<B>>::with_capacity(RING_SIZE);
+    let mut per_lane_submitted = vec![0_u64; lane_count];
+    let mut rr_offset = 0_usize;
+
+    // Bind exactly one CPU sampler per shared worker thread (attached to lane 0's sink)
+    // so stage timings and loop counts are never double-counted across sibling lanes.
+    #[cfg(feature = "bench")]
+    let mut sampler = lanes[0]
+        .durability_handler
+        .cpu_sink()
+        .and_then(cpu::Sampler::new);
+
+    loop {
+        #[cfg(feature = "bench")]
+        let _iteration = sampler.as_mut().and_then(cpu::Sampler::begin);
+        #[cfg(feature = "bench")]
+        let _cpu_loop_glue = cpu::enter(|s| &mut s.loop_glue);
+
+        let mut deferred_has_more_work = false;
+        for step in 0..lane_count {
+            let idx = (rr_offset + step) % lane_count;
+            let lane = &mut lanes[idx];
+            if lane.closed || lane.stopping {
+                continue;
+            }
+            #[cfg(feature = "bench")]
+            let _cpu_command_drain = cpu::enter(|s| &mut s.command_drain);
+            let had_ready_durability_op = lane.core.has_ready_durability_op();
+            let data_drain_cap = lane
+                .durability_ready_data_drain_cap
+                .filter(|_| had_ready_durability_op);
+            let mut drained_data_groups = 0_usize;
+            while lane.core.can_receive_command(lane.stopping)
+                && data_drain_cap.is_none_or(|cap| drained_data_groups < cap)
+            {
+                match lane.commands.try_recv() {
+                    Ok(WorkerCommand::Group { id, group, permit }) => {
+                        #[cfg(feature = "bench")]
+                        let timeline_sample_every =
+                            lane.sync_progress.completion_timeline_sample_every();
+                        #[cfg(not(feature = "bench"))]
+                        let timeline_sample_every = 0;
+                        ensure!(
+                            lane.completions.supports_completion_timeline()
+                                || timeline_sample_every == 0,
+                            "WAL completion timeline diagnostics are unsupported with Cursor direct completion"
+                        );
+                        enqueue_group_command(
+                            id,
+                            group,
+                            permit,
+                            &mut lane.core,
+                            &mut lane.group_permits,
+                            &lane.completions,
+                            timeline_sample_every,
+                        )?;
+                        drained_data_groups += 1;
+                    }
+                    Ok(WorkerCommand::Rebase { cursor, reply }) => {
+                        lane.writev_coalesce_state.clear();
+                        if ring_staged.iter().any(|&(s, _)| usize::from(s) == idx) {
+                            let _ = reply
+                                .send(Err("WAL I/O worker is not quiescent for rebase".to_owned()));
+                        } else {
+                            let _ = reply.send(handle_rebase_command(
+                                cursor,
+                                &mut lane.core,
+                                &VecDeque::new(),
+                                &lane.group_permits,
+                                &lane.completions,
+                                &lane.sync_progress,
+                                lane.stopping,
+                            ));
+                        }
+                    }
+                    Ok(WorkerCommand::Wake) => {}
+                    #[cfg(feature = "bench")]
+                    Ok(WorkerCommand::FlushDiagnostics(reply)) => {
+                        lane.durability_handler.on_worker_idle_flush_diagnostics();
+                        let _ = reply.send(());
+                    }
+                    Ok(WorkerCommand::Shutdown(reply)) => {
+                        lane.shutdown_reply = Some(reply);
+                        lane.stopping = true;
+                        break;
+                    }
+                    Err(crossbeam_channel::TryRecvError::Empty) => break,
+                    Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                        lane.stopping = true;
+                        break;
+                    }
+                }
+            }
+            #[cfg(feature = "bench")]
+            drop(_cpu_command_drain);
+
+            if !lane.stopping && lane.durability_handler.has_pending_deferred_data() {
+                #[cfg(feature = "bench")]
+                let _cpu_deferred_poll_glue = cpu::enter(|s| &mut s.deferred_poll_glue);
+                let remaining_cap = data_drain_cap
+                    .map_or(usize::MAX, |cap| cap.saturating_sub(drained_data_groups))
+                    .min(lane.core.available_group_slots());
+                if remaining_cap > 0 {
+                    let (deferred_groups, has_more) = lane
+                        .durability_handler
+                        .poll_deferred_data_groups(remaining_cap, Instant::now())?;
+                    deferred_has_more_work |= has_more;
+                    #[cfg(feature = "bench")]
+                    let timeline_sample_every =
+                        lane.sync_progress.completion_timeline_sample_every();
+                    #[cfg(not(feature = "bench"))]
+                    let timeline_sample_every = 0;
+                    for group in deferred_groups {
+                        #[cfg(feature = "bench")]
+                        let offset = group.first_data_offset();
+                        enqueue_worker_placed_group(
+                            group,
+                            &mut lane.core,
+                            &lane.completions,
+                            timeline_sample_every,
+                        )?;
+                        #[cfg(feature = "bench")]
+                        {
+                            lane.durability_handler.on_deferred_enqueue(offset);
+                            drained_data_groups += 1;
+                        }
+                    }
+                }
+            }
+            #[cfg(feature = "bench")]
+            if had_ready_durability_op {
+                let cap_hit = data_drain_cap.is_some_and(|cap| drained_data_groups >= cap)
+                    && (!lane.commands.is_empty()
+                        || lane.durability_handler.has_pending_deferred_data());
+                let deferred_commands = if cap_hit { lane.commands.len() } else { 0 };
+                lane.durability_handler.on_durability_ready_data_drain(
+                    drained_data_groups,
+                    cap_hit,
+                    deferred_commands,
+                );
+            }
+        }
+
+        if ring_staged.is_empty() {
+            #[cfg(feature = "bench")]
+            let _cpu_sqe_stage = cpu::enter(|s| &mut s.sqe_stage);
+            let submission_queue = ring.submission();
+            let mut available = submission_queue.capacity() - submission_queue.len();
+            drop(submission_queue);
+            for step in 0..lane_count {
+                if available == 0 {
+                    break;
+                }
+                let idx = (rr_offset + step) % lane_count;
+                let lane = &mut lanes[idx];
+                if lane.closed {
+                    continue;
+                }
+                let durability_mode = lane.durability_handler.sqe_durability_mode();
+                let has_admitted_not_ready = lane.writev_coalesce_policy.is_enabled()
+                    && lane.durability_handler.has_admitted_not_ready_tickets();
+                #[cfg(feature = "bench")]
+                let mut on_coalesce_event = |event: DataWritevCoalesceEvent| {
+                    lane.durability_handler.on_data_writev_coalesce_event(event);
+                };
+                #[cfg(feature = "bench")]
+                let state = {
+                    use crate::wal::v8::arrival::Durability;
+                    if lane.core.has_ready_durability_op() {
+                        Durability::Ready
+                    } else if lane.core.has_active_durability_op() {
+                        Durability::Inflight
+                    } else {
+                        Durability::Idle
+                    }
+                };
+                lane.core
+                    .stage_sqes_into_with_coalescing(
+                        available,
+                        &mut staged_sqes,
+                        lane.writev_coalesce_policy,
+                        &mut lane.writev_coalesce_state,
+                        has_admitted_not_ready,
+                        lane.stopping,
+                        None,
+                        #[cfg(feature = "bench")]
+                        &mut on_coalesce_event,
+                    )
+                    .map_err(|error| {
+                        anyhow!("invalid shared WAL worker scheduling state: {error:?}")
+                    })?;
+                #[cfg(test)]
+                lane.durability_handler.on_test_sqes_staged(&staged_sqes);
+                for staged in staged_sqes.drain(..) {
+                    #[cfg(feature = "bench")]
+                    if let StagedSqe::Data(ref submission) = staged {
+                        lane.durability_handler.on_arrival_stage(
+                            state,
+                            submission.file_offset + submission.write_len as u64,
+                            submission.write_len,
+                            submission.writev_diag,
+                        );
+                        lane.durability_handler
+                            .on_data_sqe_staged(submission.writev_diag);
+                    }
+                    #[cfg(test)]
+                    if let StagedSqe::Data(ref submission) = staged
+                        && submission.iovecs_ptr.is_some()
+                        && submission.iovecs_len > 1
+                    {
+                        lane.durability_handler
+                            .record_test_data_writev_sqe(submission.iovecs_len as usize);
+                    }
+                    let (tag, sqe) = build_staged_sqe_for_fd(
+                        staged,
+                        idx as u32,
+                        idx as u8,
+                        lane.async_write_min_bytes,
+                        durability_mode,
+                        true,
+                    )?;
+                    let sqe = if tag.kind == WorkerSqeKind::FrontierWrite
+                        && lane.core.linked_pair.is_some()
+                    {
+                        sqe.flags(io_uring::squeue::Flags::IO_LINK)
+                    } else {
+                        sqe
+                    };
+                    // SAFETY: each lane's `core` owns its DirectBuf until its CQE is
+                    // consumed. The ring is private to this worker thread and has no SQPOLL.
+                    unsafe {
+                        ring.submission().push(&sqe).map_err(|_| {
+                            anyhow!("shared WAL io_uring submission queue unexpectedly full")
+                        })?;
+                    }
+                    ring_staged.push_back((idx as u8, tag));
+                    available -= 1;
+                }
+            }
+        }
+
+        if !ring_staged.is_empty() {
+            #[cfg(feature = "bench")]
+            let _cpu_ring_submit = cpu::enter(|s| &mut s.ring_submit);
+            while !ring_staged.is_empty() {
+                #[cfg(feature = "bench")]
+                let submit_started_at = lanes
+                    .iter()
+                    .any(|l| !l.closed && l.durability_handler.worker_critical_path_enabled())
+                    .then(Instant::now);
+                let submitted = retry_interrupted(|| ring.submit())
+                    .context("failed to submit shared WAL writes to io_uring")?;
+                #[cfg(feature = "bench")]
+                let submit_done_at = submit_started_at.map(|_| Instant::now());
+                ensure!(
+                    submitted <= ring_staged.len(),
+                    "io_uring submitted more shared WAL writes than staged"
+                );
+                if submitted > 0 {
+                    let &(last_slot, last_tag) = &ring_staged[submitted - 1];
+                    let last_lane = &lanes[usize::from(last_slot)];
+                    if let Some(pair) = &last_lane.core.linked_pair {
+                        ensure!(
+                            last_tag != WorkerSqeTag::frontier_write(pair.token),
+                            "partial shared WAL submission split a linked durability pair"
+                        );
+                    }
+                }
+                per_lane_submitted.fill(0);
+                for _ in 0..submitted {
+                    let (slot_idx, tag) = ring_staged
+                        .pop_front()
+                        .expect("validated submitted prefix remains staged");
+                    let idx = usize::from(slot_idx);
+                    let lane = &mut lanes[idx];
+                    #[cfg(feature = "bench")]
+                    match tag.kind {
+                        WorkerSqeKind::FrontierWrite => {
+                            lane.durability_handler.on_durability_sqe_submitted_count(
+                                DurabilitySqeKind::FrontierWrite,
+                            );
+                            if let Some((start, done)) = submit_started_at.zip(submit_done_at) {
+                                lane.durability_handler.on_durability_sqe_submitted(
+                                    DurabilitySqeKind::FrontierWrite,
+                                    tag.token,
+                                    start,
+                                    done,
+                                );
+                            }
+                        }
+                        WorkerSqeKind::Fsync => {
+                            lane.durability_handler
+                                .on_durability_sqe_submitted_count(DurabilitySqeKind::Fsync);
+                            if lane.core.linked_pair.is_some() {
+                                lane.durability_handler.on_linked_fsync_submitted();
+                            }
+                            if let Some((start, done)) = submit_started_at.zip(submit_done_at) {
+                                lane.durability_handler.on_durability_sqe_submitted(
+                                    DurabilitySqeKind::Fsync,
+                                    tag.token,
+                                    start,
+                                    done,
+                                );
+                            }
+                        }
+                        WorkerSqeKind::Data => {
+                            let buffers = lane.core.data_sqe_buffer_count(RequestId(tag.token));
+                            lane.durability_handler.on_data_sqe_submitted(buffers);
+                        }
+                    }
+                    lane.core.mark_tag_submitted(tag).map_err(|error| {
+                        anyhow!("invalid shared WAL worker submission state: {error:?}")
+                    })?;
+                    per_lane_submitted[idx] += 1;
+                }
+                for (idx, &count) in per_lane_submitted.iter().enumerate() {
+                    if count == 0 {
+                        continue;
+                    }
+                    let lane = &mut lanes[idx];
+                    #[cfg(feature = "bench")]
+                    if let Some(started) = submit_started_at
+                        && lane.durability_handler.worker_critical_path_enabled()
+                    {
+                        lane.durability_handler
+                            .on_worker_sqe_submit(started.elapsed(), count as usize);
+                    }
+                    let mut io_event = lane.sync_progress.begin_io_event();
+                    let at = io_event.event_timestamp();
+                    io_event.set_event_at(at);
+                    io_event.record_write_submission(
+                        count,
+                        lane.core.inflight_group_count() as u64,
+                        lane.core.outstanding_sqe_count() as u64,
+                    );
+                }
+                ensure!(
+                    submitted > 0,
+                    "io_uring made no progress with staged shared WAL writes"
+                );
+            }
+            #[cfg(all(test, feature = "chaos-testing"))]
+            crate::chaos::failpoint::before_parallel_wal_completion_drain();
+        }
+
+        let completion_count = {
+            #[cfg(feature = "bench")]
+            let mut _cpu_cq = cpu::enter(|s| &mut s.cq_reap);
+            drain_completions_into(ring, &mut completed_cqes);
+            #[cfg(feature = "bench")]
+            cpu::count(|w| {
+                w.cqes += completed_cqes.len() as u64;
+                w.empty_cq_polls += u64::from(completed_cqes.is_empty())
+            });
+            #[cfg(feature = "bench")]
+            _cpu_cq.transition(|s| &mut s.completion);
+            let completion_count = completed_cqes.len();
+            if completion_count > 0 {
+                for buf in &mut per_lane_cqes {
+                    buf.clear();
+                }
+                for &(raw_user_data, cqe_result) in &completed_cqes {
+                    let (slot_idx, tag) = decode_shared_sqe_user_data(raw_user_data)
+                        .map_err(|error| anyhow!("invalid shared WAL CQE tag: {error:?}"))?;
+                    let idx = usize::from(slot_idx);
+                    ensure!(
+                        idx < lane_count,
+                        "shared WAL CQE slot {idx} out of range ({lane_count})"
+                    );
+                    let encoded = tag
+                        .encode()
+                        .map_err(|error| anyhow!("invalid re-encoded WAL CQE tag: {error:?}"))?;
+                    per_lane_cqes[idx].push((encoded, cqe_result));
+                }
+                for idx in 0..lane_count {
+                    if per_lane_cqes[idx].is_empty() {
+                        continue;
+                    }
+                    let lane = &mut lanes[idx];
+                    let mut completion_event = lane.sync_progress.begin_io_event();
+                    let completion_at = completion_event.event_timestamp();
+                    completion_event.set_event_at(completion_at);
+                    completion_event.record_write_completions(per_lane_cqes[idx].len() as u64);
+                    #[cfg(feature = "bench")]
+                    let completion_result = process_completions_impl(
+                        &per_lane_cqes[idx],
+                        &mut lane.core,
+                        &lane.buffer_pool,
+                        &mut lane.group_permits,
+                        &lane.completions,
+                        &lane.slots,
+                        &completion_event,
+                        Some(lane.durability_handler.as_mut() as &mut dyn DurabilityCqeHandler<B>),
+                        &mut worker_events,
+                        // SAFETY: this thread exclusively owns `ring` and does not mutate CQ here.
+                        Some(&|| unsafe { ring.completion_shared().len() }),
+                    );
+                    #[cfg(not(feature = "bench"))]
+                    let completion_result = process_completions_impl(
+                        &per_lane_cqes[idx],
+                        &mut lane.core,
+                        &lane.buffer_pool,
+                        &mut lane.group_permits,
+                        &lane.completions,
+                        &lane.slots,
+                        &completion_event,
+                        Some(lane.durability_handler.as_mut() as &mut dyn DurabilityCqeHandler<B>),
+                        &mut worker_events,
+                    );
+                    completion_result?;
+                    #[cfg(feature = "bench")]
+                    lane.durability_handler
+                        .on_post_cqe_batch_after_fsync(lane.core.inflight_data_sqe_count());
+                }
+            }
+            completion_count
+        };
+
+        #[cfg(feature = "bench")]
+        let _cpu_durability = cpu::enter(|s| &mut s.durability);
+        #[cfg_attr(not(feature = "bench"), allow(unused_mut))]
+        let mut prepare_has_more_work = false;
+        let mut any_ready_durability = false;
+        let mut earliest_deadline: Option<Instant> = None;
+        let now = Instant::now();
+        let mut all_closed = true;
+        for (idx, lane) in lanes.iter_mut().enumerate() {
+            if lane.closed {
+                continue;
+            }
+            if !lane.core.can_accept_durability_op() {
+                #[cfg(feature = "bench")]
+                {
+                    prepare_has_more_work |= lane.durability_handler.poll_prepare_next_cycle()?;
+                }
+            } else {
+                #[cfg(feature = "bench")]
+                lane.durability_handler
+                    .set_inflight_data_sqes(lane.core.inflight_data_sqe_count());
+                let next_op = lane.durability_handler.poll_durability(now)?;
+                let op_id = next_op.identity();
+                if let Err(error) = lane.core.apply_durability_next_op(next_op) {
+                    if let Some((kind, token)) = op_id {
+                        lane.durability_handler
+                            .on_durability_enqueue_failed(kind, token);
+                    }
+                    return Err(anyhow!(
+                        "failed to enqueue scheduled shared WAL durability SQE: {error:?}"
+                    ));
+                }
+            }
+
+            let mut durability_idle = lane.durability_handler.durability_is_idle();
+            let mut durability_deadline = lane.durability_handler.next_durability_deadline();
+            if lane.core.ready_write_count == 0 && lane.writev_coalesce_state.deadline().is_some() {
+                #[cfg(feature = "bench")]
+                let mut on_coalesce_event = |event: DataWritevCoalesceEvent| {
+                    lane.durability_handler.on_data_writev_coalesce_event(event);
+                };
+                clear_writev_coalesce_state_as_flush_or_stop(
+                    &mut lane.writev_coalesce_state,
+                    None,
+                    #[cfg(feature = "bench")]
+                    &mut on_coalesce_event,
+                );
+            }
+            durability_deadline = merge_writev_coalesce_wake_deadline(
+                durability_deadline,
+                lane.writev_coalesce_state.deadline(),
+                lane.core.outstanding_sqe_count(),
+            );
+
+            let lane_has_staged = ring_staged.iter().any(|&(s, _)| usize::from(s) == idx);
+            if lane.stopping
+                && lane.core.is_idle()
+                && !lane_has_staged
+                && !durability_idle
+                && !lane.durability_handler.has_active_durability_work()
+                && lane.durability_handler.has_pending_deferred_data()
+            {
+                lane.durability_handler
+                    .on_shutdown_abandon_unrunnable_deferred();
+                durability_idle = lane.durability_handler.durability_is_idle();
+                durability_deadline = lane.durability_handler.next_durability_deadline();
+            }
+
+            if lane.stopping
+                && !lane_has_staged
+                && !durability_idle
+                && lane.durability_handler.is_durability_poisoned()
+                && let Ok(events) = lane.core.close()
+            {
+                settle_durability_events(&events, lane.durability_handler.as_mut())?;
+                let io_event = lane.sync_progress.begin_io_event();
+                let mut batch = CompletionBatch::default();
+                process_worker_events(
+                    events,
+                    &lane.buffer_pool,
+                    &mut lane.group_permits,
+                    &lane.completions,
+                    &io_event,
+                    &mut batch,
+                    None,
+                )?;
+                batch.flush(&lane.completions)?;
+                durability_idle = lane.durability_handler.durability_is_idle();
+                durability_deadline = lane.durability_handler.next_durability_deadline();
+            }
+
+            if lane.stopping
+                && lane.core.is_idle()
+                && !lane_has_staged
+                && durability_idle
+                && durability_deadline.is_none()
+            {
+                if let Some(reply) = lane.shutdown_reply.take() {
+                    let _ = reply.send(Ok(()));
+                }
+                lane.closed = true;
+                continue;
+            }
+
+            all_closed = false;
+            any_ready_durability |= lane.core.has_ready_durability_op();
+            if let Some(deadline) = durability_deadline {
+                earliest_deadline = Some(match earliest_deadline {
+                    Some(existing) => existing.min(deadline),
+                    None => deadline,
+                });
+            }
+        }
+        #[cfg(feature = "bench")]
+        drop(_cpu_durability);
+
+        if all_closed {
+            return Ok(());
+        }
+
+        rr_offset = (rr_offset + 1) % lane_count;
+
+        if completion_count == 0
+            && ring_staged.is_empty()
+            && !any_ready_durability
+            && !prepare_has_more_work
+            && !deferred_has_more_work
+        {
+            #[cfg(feature = "bench")]
+            let _cpu_poll = cpu::enter(|s| &mut s.poll);
+            // Match single-lane `run_worker_loop`: check only queued commands, never
+            // `has_pending_deferred_data()`. Held deferred tickets remain in the queue
+            // while armed with `deferred_retry_after` inside `earliest_deadline`; checking
+            // queue non-emptiness causes `ImmediateCommand` busy-spinning. New arrivals
+            // enqueue `WorkerCommand::Wake` and signal the shared `WorkerWake`.
+            let commands_pending = || {
+                lanes.iter().any(|lane| {
+                    !lane.closed
+                        && lane.core.can_receive_command(lane.stopping)
+                        && !lane.commands.is_empty()
+                })
+            };
+            #[cfg(feature = "bench")]
+            if lanes[0].durability_handler.worker_critical_path_enabled() {
+                let (wait_duration, reason) = wait_for_worker_progress_with_diagnostics(
+                    ring.as_raw_fd(),
+                    wake,
+                    earliest_deadline,
+                    commands_pending,
+                )
+                .context("failed while waiting for shared WAL I/O progress")?;
+                lanes[0]
+                    .durability_handler
+                    .on_worker_wait_finished(wait_duration, reason);
+            } else {
+                wait_for_worker_progress(
+                    ring.as_raw_fd(),
+                    wake,
+                    earliest_deadline,
+                    commands_pending,
+                )
+                .context("failed while waiting for shared WAL I/O progress")?;
+            }
+            #[cfg(not(feature = "bench"))]
+            wait_for_worker_progress(ring.as_raw_fd(), wake, earliest_deadline, commands_pending)
+                .context("failed while waiting for shared WAL I/O progress")?;
         }
     }
 }
@@ -5928,16 +6912,40 @@ pub(crate) fn build_staged_sqe(
     async_write_min_bytes: Option<usize>,
     durability_mode: WalSqeDurabilityMode,
 ) -> Result<(WorkerSqeTag, io_uring::squeue::Entry)> {
+    build_staged_sqe_for_fd(
+        staged,
+        WAL_FD_INDEX,
+        0,
+        async_write_min_bytes,
+        durability_mode,
+        false,
+    )
+}
+
+fn build_staged_sqe_for_fd(
+    staged: StagedSqe,
+    fd_index: u32,
+    slot_idx: u8,
+    async_write_min_bytes: Option<usize>,
+    durability_mode: WalSqeDurabilityMode,
+    shared: bool,
+) -> Result<(WorkerSqeTag, io_uring::squeue::Entry)> {
     let rw_flags = match durability_mode {
         WalSqeDurabilityMode::BufferedFsync => 0,
         WalSqeDurabilityMode::DirectDsync => libc::RWF_DSYNC,
     };
+    let encode_tag = |tag: WorkerSqeTag| {
+        if shared {
+            encode_shared_sqe_user_data(slot_idx, tag)
+        } else {
+            tag.encode()
+        }
+    };
     match staged {
         StagedSqe::Data(submission) => {
             let tag = WorkerSqeTag::data(submission.request_id);
-            let user_data = tag
-                .encode()
-                .map_err(|error| anyhow!("invalid WAL DATA SQE tag: {error:?}"))?;
+            let user_data =
+                encode_tag(tag).map_err(|error| anyhow!("invalid WAL DATA SQE tag: {error:?}"))?;
             let flags =
                 if async_write_min_bytes.is_some_and(|minimum| submission.write_len >= minimum) {
                     io_uring::squeue::Flags::ASYNC
@@ -5946,7 +6954,7 @@ pub(crate) fn build_staged_sqe(
                 };
             let sqe = if let Some(iovecs_ptr) = submission.iovecs_ptr {
                 io_uring::opcode::Writev::new(
-                    io_uring::types::Fixed(WAL_FD_INDEX),
+                    io_uring::types::Fixed(fd_index),
                     iovecs_ptr,
                     submission.iovecs_len,
                 )
@@ -5957,7 +6965,7 @@ pub(crate) fn build_staged_sqe(
                 .user_data(user_data)
             } else {
                 io_uring::opcode::Write::new(
-                    io_uring::types::Fixed(WAL_FD_INDEX),
+                    io_uring::types::Fixed(fd_index),
                     submission.buffer_ptr,
                     submission.write_len as u32,
                 )
@@ -5974,12 +6982,11 @@ pub(crate) fn build_staged_sqe(
                 kind: submission.kind,
                 token: submission.token,
             };
-            let user_data = tag
-                .encode()
+            let user_data = encode_tag(tag)
                 .map_err(|error| anyhow!("invalid WAL durability SQE tag: {error:?}"))?;
             let sqe = match submission.kind {
                 WorkerSqeKind::FrontierWrite => io_uring::opcode::Write::new(
-                    io_uring::types::Fixed(WAL_FD_INDEX),
+                    io_uring::types::Fixed(fd_index),
                     submission.buffer_ptr,
                     submission.write_len as u32,
                 )
@@ -5988,7 +6995,7 @@ pub(crate) fn build_staged_sqe(
                 .build()
                 .user_data(user_data),
                 WorkerSqeKind::Fsync => {
-                    io_uring::opcode::Fsync::new(io_uring::types::Fixed(WAL_FD_INDEX))
+                    io_uring::opcode::Fsync::new(io_uring::types::Fixed(fd_index))
                         .flags(io_uring::types::FsyncFlags::DATASYNC)
                         .build()
                         .user_data(user_data)
@@ -8698,7 +9705,7 @@ mod tests {
             sync_progress: Arc::new(WalSyncProgress::default()),
             completions: Some(completions),
             failure_events: Some(failure_events),
-            join: Some(join),
+            join: Some(super::WorkerThreadJoin::Dedicated(join)),
             shutdown_sent: false,
         };
 
@@ -13446,6 +14453,433 @@ mod tests {
         assert_eq!(core.completed_groups_scratch.capacity(), completed_cap);
         assert!(core.group_order.is_empty());
         assert_eq!(core.group_count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_sqe_user_data_round_trips_and_checks_bounds() -> Result<()> {
+        for slot in [0_u8, 1, 7, 63] {
+            for tag in [
+                super::WorkerSqeTag::data(super::RequestId(0)),
+                super::WorkerSqeTag::frontier_write(42),
+                super::WorkerSqeTag::fsync(super::SHARED_SQE_TOKEN_MASK),
+            ] {
+                let raw = super::encode_shared_sqe_user_data(slot, tag)
+                    .map_err(|e| anyhow!("encode failed: {e:?}"))?;
+                let (decoded_slot, decoded_tag) = super::decode_shared_sqe_user_data(raw)
+                    .map_err(|e| anyhow!("decode failed: {e:?}"))?;
+                assert_eq!(decoded_slot, slot);
+                assert_eq!(decoded_tag, tag);
+            }
+        }
+        assert!(
+            super::encode_shared_sqe_user_data(64, super::WorkerSqeTag::data(super::RequestId(1)),)
+                .is_err()
+        );
+        assert!(
+            super::encode_shared_sqe_user_data(
+                0,
+                super::WorkerSqeTag::fsync(super::SHARED_SQE_TOKEN_MASK + 1),
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    struct SharedTestDurabilityHandler {
+        finished_tx: crossbeam_channel::Sender<GroupWriteResult>,
+        fail_poll: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl super::DurabilityCqeHandler<DirectBuf> for SharedTestDurabilityHandler {
+        fn on_durability_terminal(
+            &mut self,
+            _terminal: super::DurabilityTerminal<DirectBuf>,
+        ) -> Result<super::DurabilityNextOp<DirectBuf>> {
+            Ok(super::DurabilityNextOp::None)
+        }
+
+        fn on_durability_enqueue_failed(&mut self, _kind: super::DurabilitySqeKind, _token: u64) {
+            panic!("unexpected durability enqueue failure in shared worker test");
+        }
+
+        fn on_data_group_finished(&mut self, result: &GroupWriteResult) -> Result<()> {
+            let _ = self.finished_tx.send(result.clone());
+            Ok(())
+        }
+
+        fn poll_durability(
+            &mut self,
+            _now: std::time::Instant,
+        ) -> Result<super::DurabilityNextOp<DirectBuf>> {
+            if self.fail_poll.load(Ordering::Acquire) {
+                return Err(anyhow!("injected fatal shared worker error"));
+            }
+            Ok(super::DurabilityNextOp::None)
+        }
+
+        fn durability_is_idle(&self) -> bool {
+            true
+        }
+    }
+
+    fn make_shared_test_group(ticket: u64, offset: u64, fill: u8) -> Result<WriteGroup<DirectBuf>> {
+        let mut buf = DirectBuf::new(DIRECT_IO_ALIGNMENT);
+        buf.as_mut_slice().fill(fill);
+        buf.set_len(DIRECT_IO_ALIGNMENT);
+        WriteGroup::new(
+            ticket..ticket + 1,
+            vec![WriteBuffer::new(buf, offset, DIRECT_IO_ALIGNMENT)],
+        )
+        .map_err(|err| anyhow!("build WriteGroup failed: {err:?}"))
+    }
+
+    struct SharedTestLane {
+        worker: IoWorker<DirectBuf>,
+        coordinator: crate::wal::v8::parallel::WalV8ParallelCoordinator,
+        finished_rx: crossbeam_channel::Receiver<GroupWriteResult>,
+        fail_poll: Arc<std::sync::atomic::AtomicBool>,
+        path: std::path::PathBuf,
+    }
+
+    fn spawn_two_shared_test_lanes() -> Result<Option<(tempfile::TempDir, [SharedTestLane; 2])>> {
+        let dir = tempfile::tempdir()?;
+        let mut specs = Vec::with_capacity(2);
+        let mut meta = Vec::with_capacity(2);
+        for idx in 0..2 {
+            let path = dir.path().join(format!("shared-lane-{idx}.wal"));
+            let file = File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&path)?;
+            file.set_len(65_536)?;
+            let (coordinator, _progress_tokens) = cursor_completion_coordinator()?;
+            let (finished_tx, finished_rx) = crossbeam_channel::unbounded();
+            let fail_poll = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let fail_for_handler = Arc::clone(&fail_poll);
+            specs.push(super::SharedEmbeddedLaneSpec {
+                wal_file: Arc::new(file),
+                buffer_pool: Arc::new(super::ArrayQueue::new(4)),
+                async_write_min_bytes: None,
+                allow_out_of_order_groups: false,
+                completion_handle: coordinator.worker_completion_handle(),
+                group_limit: 4,
+                make_handler: Box::new(move |_progress| {
+                    Box::new(SharedTestDurabilityHandler {
+                        finished_tx,
+                        fail_poll: fail_for_handler,
+                    })
+                }),
+            });
+            meta.push((coordinator, finished_rx, fail_poll, path));
+        }
+
+        let workers = match IoWorker::spawn_shared_embedded_durability_group(specs) {
+            Ok(workers) => workers,
+            Err(error) if io_uring_unavailable(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let mut iter = workers.into_iter().zip(meta);
+        let (worker0, (coord0, finished_rx0, fail_poll0, path0)) = iter
+            .next()
+            .ok_or_else(|| anyhow!("missing shared test lane 0"))?;
+        let (worker1, (coord1, finished_rx1, fail_poll1, path1)) = iter
+            .next()
+            .ok_or_else(|| anyhow!("missing shared test lane 1"))?;
+        Ok(Some((
+            dir,
+            [
+                SharedTestLane {
+                    worker: worker0,
+                    coordinator: coord0,
+                    finished_rx: finished_rx0,
+                    fail_poll: fail_poll0,
+                    path: path0,
+                },
+                SharedTestLane {
+                    worker: worker1,
+                    coordinator: coord1,
+                    finished_rx: finished_rx1,
+                    fail_poll: fail_poll1,
+                    path: path1,
+                },
+            ],
+        )))
+    }
+
+    #[test]
+    fn shared_worker_wakeup_race_never_misses_eventfd_or_command_wake() -> Result<()> {
+        let (fake_cq, _peer) = UnixStream::pair()?;
+        let wake = Arc::new(WorkerWake::new()?);
+        let (tx0, rx0) = crossbeam_channel::unbounded::<WorkerCommand<DirectBuf>>();
+        let (tx1, rx1) = crossbeam_channel::unbounded::<WorkerCommand<DirectBuf>>();
+
+        for iter in 0..200_usize {
+            let target_tx = if iter.is_multiple_of(2) { &tx0 } else { &tx1 };
+            let start = std::time::Instant::now();
+            if iter % 4 < 2 {
+                // Arrive right before `wait_for_worker_progress` publishes `waiting_for_progress`.
+                target_tx
+                    .send(WorkerCommand::Wake)
+                    .map_err(|_| anyhow!("failed to enqueue wake command"))?;
+                wake.signal_if_waiting()?;
+                let woke = wait_for_worker_progress(fake_cq.as_raw_fd(), &wake, None, || {
+                    !rx0.is_empty() || !rx1.is_empty()
+                })?;
+                assert!(woke, "iteration {iter} should observe queued command");
+            } else {
+                // Arrive right after `waiting_for_progress` is published (eventfd wake path).
+                let wake_for_thread = Arc::clone(&wake);
+                let tx_for_thread = target_tx.clone();
+                let producer = std::thread::spawn(move || {
+                    let wait_deadline = std::time::Instant::now() + Duration::from_secs(2);
+                    while !wake_for_thread.waiting_for_progress.load(Ordering::SeqCst) {
+                        assert!(
+                            std::time::Instant::now() < wait_deadline,
+                            "timed out waiting for waiting_for_progress"
+                        );
+                        std::hint::spin_loop();
+                    }
+                    tx_for_thread
+                        .send(WorkerCommand::Wake)
+                        .expect("queue wake command");
+                    wake_for_thread
+                        .signal_if_waiting()
+                        .expect("signal shared eventfd");
+                });
+                let woke = wait_for_worker_progress(fake_cq.as_raw_fd(), &wake, None, || {
+                    !rx0.is_empty() || !rx1.is_empty()
+                })?;
+                producer
+                    .join()
+                    .map_err(|_| anyhow!("wakeup producer thread panicked"))?;
+                assert!(woke, "iteration {iter} should wake from eventfd");
+            }
+            let elapsed = start.elapsed();
+            assert!(
+                elapsed < Duration::from_millis(50),
+                "iteration {iter} missed wake and stalled for {elapsed:?}"
+            );
+            while rx0.try_recv().is_ok() {}
+            while rx1.try_recv().is_ok() {}
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shared_worker_partial_shutdown_keeps_sibling_active() -> Result<()> {
+        let Some((_dir, [lane0, lane1])) = spawn_two_shared_test_lanes()? else {
+            return Ok(());
+        };
+        let tid0 = lane0.worker.worker_thread_id_for_test();
+        let tid1 = lane1.worker.worker_thread_id_for_test();
+        assert!(tid0.is_some());
+        assert_eq!(tid0, tid1);
+
+        lane0
+            .worker
+            .client()
+            .submit_group(make_shared_test_group(0, 0, 0x10)?)?;
+        lane1
+            .worker
+            .client()
+            .submit_group(make_shared_test_group(0, 0, 0xA1)?)?;
+
+        let done0 = lane0.finished_rx.recv_timeout(Duration::from_secs(5))?;
+        let done1 = lane1.finished_rx.recv_timeout(Duration::from_secs(5))?;
+        assert_eq!(done0.tickets, 0..1);
+        assert_eq!(done0.error, None);
+        assert_eq!(done1.tickets, 0..1);
+        assert_eq!(done1.error, None);
+
+        lane0.worker.close()?;
+
+        lane1.worker.client().submit_group(make_shared_test_group(
+            1,
+            DIRECT_IO_ALIGNMENT as u64,
+            0xB2,
+        )?)?;
+        let done1_after = lane1.finished_rx.recv_timeout(Duration::from_secs(5))?;
+        assert_eq!(done1_after.tickets, 1..2);
+        assert_eq!(done1_after.error, None);
+
+        lane1.worker.close()?;
+
+        let bytes = std::fs::read(&lane1.path)?;
+        assert!(bytes[..DIRECT_IO_ALIGNMENT].iter().all(|&b| b == 0xA1));
+        assert!(
+            bytes[DIRECT_IO_ALIGNMENT..DIRECT_IO_ALIGNMENT * 2]
+                .iter()
+                .all(|&b| b == 0xB2)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn shared_worker_rebase_quiescent_and_non_quiescent() -> Result<()> {
+        let Some((_dir, [lane0, lane1])) = spawn_two_shared_test_lanes()? else {
+            return Ok(());
+        };
+        let ack0 = lane0.worker.client().rebase_cursor(WorkerRebaseCursor {
+            next_ticket: 5,
+            next_file_offset: Some(20_480),
+            generation: 1,
+        })?;
+        assert_eq!(ack0, 1);
+
+        lane0
+            .worker
+            .client()
+            .submit_group(make_shared_test_group(5, 20_480, 0x33)?)?;
+        let done0 = lane0.finished_rx.recv_timeout(Duration::from_secs(5))?;
+        assert_eq!(done0.tickets, 5..6);
+        assert_eq!(done0.error, None);
+
+        let wait_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while lane0.worker.slots.active_groups.load(Ordering::Acquire) > 0 {
+            anyhow::ensure!(
+                std::time::Instant::now() < wait_deadline,
+                "timed out waiting for lane0 active_groups == 0"
+            );
+            std::thread::yield_now();
+        }
+
+        // Wait until the shared worker is freshly parked in `ppoll`, then queue a group
+        // and a rebase back-to-back so the worker drains both in the same iteration.
+        lane0.worker.wake_handle()();
+        let park_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !lane0
+            .worker
+            .wake
+            .waiting_for_progress
+            .load(Ordering::SeqCst)
+        {
+            anyhow::ensure!(
+                std::time::Instant::now() < park_deadline,
+                "timed out waiting for shared worker to park"
+            );
+            std::thread::sleep(Duration::from_micros(50));
+        }
+
+        let permit = lane0.worker.client().acquire_group_permit_for_test()?;
+        let group_id = {
+            let mut state = lane0.worker.slots.state.lock();
+            let id = state.next_group_id;
+            state.next_group_id += 1;
+            id
+        };
+        let (reply_tx, reply_rx) = bounded(1);
+        lane0
+            .worker
+            .commands
+            .send(WorkerCommand::Group {
+                id: super::GroupId(group_id),
+                group: make_shared_test_group(6, 24_576, 0x44)?,
+                permit,
+            })
+            .map_err(|_| anyhow!("failed to enqueue non-quiescent test group"))?;
+        lane0
+            .worker
+            .commands
+            .send(WorkerCommand::Rebase {
+                cursor: WorkerRebaseCursor {
+                    next_ticket: 10,
+                    next_file_offset: Some(40_960),
+                    generation: 2,
+                },
+                reply: reply_tx,
+            })
+            .map_err(|_| anyhow!("failed to enqueue non-quiescent test rebase"))?;
+        lane0.worker.wake.signal_if_waiting()?;
+
+        let rebase_err = reply_rx
+            .recv_timeout(Duration::from_secs(5))?
+            .expect_err("non-quiescent lane0 rebase must fail");
+        assert!(
+            rebase_err.contains("not quiescent for rebase"),
+            "unexpected rebase error: {rebase_err}"
+        );
+
+        let done0_second = lane0.finished_rx.recv_timeout(Duration::from_secs(5))?;
+        assert_eq!(done0_second.tickets, 6..7);
+        assert_eq!(done0_second.error, None);
+
+        // Sibling lane 1 must remain completely healthy.
+        lane1
+            .worker
+            .client()
+            .submit_group(make_shared_test_group(0, 0, 0x55)?)?;
+        let done1_first = lane1.finished_rx.recv_timeout(Duration::from_secs(5))?;
+        assert_eq!(done1_first.tickets, 0..1);
+        assert_eq!(done1_first.error, None);
+
+        let ack1 = lane1.worker.client().rebase_cursor(WorkerRebaseCursor {
+            next_ticket: 5,
+            next_file_offset: Some(20_480),
+            generation: 1,
+        })?;
+        assert_eq!(ack1, 1);
+
+        lane1
+            .worker
+            .client()
+            .submit_group(make_shared_test_group(5, 20_480, 0x66)?)?;
+        let done1_second = lane1.finished_rx.recv_timeout(Duration::from_secs(5))?;
+        assert_eq!(done1_second.tickets, 5..6);
+        assert_eq!(done1_second.error, None);
+
+        lane0.worker.close()?;
+        lane1.worker.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn shared_worker_fatal_error_unblocks_sibling_lane() -> Result<()> {
+        let Some((_dir, [lane0, lane1])) = spawn_two_shared_test_lanes()? else {
+            return Ok(());
+        };
+        lane0.fail_poll.store(true, Ordering::Release);
+        lane0.worker.wake_handle()();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !lane1.coordinator.is_poisoned() {
+            anyhow::ensure!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for sibling coordinator poison after fatal shared worker error"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let submit_err = lane1
+            .worker
+            .client()
+            .submit_group(make_shared_test_group(0, 0, 0x77)?)
+            .expect_err("sibling lane submit_group must fail after worker fatal error");
+        assert!(
+            submit_err.to_string().contains("closed"),
+            "unexpected sibling submit error: {submit_err:#}"
+        );
+
+        let (done_tx, done_rx) = bounded(1);
+        let worker0 = lane0.worker;
+        let worker1 = lane1.worker;
+        let closer = std::thread::spawn(move || {
+            let r0 = worker0.close();
+            let r1 = worker1.close();
+            let _ = done_tx.send((r0, r1));
+        });
+        let (r0, r1) = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|_| anyhow!("closing shared lanes hung after fatal error"))?;
+        closer
+            .join()
+            .map_err(|_| anyhow!("shared lane closer thread panicked"))?;
+        assert!(
+            r0.is_err() || r1.is_err(),
+            "at least one shared lane close must report the fatal worker error"
+        );
         Ok(())
     }
 }
