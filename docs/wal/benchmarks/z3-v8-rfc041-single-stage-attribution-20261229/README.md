@@ -69,7 +69,7 @@ multi-lane V8 owners).
      `1.76%`), `publish_commit_ts_async` (`1.72%` / `1.62%`),
      `WalV8AsyncResourceCreditFuture::poll` (`1.36%` / `0.15%`), and
      `tokio::sync::batch_semaphore::Acquire::poll` (`1.17%` / `1.23%`).
-4. **Why Arm `E` (`L=4, W=1024, P=6`) burns `+60%` more `wal-io-worker` CPU
+4. **Arm `E` (`L=4, W=1024, P=6`) uses `60%` more `wal-io-worker` CPU
    than Arm `B` (`L=2, W=512, P=4`) without higher throughput:**
    - In `release`, `wal-io-worker` CPU rises from **`160.83%` (`B`) to
      `258.01%` (`E`)** (`+60.4%`) while TPS drops slightly
@@ -80,9 +80,10 @@ multi-lane V8 owners).
      `flush_durable_batch` jumps **`1.35×` (`0.77% → 1.04%`)**, alongside
      `SegQueue` (`0.36%`) and `WalV8DeferredPlacementQueue` (`0.30%`) appearing
      above the `0.3%` cutoff only on `E`.
-   - Smaller per-lane group-commit batches across 4 lanes create more
-     `FRONTIER` / batch-retirement cycles and more per-batch SHA-256 and
-     worker-loop work for the same total op rate.
+   - Smaller batches could increase frontier and retirement work per put.
+     Lane count, total window and preparation concurrency all changed together.
+     Isolate each variable and measure tickets per group, records per page and
+     fsyncs per operation before attributing the difference to batching.
 5. **`mvcc_publish_commit_ts` wall time (spans `.await`, NOT pure CPU):**
    - Mean **`499.0 µs` (`p50 = 380.1 µs`, `p99 = 2,075.9 µs`)** on `B` and
      **`713.3 µs` (`p50 = 595.0 µs`, `p99 = 2,496.0 µs`)** on `E` (`+43.0%`
@@ -236,8 +237,13 @@ multi-lane V8 owners).
 | `E` | `memtable_accounting` | 8,487 | 144.6 | 139.0 | 168.0 | 203.0 | 60.0 | 9,232.0 |
 
 - **Reconciliation**:
-  - Arm `B`: `sum(5 children) = 3,887.3 ns` vs `memtable_publish_total = 4,525.4 ns` (`+638.2 ns` uninstrumented work inside `publish_raw_batch`: `Bytes`/`Shared` allocation & drop, TLS borrow, guard setup). `memtable_skiplist_insert` (`50.8%`) + `memtable_copy_bytes` (`23.0%`) = **`73.8%`**.
-  - Arm `E`: `sum(5 children) = 4,054.8 ns` vs `memtable_publish_total = 4,710.3 ns` (`+655.6 ns` uninstrumented). `memtable_skiplist_insert` (`50.2%`) + `memtable_copy_bytes` (`24.0%`) = **`74.2%`**.
+  - Arm `B`: `sum(5 children) = 3,887.3 ns` vs `memtable_publish_total = 4,525.4 ns` (`+638.2 ns` residual across independent runs). `memtable_skiplist_insert` (`50.8%`) + `memtable_copy_bytes` (`23.0%`) = **`73.8%`**.
+  - Arm `E`: `sum(5 children) = 4,054.8 ns` vs `memtable_publish_total = 4,710.3 ns` (`+655.6 ns` residual across independent runs). `memtable_skiplist_insert` (`50.2%`) + `memtable_copy_bytes` (`24.0%`) = **`74.2%`**.
+
+The copy probe includes both calls to `shared_bytes_from_slice`, including
+buffer allocation, byte copying and shared ownership setup. Child and parent
+means come from separate runs. Their difference cannot identify a specific
+unmeasured cost.
 
 ## 4. `mvcc_publish_commit_ts` Async Wall-Time Distribution (ns)
 
@@ -295,17 +301,16 @@ multi-lane V8 owners).
 
 ## 6. Evidence-Backed Optimization Targets
 
-Ordered by measured CPU impact directly observed in this report (no changes
-made here):
+These priorities draw on independent bench and frame-pointer perf runs.
+The bench probes use `Instant` and include waiting and preemption. Their
+elapsed times cannot establish a share of producer CPU.
 
-1. **MemTable publish (`4.53–4.71 µs`, ~20–24% of producer CPU)**:
-   - **`memtable_skiplist_insert` (`2.30–2.37 µs`)** + `SkipList::search_position`
-     (`5.1–5.2%` `perf`) + `libc 0x19838d` (`3.3%` `perf`): evaluating a more
-     cache-friendly/lower-contention ordered structure or reducing per-insert
-     allocations/pointer chasing is the single largest non-crypto target.
-   - **`memtable_copy_bytes` (`1.04–1.13 µs`)** + `malloc` in `bytes::Shared`
-     (`box_new_uninit`): arena-backed or slab-pooled key/value storage avoids
-     both the `1.04–1.13 µs` copy and the per-entry `malloc`/`cfree`.
+1. **MemTable publish (`4.53–4.71 µs` elapsed)**:
+   - SkipList insertion took `2.30–2.37 µs`. Separately, perf attributed
+     `5.1–5.2%` of samples to `SkipList::search_position`.
+   - Allocation and copying together took `1.04–1.13 µs`. Perf also found allocation in `bytes::Shared`.
+     An arena may reduce allocations. Avoiding the copy requires transferring
+     ownership or sharing immutable storage through publication.
 2. **WAL frame encoding (`3.00–3.22 µs`, ~75% of `frame_job.finish()`)**:
    - `_blake3_compress_in_place_avx512` (`6.0–6.1%`), `crc32fast::baseline`
      (`1.5–1.6%` — check why the scalar baseline path runs instead of
@@ -317,9 +322,9 @@ made here):
      `tokio::sync::notify::Waiter` linked list (`1.6%` total). Batching or
      coalescing publication wakeups directly attacks both lock-spin costs and
      `NotifiedProject::poll_notified` (`2.3–2.5%`).
-4. **Stay on `L=2` (or fix batching before scaling to `L=4`)**:
-   - `L=4` (`E`) drives `sha256` on `wal-io-worker` `2.81×` higher and
-     `frame_io_publish` P99 `2.01×` higher while lowering TPS (`383k → 375k`).
+4. **Keep arm B as the baseline**. Arm E had lower throughput and higher
+   device write traffic. The executive summary outlines
+   the controls needed to test the batching hypothesis.
 
 ## Files in This Directory
 
@@ -337,3 +342,13 @@ made here):
 - `run_stage_attr_z3.py` — verbatim 92-run runner script.
 - `finish_perf_and_aggregate.py` — verbatim script used to rerun the 2
   `perf_fp` runs at 3s and aggregate all 92 runs.
+
+## Replaying the archived scripts
+
+Use a disposable host and a fresh copy of the formal results. The finishing
+script imports `~/run_stage_attr_z3.py`. Install the adjacent runner there
+and verify byte equality before execution. The script deletes existing perf
+run directories. Remove `summary.json` and `remote-exit.json` from the working
+copy before starting so an interrupted attempt cannot inherit success.
+Verify all 92 result and metadata pairs against the plan, the two new perf
+captures and both completion files before accepting the replay.
