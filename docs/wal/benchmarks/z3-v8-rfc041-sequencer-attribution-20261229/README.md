@@ -166,7 +166,7 @@ added `#[cfg(feature = "bench")]` sequencer substage attribution with
 | `C2048 B` | `1,687.7` | `11,270.3` | `+9,582.6 ns` | `6.68×` |
 | `C2048 E` | `1,823.9` | `11,844.1` | `+10,020.2 ns` | `6.49×` |
 
-## 2. Unbiased `outer_only` Sequencer Timings (ns)
+## 2. Outer-only Sequencer Timings (ns)
 
 All inner substages verified exact `0` across every `outer_only` sample.
 
