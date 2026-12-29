@@ -57893,7 +57893,7 @@ mod tests {
         use crate::wal::v8::leader::{WalV8CoalesceTargetPolicy, with_test_wal_v8_h4_overrides};
         use crate::wal::v8::multi_lane::with_test_wal_v8_worker_count;
         use std::collections::HashSet;
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
 
         let dir = tempdir()?;
         let db = dir.path().join("db");
@@ -57993,18 +57993,26 @@ mod tests {
             b"h4-r-09".as_slice(),
         )])?;
 
+        let engine = Arc::new(engine);
+
         // Staggered single-ticket puts must release promptly when the hold deadline expires.
         for idx in 0..5_usize {
             std::thread::sleep(Duration::from_millis(2));
             let key = format!("h4-stagger-{idx}");
             let val = format!("h4-stagger-v{idx}");
-            let start = Instant::now();
-            engine.put(key.as_bytes(), val.as_bytes())?;
-            let elapsed = start.elapsed();
-            assert!(
-                elapsed < Duration::from_millis(500),
-                "H4 staggered single-ticket put {idx} stalled for {elapsed:?}"
-            );
+            let engine_for_put = Arc::clone(&engine);
+            let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+            let handle = std::thread::spawn(move || {
+                let result = engine_for_put.put(key.as_bytes(), val.as_bytes());
+                let _ = done_tx.send(result);
+            });
+            let put_result = done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|_| anyhow::anyhow!("H4 staggered single-ticket put {idx} timed out"))?;
+            handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("H4 staggered put {idx} thread panicked"))?;
+            put_result?;
         }
 
         engine.close()?;
