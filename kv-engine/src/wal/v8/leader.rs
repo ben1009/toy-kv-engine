@@ -16738,10 +16738,16 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
             let data_buffer_pool = self.data_buffer_pool.as_deref();
             let drain_result = if self.deferred_page_packing {
                 let head_ticket = queue.next_place_ticket();
-                let allow_head_tail_hold = match self.deferred_tail_hold_deadline {
-                    Some((held_ticket, deadline)) if held_ticket == head_ticket => now < deadline,
-                    _ => true,
-                };
+                let placement_hold_expired = self
+                    .deferred_placement_hold_deadline
+                    .is_some_and(|(t, deadline)| t == head_ticket && now >= deadline);
+                let allow_head_tail_hold = !placement_hold_expired
+                    && match self.deferred_tail_hold_deadline {
+                        Some((held_ticket, deadline)) if held_ticket == head_ticket => {
+                            now < deadline
+                        }
+                        _ => true,
+                    };
                 queue.drain_contiguous_packed_nonblocking(
                     &self.state_machine.coordinator,
                     self.physical_header_digest,
@@ -53101,6 +53107,140 @@ mod tests {
         assert_eq!(coordinator.placed_ticket_end(), 1);
         assert!(handler.deferred_placement_hold_deadline.is_none());
         drop(guard0);
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_placement_batch_hold_expiry_suppresses_tail_hold_when_successor_admitted()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("placement-hold-suppresses-tail-hold.wal");
+        let mut packed_header = header();
+        packed_header.flags = super::super::codec::WAL_V8_HEADER_FLAG_PACKED_DATA;
+        let installed = install_empty(&path, packed_header)?;
+        let max_file_size = 16 * 1024 * 1024;
+        let coordinator = WalV8ParallelCoordinator::new(
+            packed_header,
+            WalV8ParallelConfig {
+                next_ticket: 0,
+                next_data_offset: installed.image_len,
+                last_commit_ts: 0,
+                last_recorded_at: None,
+                durable_prefix_digest: installed.frontier.prefix_digest,
+                max_inflight_tickets: 8,
+                max_inflight_bytes: max_file_size,
+                max_file_size,
+                progress_mode: WalV8ProgressMode::Cursor,
+            },
+        )?;
+        coordinator.set_worker_local_execution_mode()?;
+        let incoming = Arc::new(crossbeam_queue::SegQueue::new());
+        let mut handler = WalV8WorkerDurabilityHandler::new(WalV8WorkerDurabilityConfig {
+            coordinator: coordinator.clone(),
+            pending_frontier_offsets: Arc::new(crossbeam_queue::SegQueue::new()),
+            frames_ready: Arc::new(Condvar::new()),
+            extent_preallocator: None,
+            #[cfg(feature = "bench")]
+            extent_preparation: None,
+            progress: Arc::new(crate::wal::parallel_worker::WalSyncProgress::default()),
+            ticket_resources: Arc::new(Mutex::new(BTreeMap::new())),
+            frontier: Arc::new(Mutex::new(WalV8ParallelFrontier {
+                frontier: installed.frontier,
+                offset: installed.frontier_offset,
+                digest: installed.frontier_digest,
+                last_sync_latency: None,
+            })),
+            has_reservation_owner: false,
+            physical_header_digest: installed.header_digest,
+            initial_prefix_digest: coordinator.initial_prefix_digest(),
+            max_file_size,
+            coalesce_policy: WalV8CoalesceTargetPolicy::Disabled,
+            worker_coalesce_mode: WalV8WorkerCoalesceMode::Short,
+            worker_coordinator_retry_us: 5,
+            #[cfg(feature = "bench")]
+            worker_critical_path: None,
+            #[cfg(test)]
+            after_publish_before_frontier_update_hook: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            on_data_completion_deferred_hook: Arc::new(Mutex::new(None)),
+        });
+        handler.set_worker_durability_state_mode(WalV8WorkerDurabilityStateMode::WorkerLocal);
+        handler.enable_deferred_placement(Arc::clone(&incoming), 0, 8, true);
+        handler.placement_batch_min_tickets = 3;
+        handler.placement_batch_max_wait_us = 100;
+
+        // Admit both t0 and t1, but only push t0 so t1 stays admitted-not-pushed.
+        let b0 = batch(10);
+        let p0 = PreparedWalV8Batch::preflight(&b0, LIVE_WAL_V5_LIMITS, |_| Ok(()))?;
+        let (_a0, guard0) = coordinator.admit_deferred_with_credit(
+            WalV8AdmissionPlan {
+                commit_ts: b0.commit_ts,
+                recorded_at: b0.recorded_at,
+                write_class: WalV8WriteClass::Point,
+                logical_batch_bytes: p0.logical_batch_bytes(),
+                #[cfg(feature = "bench")]
+                operation_count: 1,
+                fragment_count: p0.fragment_count(),
+                frame_buffer_bytes: p0.frame_buffer_bytes(),
+                holds_preparation_bytes: false,
+            },
+            None,
+        )?;
+        let b1 = batch(20);
+        let p1 = PreparedWalV8Batch::preflight(&b1, LIVE_WAL_V5_LIMITS, |_| Ok(()))?;
+        let (_a1, guard1) = coordinator.admit_deferred_with_credit(
+            WalV8AdmissionPlan {
+                commit_ts: b1.commit_ts,
+                recorded_at: b1.recorded_at,
+                write_class: WalV8WriteClass::Point,
+                logical_batch_bytes: p1.logical_batch_bytes(),
+                #[cfg(feature = "bench")]
+                operation_count: 1,
+                fragment_count: p1.fragment_count(),
+                frame_buffer_bytes: p1.frame_buffer_bytes(),
+                holds_preparation_bytes: false,
+            },
+            None,
+        )?;
+
+        let entry_bytes = vec![0x42_u8; 1024];
+        let entry_crc = crc32fast::hash(&entry_bytes);
+        let hdr = super::super::codec::WalV8LogicalBatchHeader {
+            segment_ticket: 0,
+            commit_ts: 10,
+            recorded_at_secs: 10,
+            recorded_at_nanos: 0,
+            entry_count: 1,
+        }
+        .encode_with_data_crc(entry_bytes.len(), entry_crc, LIVE_WAL_V5_LIMITS)?;
+        let mut logical_record = Vec::with_capacity(hdr.len() + entry_bytes.len());
+        logical_record.extend_from_slice(&hdr);
+        logical_record.extend_from_slice(&entry_bytes);
+        incoming.push(super::super::placement::DeferredDataTicket {
+            ticket: 0,
+            payload: super::super::placement::DeferredTicketPayload::CompactPackable {
+                logical_record,
+                write_class: WalV8WriteClass::Point,
+                frame_ready_at: None,
+            },
+        });
+
+        let now = Instant::now();
+        let d0 = now + Duration::from_micros(100);
+        let (groups, has_more) = handler.poll_deferred_data_groups(8, now)?;
+        assert!(groups.is_empty());
+        assert!(!has_more);
+        assert_eq!(handler.deferred_placement_hold_deadline, Some((0, d0)));
+        assert!(handler.deferred_tail_hold_deadline.is_none());
+
+        // At placement deadline expiry, t0 must be placed immediately with no extra tail hold.
+        let (ready_groups, _) = handler.poll_deferred_data_groups(8, d0)?;
+        assert!(!ready_groups.is_empty());
+        assert_eq!(coordinator.placed_ticket_end(), 1);
+        assert!(handler.deferred_tail_hold_deadline.is_none());
+        assert!(handler.deferred_placement_hold_deadline.is_none());
+        assert!(handler.deferred_retry_after.is_none());
+        drop((guard0, guard1));
         Ok(())
     }
 
