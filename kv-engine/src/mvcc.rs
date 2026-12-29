@@ -7193,7 +7193,10 @@ mod v8_native_async_tests {
             crate::wal::WalIoMode::Parallel,
         ) {
             Ok(engine) => engine,
-            Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+            Err(error)
+                if std::env::var_os("TOYKV_REQUIRE_IO_URING").is_none()
+                    && crate::tests::harness::is_io_uring_unavailable_error(&error) =>
+            {
                 eprintln!(
                     "skipping multi-lane unclean-crash test (io_uring unavailable): {error:#}"
                 );
