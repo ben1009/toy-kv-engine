@@ -66,9 +66,11 @@ added `#[cfg(feature = "bench")]` sequencer substage attribution with
      `W` (`512 → 1024`), and `P` (`4 → 6`)**, this wait jump reflects the
      combined `L/W/P` shift and cannot be attributed to `P=6` alone without
      holding `L` and `W` fixed.
-   - Outside `write_lock`, `frame_job.finish()` alone measures
-     **`4.76–5.20 µs`** (including one timer pair), roughly `3×` larger than
-     the observed `outer_only` `sequencer_hold`.
+   - Outside `write_lock`, in `full_attr` mode (which includes one timer pair
+     around the call; `frame_finish_wall_ns` is `0.0` in `outer_only`),
+     `frame_job.finish()` measures **`4.76–5.20 µs`** on multi-lane arms
+     `B`/`E` (do not compare this directly as a ratio against `outer_only`
+     `sequencer_hold`, since they come from different instrumentation modes).
 
 ## Host, Build, and Caveats
 
@@ -96,8 +98,8 @@ added `#[cfg(feature = "bench")]` sequencer substage attribution with
 | --- | --- | --- |
 | `release` | `release` (`--no-default-features`) | None |
 | `bench_off` | `bench` (`--features bench`) | `TOYKV_BENCH_V8_EXTENT_POLICY_SCAN_DIAGNOSTICS=0` |
-| `outer_only` | `bench` (`--features bench`) | `EXTENT_POLICY_SCAN_DIAGNOSTICS=0`, `TOYKV_BENCH_V8_SEQ_DIAG_OUTER_ONLY=1`, `--wal-cpu-attribution-sample-every 256` |
-| `full_attr` | `bench` (`--features bench`) | `EXTENT_POLICY_SCAN_DIAGNOSTICS=0`, `TOYKV_BENCH_V8_SEQ_DIAG_OUTER_ONLY=0`, `--wal-cpu-attribution-sample-every 256` |
+| `outer_only` | `bench` (`--features bench`) | `TOYKV_BENCH_V8_EXTENT_POLICY_SCAN_DIAGNOSTICS=0`, `TOYKV_BENCH_V8_SEQ_DIAG_OUTER_ONLY=1`, `--wal-cpu-attribution-sample-every 256` |
+| `full_attr` | `bench` (`--features bench`) | `TOYKV_BENCH_V8_EXTENT_POLICY_SCAN_DIAGNOSTICS=0`, `TOYKV_BENCH_V8_SEQ_DIAG_OUTER_ONLY=0`, `--wal-cpu-attribution-sample-every 256` |
 
 ### Caveats
 
@@ -118,6 +120,13 @@ added `#[cfg(feature = "bench")]` sequencer substage attribution with
    via `wal.rs` and `0.0 ns` on `L=2/4` (`B`/`E`).
 4. **Reset race not exercised**: All runs use `--warmup-secs 0`, so the minor
    `begin` vs `reset` sequence-skip note from PR #939 review does not apply.
+5. **Frozen runner script limitations**: `run_seq_attr_z3.py` is archived
+   verbatim as exact provenance for the 64 completed runs (executed in a fresh
+   results directory; all 32 sampled runs reported `0` dropped producer and `0`
+   dropped thread samples). Future runner copies should raise on nonzero
+   `dropped_producer_samples` / `dropped_thread_samples` and unlink stale
+   `summary.json`, `remote-exit.json`, and `attribution_summary.json` before
+   `pin_cpus()` / `resolve_single_nvme()`.
 
 ## 1. Four-Mode Perturbation Table
 
@@ -230,20 +239,23 @@ means as real uninstrumented wall time.
 | **`frame_finish` (outside lock)** | **`4,733.4 / 10,631.0` (`4,747.2`)** | **`5,016.2 / 14,063.6` (`4,968.5`)** |
 | `producer_total` | `21,833.3 / 46,262.3` (`21,104.3`) | `25,231.5 / 72,482.8` (`22,799.2`) |
 
-### Notable `p99` Tail Signals Inside `sequencer_hold`
+### Notable `p99` Investigation Signals Inside `sequencer_hold`
 
 The timer overhead floor is flat (`p50 ~461–550 ns`, `p99 ~577–793 ns` on
 `check_routable`, `recorded_at`, `reserve_ts`, `deferred_alloc`,
-`frame_job_construct`). Three buckets show real contention tails far above the
-timer floor:
+`frame_job_construct`). Three buckets sit far above that timer floor and serve
+as `p99` investigation signals (not isolated lock-wait measurements):
 
 1. `admit_coordinator_enter_and_alloc_lock`: `p99 = 9.60 µs` (`A`), `2.93 µs`
-   (`B`), `5.89 µs` (`E`) — per-lane coordinator lock contention.
+   (`B`), `5.89 µs` (`E`) — candidate per-lane coordinator contention signal
+   that also spans two lock waits plus state checks and bookkeeping.
 2. `admit_state_drop`: `p99 = 3.75 µs` (`A`), `3.09 µs` (`B`), `3.17 µs` (`E`)
-   — `DurabilityStateGuard::drop` refill/wakeup work.
+   — `DurabilityStateGuard::drop` refill and waker-collection work (not pure
+   lock wait).
 3. `admission_unattributed`: `p99 = 8.39 µs` (`A`), `8.87 µs` (`B`), `10.17 µs`
    (`E`) — untimed remainder inside `admit_single_with_credit_inner` (above its
-   `~3.8 µs` baseline).
+   `~3.8 µs` baseline; may include instrumentation overhead and does not
+   isolate contention).
 
 ## Recommendation: Next Investigation Order
 
@@ -253,11 +265,11 @@ stacks (no production algorithm changes in the next attribution PR):
 
 | Priority | Target |
 | --- | --- |
-| **P0** | `frame_job.finish()` internal CPU attribution (`4.76–5.20 µs` incl. one timer pair, outside `write_lock` on multi-lane) |
+| **P0** | `frame_job.finish()` internal CPU attribution (`full_attr`: `4.76–5.20 µs` incl. one timer pair, outside `write_lock` on multi-lane) |
 | **P0** | `SkipList` insertion and MemTable publication |
 | **P1** | `InlineOrDetach`, future polling, and waker overhead |
 | **P1** | Cross-lane MVCC publication |
-| **P2** | Sequencer-internal lock contention (`admit_coordinator_enter_and_alloc_lock` `p99 = 2.93–9.60 µs`, `admit_state_drop` `p99 = 3.09–3.75 µs`) |
+| **P2** | Sequencer-internal `p99` investigation signals (`admit_coordinator_enter_and_alloc_lock` `2.93–9.60 µs` incl. non-lock work; `admit_state_drop` `3.09–3.75 µs` refill/waker drop work) |
 
 ### Instrumentation Hygiene
 
