@@ -57663,4 +57663,129 @@ mod tests {
         reopened.close()?;
         Ok(())
     }
+
+    #[cfg(all(feature = "bench", target_os = "linux"))]
+    #[test]
+    fn wal_cpu_attribution_records_sequencer_substages_for_single_and_multi_lane_async()
+    -> anyhow::Result<()> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+
+        for lane_count in [1_u8, 2_u8] {
+            let dir = tempdir()?;
+            let db = dir.path().join("db");
+            let repo = dir.path().join("repo");
+            let opts = LsmStorageOptions {
+                enable_wal: true,
+                pitr_repository: Some(repo.clone()),
+                pitr_writer_format: crate::PitrWriterFormat::V8,
+                wal_v8_lane_count: usize::from(lane_count),
+                ..LsmStorageOptions::default_for_test()
+            };
+            let engine =
+                match KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel) {
+                    Ok(engine) => engine,
+                    Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                        eprintln!(
+                            "skipping wal_cpu_attribution test (io_uring unavailable): {error:#}"
+                        );
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error),
+                };
+            engine.enable_pitr(crate::pitr::api::PitrOptions {
+                repository: repo,
+                config: crate::pitr::api::PersistedPitrConfig {
+                    archive_interval: std::time::Duration::from_secs(3600),
+                    max_segment_bytes: 4 * 1024 * 1024,
+                    max_unarchived_bytes: 16 * 1024 * 1024 * u64::from(lane_count),
+                    max_source_spool_bytes: 32 * 1024 * 1024 * u64::from(lane_count),
+                },
+                runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+            })?;
+            engine.set_wal_cpu_attribution_sample_every(Some(1))?;
+            rt.block_on(async {
+                for i in 0..8_u64 {
+                    let key = format!("attr-l{lane_count}-k{i}");
+                    engine.put_async(key.as_bytes(), &[b'v'; 128]).await?;
+                }
+                anyhow::Ok(())
+            })?;
+
+            let observations = engine.wal_cpu_attribution_observations();
+            assert_eq!(
+                observations.len(),
+                8,
+                "expected 8 attribution samples for L={lane_count}"
+            );
+            assert!(
+                observations.iter().all(|o| o.completed),
+                "all samples must be marked completed for L={lane_count}"
+            );
+            assert!(
+                observations.iter().any(|o| o.sequencer_hold_wall_ns > 0),
+                "expected non-zero sequencer_hold_wall_ns for L={lane_count}"
+            );
+            assert!(
+                observations.iter().any(|o| o.commit_setup_wall_ns > 0),
+                "expected non-zero commit_setup_wall_ns for L={lane_count}"
+            );
+            assert!(
+                observations
+                    .iter()
+                    .any(|o| o.commit_setup_reserve_ts_wall_ns > 0),
+                "expected non-zero commit_setup_reserve_ts_wall_ns for L={lane_count}"
+            );
+            assert!(
+                observations
+                    .iter()
+                    .any(|o| o.commit_setup_recorded_at_wall_ns > 0),
+                "expected non-zero commit_setup_recorded_at_wall_ns for L={lane_count}"
+            );
+            assert!(
+                observations.iter().any(|o| o.admission_wall_ns > 0),
+                "expected non-zero admission_wall_ns for L={lane_count}"
+            );
+            assert!(
+                observations
+                    .iter()
+                    .any(|o| o.admit_coordinator_enter_and_alloc_lock_wall_ns > 0),
+                "expected non-zero admit_coordinator_enter_and_alloc_lock_wall_ns for L={lane_count}"
+            );
+            assert!(
+                observations
+                    .iter()
+                    .any(|o| o.admit_ticket_publish_and_signal_wall_ns > 0),
+                "expected non-zero admit_ticket_publish_and_signal_wall_ns for L={lane_count}"
+            );
+            assert!(
+                observations.iter().any(|o| o.admit_state_drop_wall_ns > 0),
+                "expected non-zero admit_state_drop_wall_ns for L={lane_count}"
+            );
+            if lane_count > 1 {
+                assert!(
+                    observations
+                        .iter()
+                        .any(|o| o.commit_setup_check_routable_wall_ns > 0),
+                    "expected non-zero commit_setup_check_routable_wall_ns for L={lane_count}"
+                );
+            }
+            if engine
+                .benchmark_wal_io_diagnostics()
+                .is_some_and(|d| d.worker_deferred_placement_cpu_ns > 0)
+            {
+                assert!(
+                    observations
+                        .iter()
+                        .any(|o| o.admit_deferred_alloc_wall_ns > 0),
+                    "expected non-zero admit_deferred_alloc_wall_ns when deferred placement is active for L={lane_count}"
+                );
+            }
+
+            engine.close()?;
+        }
+
+        Ok(())
+    }
 }

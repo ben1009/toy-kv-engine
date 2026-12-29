@@ -1083,6 +1083,12 @@ pub struct WalCpuAttributionObservation {
     pub sequencer_hold_cpu_ns: u64,
     pub commit_setup_wall_ns: u64,
     pub commit_setup_cpu_ns: u64,
+    pub commit_setup_check_routable_wall_ns: u64,
+    pub commit_setup_check_routable_cpu_ns: u64,
+    pub commit_setup_recorded_at_wall_ns: u64,
+    pub commit_setup_recorded_at_cpu_ns: u64,
+    pub commit_setup_reserve_ts_wall_ns: u64,
+    pub commit_setup_reserve_ts_cpu_ns: u64,
     pub admission_wall_ns: u64,
     pub admission_cpu_ns: u64,
     /// Producer admission sub-stages below are populated only for sampled V8 Point admission
@@ -1098,12 +1104,18 @@ pub struct WalCpuAttributionObservation {
     /// the frontier allocator lock.
     pub admit_coordinator_enter_and_alloc_lock_wall_ns: u64,
     pub admit_coordinator_enter_and_alloc_lock_cpu_ns: u64,
+    /// Time spent inside deferred ticket allocation (`admit_deferred_ticket`).
+    pub admit_deferred_alloc_wall_ns: u64,
+    pub admit_deferred_alloc_cpu_ns: u64,
     /// Time spent inside the admission `register` callback (including extent preparation).
     pub admit_register_callback_wall_ns: u64,
     pub admit_register_callback_cpu_ns: u64,
     /// Time spent initializing the progress ring, pushing `TicketState`, and signaling waiters.
     pub admit_ticket_publish_and_signal_wall_ns: u64,
     pub admit_ticket_publish_and_signal_cpu_ns: u64,
+    /// Time spent dropping `DurabilityStateGuard` on admission exit.
+    pub admit_state_drop_wall_ns: u64,
+    pub admit_state_drop_cpu_ns: u64,
     /// Time spent locking and updating `ticket_resources` when registration is not deferred.
     pub admit_ticket_resources_wall_ns: u64,
     pub admit_ticket_resources_cpu_ns: u64,
@@ -1202,10 +1214,14 @@ pub(crate) struct AdmissionSubstageAttribution {
     pub data_buffer_acquire_cpu_ns: u64,
     pub coordinator_enter_and_alloc_lock_wall_ns: u64,
     pub coordinator_enter_and_alloc_lock_cpu_ns: u64,
+    pub deferred_alloc_wall_ns: u64,
+    pub deferred_alloc_cpu_ns: u64,
     pub register_callback_wall_ns: u64,
     pub register_callback_cpu_ns: u64,
     pub ticket_publish_and_signal_wall_ns: u64,
     pub ticket_publish_and_signal_cpu_ns: u64,
+    pub state_drop_wall_ns: u64,
+    pub state_drop_cpu_ns: u64,
     pub ticket_resources_wall_ns: u64,
     pub ticket_resources_cpu_ns: u64,
     pub frame_job_construct_wall_ns: u64,
@@ -1220,8 +1236,10 @@ pub(crate) enum AdmissionSubstage {
     ReserveResources,
     DataBufferAcquire,
     CoordinatorEnterAndAllocLock,
+    DeferredAlloc,
     RegisterCallback,
     TicketPublishAndSignal,
+    StateDrop,
     TicketResources,
     FrameJobConstruct,
     WalFinishAdmission,
@@ -1317,6 +1335,12 @@ impl AdmissionSubstageTimer {
                             .coordinator_enter_and_alloc_lock_cpu_ns
                             .saturating_add(cpu_ns);
                     }
+                    AdmissionSubstage::DeferredAlloc => {
+                        stats.deferred_alloc_wall_ns =
+                            stats.deferred_alloc_wall_ns.saturating_add(wall_ns);
+                        stats.deferred_alloc_cpu_ns =
+                            stats.deferred_alloc_cpu_ns.saturating_add(cpu_ns);
+                    }
                     AdmissionSubstage::RegisterCallback => {
                         stats.register_callback_wall_ns =
                             stats.register_callback_wall_ns.saturating_add(wall_ns);
@@ -1330,6 +1354,10 @@ impl AdmissionSubstageTimer {
                         stats.ticket_publish_and_signal_cpu_ns = stats
                             .ticket_publish_and_signal_cpu_ns
                             .saturating_add(cpu_ns);
+                    }
+                    AdmissionSubstage::StateDrop => {
+                        stats.state_drop_wall_ns = stats.state_drop_wall_ns.saturating_add(wall_ns);
+                        stats.state_drop_cpu_ns = stats.state_drop_cpu_ns.saturating_add(cpu_ns);
                     }
                     AdmissionSubstage::TicketResources => {
                         stats.ticket_resources_wall_ns =

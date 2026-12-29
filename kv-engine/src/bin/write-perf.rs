@@ -13876,8 +13876,8 @@ fn validate_run_mode(cfg: &HarnessConfig, bench_arg: Option<&str>) -> Result<()>
 
     if cfg.wal_cpu_attribution_sample_every.is_some() {
         anyhow::ensure!(
-            bench_arg == Some("wal_concurrent"),
-            "--wal-cpu-attribution-sample-every requires --bench wal_concurrent"
+            matches!(bench_arg, Some("wal_concurrent" | "wal_async_point")),
+            "--wal-cpu-attribution-sample-every requires --bench wal_concurrent or wal_async_point"
         );
     }
     if cfg.offered_rate_ops_per_sec.is_some() {
@@ -14567,6 +14567,8 @@ mod tests {
         validate_config(&point).expect("valid V8 Point attribution options");
         validate_run_mode(&point, Some("wal_concurrent"))
             .expect("accept Point CPU attribution workload");
+        validate_run_mode(&point, Some("wal_async_point"))
+            .expect("accept Async Point CPU attribution workload");
 
         let batch = HarnessConfig::from_args(
             Args::try_parse_from([
@@ -14583,7 +14585,7 @@ mod tests {
             validate_run_mode(&batch, Some("wal_batch_concurrent"))
                 .unwrap_err()
                 .to_string()
-                .contains("requires --bench wal_concurrent")
+                .contains("requires --bench wal_concurrent or wal_async_point")
         );
 
         let no_workload = HarnessConfig::from_args(
@@ -14599,7 +14601,7 @@ mod tests {
             validate_run_mode(&no_workload, None)
                 .unwrap_err()
                 .to_string()
-                .contains("requires --bench wal_concurrent")
+                .contains("requires --bench wal_concurrent or wal_async_point")
         );
     }
 
