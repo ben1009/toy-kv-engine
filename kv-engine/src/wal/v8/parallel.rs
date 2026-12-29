@@ -7314,6 +7314,10 @@ impl WalV8ParallelCoordinator {
                     (ticket, next_ticket, assignment, data_end)
                 }
                 SingleAdmissionMode::Deferred => {
+                    #[cfg(feature = "bench")]
+                    let deferred_alloc_timer = crate::mem_table::AdmissionSubstageTimer::start(
+                        crate::mem_table::AdmissionSubstage::DeferredAlloc,
+                    );
                     let (ticket, next_ticket) =
                         alloc.admit_deferred_ticket(data_bytes, self.inner.max_file_size)?;
                     self.inner.admitted_end_offset.store(
@@ -7322,6 +7326,8 @@ impl WalV8ParallelCoordinator {
                             .saturating_add(alloc.unplaced_data_bytes),
                         Ordering::Release,
                     );
+                    #[cfg(feature = "bench")]
+                    deferred_alloc_timer.finish();
                     let assignment = WalV8BatchAssignment {
                         segment_ticket: ticket,
                         commit_ts: plan.commit_ts,
@@ -7451,6 +7457,13 @@ impl WalV8ParallelCoordinator {
         signal_change(&self.inner, &mut state);
         #[cfg(feature = "bench")]
         ring_init_timer.finish();
+        #[cfg(feature = "bench")]
+        let state_drop_timer = crate::mem_table::AdmissionSubstageTimer::start(
+            crate::mem_table::AdmissionSubstage::StateDrop,
+        );
+        drop(state);
+        #[cfg(feature = "bench")]
+        state_drop_timer.finish();
 
         Ok((
             assignment,

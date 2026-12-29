@@ -57663,4 +57663,305 @@ mod tests {
         reopened.close()?;
         Ok(())
     }
+
+    #[cfg(all(feature = "bench", target_os = "linux"))]
+    #[test]
+    fn wal_cpu_attribution_records_sequencer_substages_for_single_and_multi_lane_async()
+    -> anyhow::Result<()> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+
+        for lane_count in [1_u8, 2_u8] {
+            let dir = tempdir()?;
+            let db = dir.path().join("db");
+            let repo = dir.path().join("repo");
+            let opts = LsmStorageOptions {
+                enable_wal: true,
+                pitr_repository: Some(repo.clone()),
+                pitr_writer_format: crate::PitrWriterFormat::V8,
+                wal_v8_lane_count: usize::from(lane_count),
+                ..LsmStorageOptions::default_for_test()
+            };
+            let engine =
+                match KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel) {
+                    Ok(engine) => engine,
+                    Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                        eprintln!(
+                            "skipping wal_cpu_attribution test (io_uring unavailable): {error:#}"
+                        );
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error),
+                };
+            engine.enable_pitr(crate::pitr::api::PitrOptions {
+                repository: repo,
+                config: crate::pitr::api::PersistedPitrConfig {
+                    archive_interval: std::time::Duration::from_secs(3600),
+                    max_segment_bytes: 4 * 1024 * 1024,
+                    max_unarchived_bytes: 16 * 1024 * 1024 * u64::from(lane_count),
+                    max_source_spool_bytes: 32 * 1024 * 1024 * u64::from(lane_count),
+                },
+                runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+            })?;
+            engine.set_wal_cpu_attribution_sample_every(Some(1))?;
+            rt.block_on(async {
+                for i in 0..8_u64 {
+                    let key = format!("attr-l{lane_count}-k{i}");
+                    engine.put_async(key.as_bytes(), &[b'v'; 128]).await?;
+                }
+                anyhow::Ok(())
+            })?;
+
+            let observations = engine.wal_cpu_attribution_observations();
+            assert_eq!(
+                observations.len(),
+                8,
+                "expected 8 attribution samples for L={lane_count}"
+            );
+            assert!(
+                observations.iter().all(|o| o.completed),
+                "all samples must be marked completed for L={lane_count}"
+            );
+            assert!(
+                observations.iter().any(|o| o.sequencer_hold_wall_ns > 0),
+                "expected non-zero sequencer_hold_wall_ns for L={lane_count}"
+            );
+            assert!(
+                observations.iter().any(|o| o.commit_setup_wall_ns > 0),
+                "expected non-zero commit_setup_wall_ns for L={lane_count}"
+            );
+            assert!(
+                observations
+                    .iter()
+                    .any(|o| o.commit_setup_reserve_ts_wall_ns > 0),
+                "expected non-zero commit_setup_reserve_ts_wall_ns for L={lane_count}"
+            );
+            assert!(
+                observations
+                    .iter()
+                    .any(|o| o.commit_setup_recorded_at_wall_ns > 0),
+                "expected non-zero commit_setup_recorded_at_wall_ns for L={lane_count}"
+            );
+            assert!(
+                observations.iter().any(|o| o.admission_wall_ns > 0),
+                "expected non-zero admission_wall_ns for L={lane_count}"
+            );
+            assert!(
+                observations
+                    .iter()
+                    .any(|o| o.admit_coordinator_enter_and_alloc_lock_wall_ns > 0),
+                "expected non-zero admit_coordinator_enter_and_alloc_lock_wall_ns for L={lane_count}"
+            );
+            assert!(
+                observations
+                    .iter()
+                    .any(|o| o.admit_ticket_publish_and_signal_wall_ns > 0),
+                "expected non-zero admit_ticket_publish_and_signal_wall_ns for L={lane_count}"
+            );
+            assert!(
+                observations.iter().any(|o| o.admit_state_drop_wall_ns > 0),
+                "expected non-zero admit_state_drop_wall_ns for L={lane_count}"
+            );
+            if lane_count > 1 {
+                assert!(
+                    observations
+                        .iter()
+                        .any(|o| o.commit_setup_check_routable_wall_ns > 0),
+                    "expected non-zero commit_setup_check_routable_wall_ns for L={lane_count}"
+                );
+            }
+            if engine
+                .benchmark_wal_io_diagnostics()
+                .is_some_and(|d| d.worker_deferred_placement_cpu_ns > 0)
+            {
+                assert!(
+                    observations
+                        .iter()
+                        .any(|o| o.admit_deferred_alloc_wall_ns > 0),
+                    "expected non-zero admit_deferred_alloc_wall_ns when deferred placement is active for L={lane_count}"
+                );
+            }
+
+            engine.close()?;
+        }
+
+        Ok(())
+    }
+
+    #[cfg(all(feature = "bench", target_os = "linux"))]
+    #[test]
+    fn wal_cpu_attribution_outer_only_skips_inner_substages_for_single_and_multi_lane_async()
+    -> anyhow::Result<()> {
+        struct OuterOnlyGuard(Option<bool>);
+        impl Drop for OuterOnlyGuard {
+            fn drop(&mut self) {
+                crate::mvcc::set_seq_diag_outer_only_for_test(self.0);
+            }
+        }
+        let _outer_only_guard =
+            OuterOnlyGuard(crate::mvcc::set_seq_diag_outer_only_for_test(Some(true)));
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+
+        for lane_count in [1_u8, 2_u8] {
+            let dir = tempdir()?;
+            let db = dir.path().join("db");
+            let repo = dir.path().join("repo");
+            let opts = LsmStorageOptions {
+                enable_wal: true,
+                pitr_repository: Some(repo.clone()),
+                pitr_writer_format: crate::PitrWriterFormat::V8,
+                wal_v8_lane_count: usize::from(lane_count),
+                ..LsmStorageOptions::default_for_test()
+            };
+            let engine = match KvEngine::open_with_wal_io_mode(
+                &db,
+                opts,
+                crate::wal::WalIoMode::Parallel,
+            ) {
+                Ok(engine) => engine,
+                Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                    eprintln!(
+                        "skipping wal_cpu_attribution outer_only test (io_uring unavailable): {error:#}"
+                    );
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
+            engine.enable_pitr(crate::pitr::api::PitrOptions {
+                repository: repo,
+                config: crate::pitr::api::PersistedPitrConfig {
+                    archive_interval: std::time::Duration::from_secs(3600),
+                    max_segment_bytes: 4 * 1024 * 1024,
+                    max_unarchived_bytes: 16 * 1024 * 1024 * u64::from(lane_count),
+                    max_source_spool_bytes: 32 * 1024 * 1024 * u64::from(lane_count),
+                },
+                runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+            })?;
+            engine.set_wal_cpu_attribution_sample_every(Some(1))?;
+            rt.block_on(async {
+                for i in 0..8_u64 {
+                    let key = format!("outer-l{lane_count}-k{i}");
+                    engine.put_async(key.as_bytes(), &[b'v'; 128]).await?;
+                }
+                anyhow::Ok(())
+            })?;
+
+            let observations = engine.wal_cpu_attribution_observations();
+            assert_eq!(
+                observations.len(),
+                8,
+                "expected 8 outer-only attribution samples for L={lane_count}"
+            );
+            assert!(
+                observations.iter().all(|o| o.completed),
+                "all outer-only samples must be marked completed for L={lane_count}"
+            );
+            assert!(
+                observations.iter().all(|o| o.commit_ts.is_some()),
+                "all outer-only samples must record commit_ts for L={lane_count}"
+            );
+            assert!(
+                observations.iter().any(|o| o.sequencer_hold_wall_ns > 0),
+                "expected non-zero sequencer_hold_wall_ns in outer_only mode for L={lane_count}"
+            );
+            for obs in &observations {
+                assert_eq!(obs.commit_setup_wall_ns, 0);
+                assert_eq!(obs.commit_setup_check_routable_wall_ns, 0);
+                assert_eq!(obs.commit_setup_recorded_at_wall_ns, 0);
+                assert_eq!(obs.commit_setup_reserve_ts_wall_ns, 0);
+                assert_eq!(obs.admission_wall_ns, 0);
+                assert_eq!(obs.admit_coordinator_enter_and_alloc_lock_wall_ns, 0);
+                assert_eq!(obs.admit_deferred_alloc_wall_ns, 0);
+                assert_eq!(obs.admit_ticket_publish_and_signal_wall_ns, 0);
+                assert_eq!(obs.admit_state_drop_wall_ns, 0);
+                assert_eq!(obs.admit_frame_job_construct_wall_ns, 0);
+                assert_eq!(obs.frame_finish_wall_ns, 0);
+            }
+
+            engine.close()?;
+        }
+
+        Ok(())
+    }
+
+    #[cfg(all(feature = "bench", target_os = "linux"))]
+    #[test]
+    fn wal_cpu_attribution_single_lane_direct_tokio_marks_extent_failure_incomplete()
+    -> anyhow::Result<()> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let opts = LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo.clone()),
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            wal_v8_lane_count: 1,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let engine = match crate::wal::v8::leader::with_v8_native_async_for_test(|| {
+            let _direct = crate::mvcc::V8NativeDirectTokioPointTestGuard::set(true);
+            KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel)
+        }) {
+            Ok(engine) => engine,
+            Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                eprintln!(
+                    "skipping wal_cpu_attribution extent failure test (io_uring unavailable): {error:#}"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        engine.enable_pitr(crate::pitr::api::PitrOptions {
+            repository: repo,
+            config: crate::pitr::api::PersistedPitrConfig {
+                archive_interval: std::time::Duration::from_secs(3600),
+                max_segment_bytes: 4 * 1024 * 1024,
+                max_unarchived_bytes: 16 * 1024 * 1024,
+                max_source_spool_bytes: 32 * 1024 * 1024,
+            },
+            runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+        })?;
+        assert!(engine.v8_native_direct_tokio_point());
+        engine.set_wal_cpu_attribution_sample_every(Some(1))?;
+
+        let mvcc = engine.inner.mvcc.as_ref().unwrap().clone();
+        *mvcc.v8_direct_tokio_pending_extent_hook.lock() = Some(Box::new(|| {
+            Err(anyhow::anyhow!("injected extent fallocate failure"))
+        }));
+
+        let result = rt.block_on(engine.put_async(b"extent-err-k", b"extent-err-v"));
+        assert!(
+            result.is_err(),
+            "expected extent failure to error put_async"
+        );
+
+        let observations = engine.wal_cpu_attribution_observations();
+        assert_eq!(observations.len(), 1, "expected 1 attribution sample");
+        assert!(
+            !observations[0].completed,
+            "single-lane direct-Tokio sample must remain incomplete on post-admission extent failure"
+        );
+        assert!(
+            observations[0].commit_ts.is_some(),
+            "sample must preserve commit_ts"
+        );
+        assert!(
+            observations[0].sequencer_hold_wall_ns > 0,
+            "sample must record sequencer_hold_wall_ns"
+        );
+
+        let _ = rt.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), engine.close_async()).await
+        });
+
+        Ok(())
+    }
 }

@@ -13876,9 +13876,15 @@ fn validate_run_mode(cfg: &HarnessConfig, bench_arg: Option<&str>) -> Result<()>
 
     if cfg.wal_cpu_attribution_sample_every.is_some() {
         anyhow::ensure!(
-            bench_arg == Some("wal_concurrent"),
-            "--wal-cpu-attribution-sample-every requires --bench wal_concurrent"
+            matches!(bench_arg, Some("wal_concurrent" | "wal_async_point")),
+            "--wal-cpu-attribution-sample-every requires --bench wal_concurrent or wal_async_point"
         );
+        if bench_arg == Some("wal_async_point") {
+            anyhow::ensure!(
+                cfg.pitr_format.unwrap_or(PitrFormatArg::V8) == PitrFormatArg::V8,
+                "--wal-cpu-attribution-sample-every with --bench wal_async_point requires PITR V8"
+            );
+        }
     }
     if cfg.offered_rate_ops_per_sec.is_some() {
         anyhow::ensure!(
@@ -14567,6 +14573,31 @@ mod tests {
         validate_config(&point).expect("valid V8 Point attribution options");
         validate_run_mode(&point, Some("wal_concurrent"))
             .expect("accept Point CPU attribution workload");
+        validate_run_mode(&point, Some("wal_async_point"))
+            .expect("accept Async Point CPU attribution workload");
+
+        let v7 = HarnessConfig::from_args(
+            Args::try_parse_from([
+                "write-perf",
+                "--bench",
+                "wal_async_point",
+                "--pitr",
+                "--pitr-format",
+                "v7",
+                "--wal-cpu-attribution-sample-every",
+                "64",
+            ])
+            .expect("parse V7 Point CPU attribution options"),
+        );
+        validate_config(&v7).expect("valid V7 Point attribution options");
+        validate_run_mode(&v7, Some("wal_concurrent"))
+            .expect("accept V7 Point CPU attribution on wal_concurrent");
+        assert!(
+            validate_run_mode(&v7, Some("wal_async_point"))
+                .unwrap_err()
+                .to_string()
+                .contains("requires PITR V8")
+        );
 
         let batch = HarnessConfig::from_args(
             Args::try_parse_from([
@@ -14583,7 +14614,7 @@ mod tests {
             validate_run_mode(&batch, Some("wal_batch_concurrent"))
                 .unwrap_err()
                 .to_string()
-                .contains("requires --bench wal_concurrent")
+                .contains("requires --bench wal_concurrent or wal_async_point")
         );
 
         let no_workload = HarnessConfig::from_args(
@@ -14599,7 +14630,7 @@ mod tests {
             validate_run_mode(&no_workload, None)
                 .unwrap_err()
                 .to_string()
-                .contains("requires --bench wal_concurrent")
+                .contains("requires --bench wal_concurrent or wal_async_point")
         );
     }
 

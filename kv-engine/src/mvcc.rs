@@ -139,6 +139,14 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     static V8_NATIVE_BATCH_SEQUENCER_TEST_OVERRIDE: std::cell::Cell<Option<(bool, usize)>> =
         const { std::cell::Cell::new(None) };
+    #[cfg(feature = "bench")]
+    static SEQ_DIAG_OUTER_ONLY_TEST_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(test, feature = "bench"))]
+pub(crate) fn set_seq_diag_outer_only_for_test(override_value: Option<bool>) -> Option<bool> {
+    SEQ_DIAG_OUTER_ONLY_TEST_OVERRIDE.with(|cell| cell.replace(override_value))
 }
 
 #[cfg(test)]
@@ -2129,6 +2137,10 @@ impl LsmMvccInner {
 
     #[cfg(feature = "bench")]
     fn seq_diag_outer_only_enabled() -> bool {
+        #[cfg(test)]
+        if let Some(enabled) = SEQ_DIAG_OUTER_ONLY_TEST_OVERRIDE.with(std::cell::Cell::get) {
+            return enabled;
+        }
         static OUTER_ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *OUTER_ONLY.get_or_init(|| {
             matches!(
@@ -2188,19 +2200,31 @@ impl LsmMvccInner {
 
         #[cfg(feature = "bench")]
         let phase_timer = WalCpuPhaseTimer::start(!outer_only && cpu_attribution.is_some());
+        #[cfg(feature = "bench")]
+        let reserve_ts_timer = WalCpuPhaseTimer::start(!outer_only && cpu_attribution.is_some());
         let commit_ts = self.reserve_commit_ts()?;
         #[cfg(feature = "bench")]
         if let Some(sample) = cpu_attribution.as_mut() {
             sample.observation.commit_ts = Some(commit_ts);
+            if !outer_only {
+                let (wall_ns, cpu_ns) = reserve_ts_timer.finish();
+                sample.observation.commit_setup_reserve_ts_wall_ns = wall_ns;
+                sample.observation.commit_setup_reserve_ts_cpu_ns = cpu_ns;
+            }
         }
         #[cfg(feature = "bench")]
         memtable
             .write_profile()
             .record_commit_order_timestamp_reserved(commit_ts);
         let unwind_guard = self.guard_versioned_commit_unwind(memtable, commit_ts);
+        #[cfg(feature = "bench")]
+        let recorded_at_timer = WalCpuPhaseTimer::start(!outer_only && cpu_attribution.is_some());
         let recorded_at = self.pitr_recorded_at_for_commit(commit_ts)?;
         #[cfg(feature = "bench")]
         if !outer_only && let Some(sample) = cpu_attribution.as_mut() {
+            let (ra_wall_ns, ra_cpu_ns) = recorded_at_timer.finish();
+            sample.observation.commit_setup_recorded_at_wall_ns = ra_wall_ns;
+            sample.observation.commit_setup_recorded_at_cpu_ns = ra_cpu_ns;
             let (wall_ns, cpu_ns) = phase_timer.finish();
             sample.observation.commit_setup_wall_ns = wall_ns;
             sample.observation.commit_setup_cpu_ns = cpu_ns;
@@ -2254,12 +2278,16 @@ impl LsmMvccInner {
                     .observation
                     .admit_coordinator_enter_and_alloc_lock_cpu_ns =
                     sub.coordinator_enter_and_alloc_lock_cpu_ns;
+                sample.observation.admit_deferred_alloc_wall_ns = sub.deferred_alloc_wall_ns;
+                sample.observation.admit_deferred_alloc_cpu_ns = sub.deferred_alloc_cpu_ns;
                 sample.observation.admit_register_callback_wall_ns = sub.register_callback_wall_ns;
                 sample.observation.admit_register_callback_cpu_ns = sub.register_callback_cpu_ns;
                 sample.observation.admit_ticket_publish_and_signal_wall_ns =
                     sub.ticket_publish_and_signal_wall_ns;
                 sample.observation.admit_ticket_publish_and_signal_cpu_ns =
                     sub.ticket_publish_and_signal_cpu_ns;
+                sample.observation.admit_state_drop_wall_ns = sub.state_drop_wall_ns;
+                sample.observation.admit_state_drop_cpu_ns = sub.state_drop_cpu_ns;
                 sample.observation.admit_ticket_resources_wall_ns = sub.ticket_resources_wall_ns;
                 sample.observation.admit_ticket_resources_cpu_ns = sub.ticket_resources_cpu_ns;
                 sample.observation.admit_frame_job_construct_wall_ns =
@@ -2996,6 +3024,10 @@ impl LsmMvccInner {
             prep_started.elapsed().as_nanos() as u64,
             std::sync::atomic::Ordering::Relaxed,
         );
+        #[cfg(feature = "bench")]
+        let mut pending_completion: Option<
+            crate::mem_table::WalCpuAttributionPendingCompletion,
+        > = None;
         let mut admitted = if storage.v8_native_batch_sequencer {
             self.admit_v8_point_put_batched(
                 storage,
@@ -3006,33 +3038,54 @@ impl LsmMvccInner {
             .await?
         } else {
             #[cfg(feature = "bench")]
+            let write_profile = memtable.write_profile();
+            #[cfg(feature = "bench")]
+            let mut cpu_attribution = write_profile.begin_wal_cpu_attribution_sample(8, 1);
+            #[cfg(feature = "bench")]
+            let seq_wait_timer = WalCpuPhaseTimer::start(cpu_attribution.is_some());
+            #[cfg(feature = "bench")]
             let seq_wait_started = std::time::Instant::now();
-            let _write_lock_guard = self.write_lock.lock();
+            let write_lock_guard = self.write_lock.lock();
             #[cfg(feature = "bench")]
             let seq_hold_started = std::time::Instant::now();
             #[cfg(feature = "bench")]
-            storage
-                .write_profile
-                .direct_tokio_sequencer_wait_ns
-                .fetch_add(
-                    seq_wait_started.elapsed().as_nanos() as u64,
-                    std::sync::atomic::Ordering::Relaxed,
-                );
+            {
+                let wait_elapsed = seq_wait_started.elapsed().as_nanos() as u64;
+                storage
+                    .write_profile
+                    .direct_tokio_sequencer_wait_ns
+                    .fetch_add(wait_elapsed, std::sync::atomic::Ordering::Relaxed);
+                if let Some(sample) = cpu_attribution.as_mut() {
+                    let (wall_ns, cpu_ns) = seq_wait_timer.finish();
+                    sample.observation.sequencer_wait_wall_ns = wall_ns;
+                    sample.observation.sequencer_wait_cpu_ns = cpu_ns;
+                }
+            }
             let admitted = self.admit_v8_point_put_locked(
                 prepared,
                 memtable,
                 None,
                 #[cfg(feature = "bench")]
-                &mut None,
+                &mut cpu_attribution,
             )?;
+            drop(write_lock_guard);
             #[cfg(feature = "bench")]
-            storage
-                .write_profile
-                .direct_tokio_sequencer_hold_ns
-                .fetch_add(
-                    seq_hold_started.elapsed().as_nanos() as u64,
-                    std::sync::atomic::Ordering::Relaxed,
-                );
+            {
+                storage
+                    .write_profile
+                    .direct_tokio_sequencer_hold_ns
+                    .fetch_add(
+                        seq_hold_started.elapsed().as_nanos() as u64,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                // Commit attribution sample after releasing write_lock and strictly
+                // before any `.await` so neither the sample mutex nor Tokio thread
+                // migration perturbs sequencer hold time or CLOCK_THREAD_CPUTIME_ID.
+                // Mark `completed` only after `finish_v8_point_put_submission` succeeds.
+                if let Some(sample) = cpu_attribution.take() {
+                    pending_completion = sample.finish_before_await();
+                }
+            }
             admitted
         };
         on_admitted();
@@ -3137,6 +3190,12 @@ impl LsmMvccInner {
             #[cfg(feature = "bench")]
             &mut None,
         )?;
+        #[cfg(feature = "bench")]
+        if let Some(token) = pending_completion {
+            memtable
+                .write_profile()
+                .mark_wal_cpu_attribution_completed(token);
+        }
         #[cfg(feature = "bench")]
         {
             static DIRECT_TOKIO_SUBMIT_EPOCH: std::sync::OnceLock<std::time::Instant> =
@@ -3363,16 +3422,73 @@ impl LsmMvccInner {
             on_before_write_lock(lane_id);
 
             let (commit_ts, ticket, mut cancel_guard) = {
+                #[cfg(feature = "bench")]
+                let write_profile = memtable.write_profile();
+                #[cfg(feature = "bench")]
+                let mut cpu_attribution = write_profile.begin_wal_cpu_attribution_sample(8, 1);
+                #[cfg(feature = "bench")]
+                let seq_wait_timer = WalCpuPhaseTimer::start(cpu_attribution.is_some());
                 let write_lock_guard = self.write_lock.lock();
+                #[cfg(feature = "bench")]
+                if let Some(sample) = cpu_attribution.as_mut() {
+                    let (wall_ns, cpu_ns) = seq_wait_timer.finish();
+                    sample.observation.sequencer_wait_wall_ns = wall_ns;
+                    sample.observation.sequencer_wait_cpu_ns = cpu_ns;
+                }
+                #[cfg(feature = "bench")]
+                let outer_only = Self::seq_diag_outer_only_enabled();
+                #[cfg(feature = "bench")]
+                let hold_timer = WalCpuPhaseTimer::start(cpu_attribution.is_some());
+                #[cfg(feature = "bench")]
+                let setup_timer = WalCpuPhaseTimer::start(!outer_only && cpu_attribution.is_some());
+                #[cfg(feature = "bench")]
+                let check_routable_timer =
+                    WalCpuPhaseTimer::start(!outer_only && cpu_attribution.is_some());
                 match multi_lane.check_lane_routable(lane_id) {
-                    Ok(()) => {}
+                    Ok(()) =>
+                    {
+                        #[cfg(feature = "bench")]
+                        if !outer_only && let Some(sample) = cpu_attribution.as_mut() {
+                            let (wall_ns, cpu_ns) = check_routable_timer.finish();
+                            sample.observation.commit_setup_check_routable_wall_ns = wall_ns;
+                            sample.observation.commit_setup_check_routable_cpu_ns = cpu_ns;
+                        }
+                    }
                     Err(LaneSelectionError::LanePoisoned) => {
+                        #[cfg(feature = "bench")]
+                        if let Some(sample) = cpu_attribution.as_mut() {
+                            if !outer_only {
+                                let (cr_wall_ns, cr_cpu_ns) = check_routable_timer.finish();
+                                sample.observation.commit_setup_check_routable_wall_ns = cr_wall_ns;
+                                sample.observation.commit_setup_check_routable_cpu_ns = cr_cpu_ns;
+                                let (su_wall_ns, su_cpu_ns) = setup_timer.finish();
+                                sample.observation.commit_setup_wall_ns = su_wall_ns;
+                                sample.observation.commit_setup_cpu_ns = su_cpu_ns;
+                            }
+                            let (h_wall_ns, h_cpu_ns) = hold_timer.finish();
+                            sample.observation.sequencer_hold_wall_ns = h_wall_ns;
+                            sample.observation.sequencer_hold_cpu_ns = h_cpu_ns;
+                        }
                         drop(write_lock_guard);
                         drop(scratch);
                         drop(preparation);
                         return Err(LaneSelectionError::LanePoisoned.into());
                     }
                     Err(LaneSelectionError::AllLanesUnavailable | LaneSelectionError::NoLanes) => {
+                        #[cfg(feature = "bench")]
+                        if let Some(sample) = cpu_attribution.as_mut() {
+                            if !outer_only {
+                                let (cr_wall_ns, cr_cpu_ns) = check_routable_timer.finish();
+                                sample.observation.commit_setup_check_routable_wall_ns = cr_wall_ns;
+                                sample.observation.commit_setup_check_routable_cpu_ns = cr_cpu_ns;
+                                let (su_wall_ns, su_cpu_ns) = setup_timer.finish();
+                                sample.observation.commit_setup_wall_ns = su_wall_ns;
+                                sample.observation.commit_setup_cpu_ns = su_cpu_ns;
+                            }
+                            let (h_wall_ns, h_cpu_ns) = hold_timer.finish();
+                            sample.observation.sequencer_hold_wall_ns = h_wall_ns;
+                            sample.observation.sequencer_hold_cpu_ns = h_cpu_ns;
+                        }
                         drop(write_lock_guard);
                         drop(scratch);
                         drop(preparation);
@@ -3381,38 +3497,186 @@ impl LsmMvccInner {
                     }
                 }
 
-                let recorded_at = self.next_pitr_recorded_at(std::time::SystemTime::now())?;
-                let commit_ts = self.reserve_commit_ts()?;
+                #[cfg(feature = "bench")]
+                let recorded_at_timer =
+                    WalCpuPhaseTimer::start(!outer_only && cpu_attribution.is_some());
+                let recorded_at_result = self.next_pitr_recorded_at(std::time::SystemTime::now());
+                #[cfg(feature = "bench")]
+                if !outer_only && let Some(sample) = cpu_attribution.as_mut() {
+                    let (wall_ns, cpu_ns) = recorded_at_timer.finish();
+                    sample.observation.commit_setup_recorded_at_wall_ns = wall_ns;
+                    sample.observation.commit_setup_recorded_at_cpu_ns = cpu_ns;
+                }
+                let recorded_at = match recorded_at_result {
+                    Ok(ts) => ts,
+                    Err(error) => {
+                        #[cfg(feature = "bench")]
+                        if let Some(sample) = cpu_attribution.as_mut() {
+                            if !outer_only {
+                                let (su_wall_ns, su_cpu_ns) = setup_timer.finish();
+                                sample.observation.commit_setup_wall_ns = su_wall_ns;
+                                sample.observation.commit_setup_cpu_ns = su_cpu_ns;
+                            }
+                            let (h_wall_ns, h_cpu_ns) = hold_timer.finish();
+                            sample.observation.sequencer_hold_wall_ns = h_wall_ns;
+                            sample.observation.sequencer_hold_cpu_ns = h_cpu_ns;
+                        }
+                        drop(write_lock_guard);
+                        drop(scratch);
+                        drop(preparation);
+                        return Err(error);
+                    }
+                };
+
+                #[cfg(feature = "bench")]
+                let reserve_ts_timer =
+                    WalCpuPhaseTimer::start(!outer_only && cpu_attribution.is_some());
+                let commit_ts_result = self.reserve_commit_ts();
+                #[cfg(feature = "bench")]
+                if !outer_only && let Some(sample) = cpu_attribution.as_mut() {
+                    let (rt_wall_ns, rt_cpu_ns) = reserve_ts_timer.finish();
+                    sample.observation.commit_setup_reserve_ts_wall_ns = rt_wall_ns;
+                    sample.observation.commit_setup_reserve_ts_cpu_ns = rt_cpu_ns;
+                    let (su_wall_ns, su_cpu_ns) = setup_timer.finish();
+                    sample.observation.commit_setup_wall_ns = su_wall_ns;
+                    sample.observation.commit_setup_cpu_ns = su_cpu_ns;
+                }
+                let commit_ts = match commit_ts_result {
+                    Ok(ts) => ts,
+                    Err(error) => {
+                        #[cfg(feature = "bench")]
+                        if let Some(sample) = cpu_attribution.as_mut() {
+                            let (h_wall_ns, h_cpu_ns) = hold_timer.finish();
+                            sample.observation.sequencer_hold_wall_ns = h_wall_ns;
+                            sample.observation.sequencer_hold_cpu_ns = h_cpu_ns;
+                        }
+                        drop(write_lock_guard);
+                        drop(scratch);
+                        drop(preparation);
+                        return Err(error);
+                    }
+                };
+                #[cfg(feature = "bench")]
+                if let Some(sample) = cpu_attribution.as_mut() {
+                    sample.observation.commit_ts = Some(commit_ts);
+                }
+
                 let mut cancel_guard = MultiLaneAsyncCommitGuard {
                     mvcc: self,
                     commit_ts,
                     active: true,
                 };
-                let frame_job =
-                    match owner.admit_prepared_point_batch(scratch, commit_ts, recorded_at) {
-                        Ok(job) => job,
-                        Err(error) => {
-                            cancel_guard.active = false;
-                            if owner.is_poisoned() {
-                                self.poison_commit_ts(commit_ts);
-                            } else {
-                                self.retire_commit_ts(commit_ts);
-                            }
-                            drop(write_lock_guard);
-                            drop(preparation);
-                            return Err(error);
+                #[cfg(feature = "bench")]
+                let admission_timer =
+                    WalCpuPhaseTimer::start(!outer_only && cpu_attribution.is_some());
+                #[cfg(feature = "bench")]
+                let substage_scope = if !outer_only && cpu_attribution.is_some() {
+                    Some(crate::mem_table::AdmissionSubstageScope::enter())
+                } else {
+                    None
+                };
+                let frame_job_result =
+                    owner.admit_prepared_point_batch(scratch, commit_ts, recorded_at);
+                #[cfg(feature = "bench")]
+                if !outer_only && let Some(sample) = cpu_attribution.as_mut() {
+                    let (wall_ns, cpu_ns) = admission_timer.finish();
+                    sample.observation.admission_wall_ns = wall_ns;
+                    sample.observation.admission_cpu_ns = cpu_ns;
+                    if let Some(scope) = substage_scope {
+                        let sub = scope.finish();
+                        sample.observation.admit_reserve_resources_wall_ns =
+                            sub.reserve_resources_wall_ns;
+                        sample.observation.admit_reserve_resources_cpu_ns =
+                            sub.reserve_resources_cpu_ns;
+                        sample.observation.admit_data_buffer_acquire_wall_ns =
+                            sub.data_buffer_acquire_wall_ns;
+                        sample.observation.admit_data_buffer_acquire_cpu_ns =
+                            sub.data_buffer_acquire_cpu_ns;
+                        sample
+                            .observation
+                            .admit_coordinator_enter_and_alloc_lock_wall_ns =
+                            sub.coordinator_enter_and_alloc_lock_wall_ns;
+                        sample
+                            .observation
+                            .admit_coordinator_enter_and_alloc_lock_cpu_ns =
+                            sub.coordinator_enter_and_alloc_lock_cpu_ns;
+                        sample.observation.admit_deferred_alloc_wall_ns =
+                            sub.deferred_alloc_wall_ns;
+                        sample.observation.admit_deferred_alloc_cpu_ns = sub.deferred_alloc_cpu_ns;
+                        sample.observation.admit_register_callback_wall_ns =
+                            sub.register_callback_wall_ns;
+                        sample.observation.admit_register_callback_cpu_ns =
+                            sub.register_callback_cpu_ns;
+                        sample.observation.admit_ticket_publish_and_signal_wall_ns =
+                            sub.ticket_publish_and_signal_wall_ns;
+                        sample.observation.admit_ticket_publish_and_signal_cpu_ns =
+                            sub.ticket_publish_and_signal_cpu_ns;
+                        sample.observation.admit_state_drop_wall_ns = sub.state_drop_wall_ns;
+                        sample.observation.admit_state_drop_cpu_ns = sub.state_drop_cpu_ns;
+                        sample.observation.admit_ticket_resources_wall_ns =
+                            sub.ticket_resources_wall_ns;
+                        sample.observation.admit_ticket_resources_cpu_ns =
+                            sub.ticket_resources_cpu_ns;
+                        sample.observation.admit_frame_job_construct_wall_ns =
+                            sub.frame_job_construct_wall_ns;
+                        sample.observation.admit_frame_job_construct_cpu_ns =
+                            sub.frame_job_construct_cpu_ns;
+                        sample.observation.admit_wal_finish_wall_ns = sub.wal_finish_wall_ns;
+                        sample.observation.admit_wal_finish_cpu_ns = sub.wal_finish_cpu_ns;
+                    }
+                }
+                let frame_job = match frame_job_result {
+                    Ok(job) => job,
+                    Err(error) => {
+                        #[cfg(feature = "bench")]
+                        if let Some(sample) = cpu_attribution.as_mut() {
+                            let (h_wall_ns, h_cpu_ns) = hold_timer.finish();
+                            sample.observation.sequencer_hold_wall_ns = h_wall_ns;
+                            sample.observation.sequencer_hold_cpu_ns = h_cpu_ns;
                         }
-                    };
+                        cancel_guard.active = false;
+                        if owner.is_poisoned() {
+                            self.poison_commit_ts(commit_ts);
+                        } else {
+                            self.retire_commit_ts(commit_ts);
+                        }
+                        drop(write_lock_guard);
+                        drop(preparation);
+                        return Err(error);
+                    }
+                };
                 let ticket = frame_job.assignment().segment_ticket;
+                #[cfg(feature = "bench")]
+                if let Some(sample) = cpu_attribution.as_mut() {
+                    let (h_wall_ns, h_cpu_ns) = hold_timer.finish();
+                    sample.observation.sequencer_hold_wall_ns = h_wall_ns;
+                    sample.observation.sequencer_hold_cpu_ns = h_cpu_ns;
+                    sample.observation.ticket = Some(ticket);
+                }
                 drop(write_lock_guard);
                 // Release the global preparation permit immediately after
                 // admission, matching single-lane write_v8_point_direct_tokio.
                 drop(preparation);
 
-                if let Err(error) = frame_job.finish() {
+                #[cfg(feature = "bench")]
+                let frame_finish_timer =
+                    WalCpuPhaseTimer::start(!outer_only && cpu_attribution.is_some());
+                let finish_result = frame_job.finish();
+                #[cfg(feature = "bench")]
+                if !outer_only && let Some(sample) = cpu_attribution.as_mut() {
+                    let (wall_ns, cpu_ns) = frame_finish_timer.finish();
+                    sample.observation.frame_finish_wall_ns = wall_ns;
+                    sample.observation.frame_finish_cpu_ns = cpu_ns;
+                }
+                if let Err(error) = finish_result {
                     cancel_guard.active = false;
                     self.poison_commit_ts(commit_ts);
                     return Err(error);
+                }
+                #[cfg(feature = "bench")]
+                if let Some(mut sample) = cpu_attribution.take() {
+                    sample.mark_completed();
+                    drop(sample);
                 }
 
                 (commit_ts, ticket, cancel_guard)
