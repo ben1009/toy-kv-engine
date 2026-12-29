@@ -57691,6 +57691,201 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn multi_lane_v8_shared_workers_enable_write_reopen_and_cross_worker_recovery()
+    -> anyhow::Result<()> {
+        use std::collections::HashSet;
+        use std::time::{Duration, Instant};
+
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let lane_dirs: Vec<_> = (0..4)
+            .map(|i| dir.path().join(format!("lane{i}")))
+            .collect();
+
+        let opts = LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo.clone()),
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            wal_v8_lane_count: 4,
+            wal_v8_lane_dirs: lane_dirs,
+            ..LsmStorageOptions::default_for_test()
+        };
+
+        let engine = match crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+            let engine = KvEngine::open_with_wal_io_mode(
+                &db,
+                opts.clone(),
+                crate::wal::WalIoMode::Parallel,
+            )?;
+            engine.enable_pitr(crate::pitr::api::PitrOptions {
+                repository: repo.clone(),
+                config: crate::pitr::api::PersistedPitrConfig {
+                    archive_interval: Duration::from_secs(3600),
+                    max_segment_bytes: 4 * 1024 * 1024,
+                    max_unarchived_bytes: 16 * 1024 * 1024,
+                    max_source_spool_bytes: 32 * 1024 * 1024,
+                },
+                runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+            })?;
+            Ok::<_, anyhow::Error>(engine)
+        }) {
+            Ok(engine) => engine,
+            Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                eprintln!("skipping shared multi-lane E2E test (io_uring unavailable): {error:#}");
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+
+        let shared_tids = engine
+            .inner
+            .state
+            .load()
+            .memtable
+            .v8_wal_worker_thread_ids_for_test()
+            .expect("multi-lane V8 WAL must expose worker thread ids");
+        assert_eq!(shared_tids.len(), 4);
+        assert!(shared_tids.iter().all(Option::is_some));
+        assert_eq!(shared_tids[0], shared_tids[2]);
+        assert_eq!(shared_tids[1], shared_tids[3]);
+        assert_ne!(shared_tids[0], shared_tids[1]);
+
+        std::thread::scope(|scope| -> anyhow::Result<()> {
+            let handles: Vec<_> = (0..8_usize)
+                .map(|writer_idx| {
+                    let engine = &engine;
+                    scope.spawn(move || -> anyhow::Result<()> {
+                        for seq in 0..64_usize {
+                            let key = format!("sw-w{writer_idx}-k{seq:03}");
+                            let val = format!("sw-v{writer_idx}-{seq:03}");
+                            engine.put(key.as_bytes(), val.as_bytes())?;
+                        }
+                        Ok(())
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("shared-worker writer thread panicked"))??;
+            }
+            Ok(())
+        })?;
+
+        engine.put_async(b"sw-async-k1", b"sw-async-v1").await?;
+        engine.put(b"sw-del-k", b"gone")?;
+        engine.put(b"sw-r-02", b"gone")?;
+        engine.write_batch(&[
+            WriteBatchRecord::Put(b"sw-batch-k1".as_slice(), b"sw-batch-v1".as_slice()),
+            WriteBatchRecord::Del(b"sw-del-k".as_slice()),
+        ])?;
+        engine.write_batch(&[WriteBatchRecord::DelRange(
+            b"sw-r-00".as_slice(),
+            b"sw-r-09".as_slice(),
+        )])?;
+
+        for idx in 0..5_usize {
+            std::thread::sleep(Duration::from_millis(2));
+            let key = format!("sw-stagger-{idx}");
+            let val = format!("sw-stagger-v{idx}");
+            let start = Instant::now();
+            engine.put(key.as_bytes(), val.as_bytes())?;
+            let elapsed = start.elapsed();
+            assert!(
+                elapsed < Duration::from_millis(500),
+                "staggered single-ticket put {idx} stalled for {elapsed:?}"
+            );
+        }
+
+        engine.close()?;
+        drop(engine);
+
+        // Reopen under default 4L+4W (dedicated worker per lane).
+        let dedicated =
+            KvEngine::open_with_wal_io_mode(&db, opts.clone(), crate::wal::WalIoMode::Parallel)?;
+        let dedicated_tids = dedicated
+            .inner
+            .state
+            .load()
+            .memtable
+            .v8_wal_worker_thread_ids_for_test()
+            .expect("multi-lane V8 WAL must expose worker thread ids");
+        assert_eq!(dedicated_tids.len(), 4);
+        assert!(dedicated_tids.iter().all(Option::is_some));
+        let unique_dedicated: HashSet<_> = dedicated_tids.into_iter().collect();
+        assert_eq!(unique_dedicated.len(), 4);
+
+        for writer_idx in 0..8_usize {
+            for seq in 0..64_usize {
+                let key = format!("sw-w{writer_idx}-k{seq:03}");
+                let val = format!("sw-v{writer_idx}-{seq:03}");
+                assert_eq!(dedicated.get(key.as_bytes())?, Some(Bytes::from(val)));
+            }
+        }
+        assert_eq!(
+            dedicated.get(b"sw-async-k1")?,
+            Some(Bytes::from_static(b"sw-async-v1"))
+        );
+        assert_eq!(
+            dedicated.get(b"sw-batch-k1")?,
+            Some(Bytes::from_static(b"sw-batch-v1"))
+        );
+        assert_eq!(dedicated.get(b"sw-del-k")?, None);
+        assert_eq!(dedicated.get(b"sw-r-02")?, None);
+        for idx in 0..5_usize {
+            let key = format!("sw-stagger-{idx}");
+            let val = format!("sw-stagger-v{idx}");
+            assert_eq!(dedicated.get(key.as_bytes())?, Some(Bytes::from(val)));
+        }
+
+        dedicated.put(b"sw-post-dedicated", b"ok-sync")?;
+        dedicated
+            .put_async(b"sw-post-dedicated-async", b"ok-async")
+            .await?;
+        dedicated.close()?;
+        drop(dedicated);
+
+        // Reopen back under 4L+2W shared workers and verify full cross-worker recovery.
+        let reopened_shared = crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+            KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel)
+        })?;
+        let reopened_tids = reopened_shared
+            .inner
+            .state
+            .load()
+            .memtable
+            .v8_wal_worker_thread_ids_for_test()
+            .expect("multi-lane V8 WAL must expose worker thread ids");
+        assert_eq!(reopened_tids.len(), 4);
+        assert!(reopened_tids.iter().all(Option::is_some));
+        assert_eq!(reopened_tids[0], reopened_tids[2]);
+        assert_eq!(reopened_tids[1], reopened_tids[3]);
+        assert_ne!(reopened_tids[0], reopened_tids[1]);
+
+        for writer_idx in 0..8_usize {
+            for seq in 0..64_usize {
+                let key = format!("sw-w{writer_idx}-k{seq:03}");
+                let val = format!("sw-v{writer_idx}-{seq:03}");
+                assert_eq!(reopened_shared.get(key.as_bytes())?, Some(Bytes::from(val)));
+            }
+        }
+        assert_eq!(
+            reopened_shared.get(b"sw-post-dedicated")?,
+            Some(Bytes::from_static(b"ok-sync"))
+        );
+        assert_eq!(
+            reopened_shared.get(b"sw-post-dedicated-async")?,
+            Some(Bytes::from_static(b"ok-async"))
+        );
+        assert_eq!(reopened_shared.get(b"sw-del-k")?, None);
+        assert_eq!(reopened_shared.get(b"sw-r-02")?, None);
+        reopened_shared.close()?;
+        Ok(())
+    }
+
     #[cfg(all(feature = "bench", target_os = "linux"))]
     #[test]
     fn wal_cpu_attribution_records_sequencer_substages_for_single_and_multi_lane_async()
