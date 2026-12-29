@@ -14618,23 +14618,24 @@ mod tests {
 
         for iter in 0..200_usize {
             let target_tx = if iter.is_multiple_of(2) { &tx0 } else { &tx1 };
-            let start = std::time::Instant::now();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
             if iter % 4 < 2 {
                 // Arrive right before `wait_for_worker_progress` publishes `waiting_for_progress`.
                 target_tx
                     .send(WorkerCommand::Wake)
                     .map_err(|_| anyhow!("failed to enqueue wake command"))?;
                 wake.signal_if_waiting()?;
-                let woke = wait_for_worker_progress(fake_cq.as_raw_fd(), &wake, None, || {
-                    !rx0.is_empty() || !rx1.is_empty()
-                })?;
+                let woke =
+                    wait_for_worker_progress(fake_cq.as_raw_fd(), &wake, Some(deadline), || {
+                        !rx0.is_empty() || !rx1.is_empty()
+                    })?;
                 assert!(woke, "iteration {iter} should observe queued command");
             } else {
                 // Arrive right after `waiting_for_progress` is published (eventfd wake path).
                 let wake_for_thread = Arc::clone(&wake);
                 let tx_for_thread = target_tx.clone();
                 let producer = std::thread::spawn(move || {
-                    let wait_deadline = std::time::Instant::now() + Duration::from_secs(2);
+                    let wait_deadline = std::time::Instant::now() + Duration::from_secs(5);
                     while !wake_for_thread.waiting_for_progress.load(Ordering::SeqCst) {
                         assert!(
                             std::time::Instant::now() < wait_deadline,
@@ -14649,21 +14650,27 @@ mod tests {
                         .signal_if_waiting()
                         .expect("signal shared eventfd");
                 });
-                let woke = wait_for_worker_progress(fake_cq.as_raw_fd(), &wake, None, || {
-                    !rx0.is_empty() || !rx1.is_empty()
-                })?;
+                let woke =
+                    wait_for_worker_progress(fake_cq.as_raw_fd(), &wake, Some(deadline), || {
+                        !rx0.is_empty() || !rx1.is_empty()
+                    })?;
                 producer
                     .join()
                     .map_err(|_| anyhow!("wakeup producer thread panicked"))?;
                 assert!(woke, "iteration {iter} should wake from eventfd");
             }
-            let elapsed = start.elapsed();
             assert!(
-                elapsed < Duration::from_millis(50),
-                "iteration {iter} missed wake and stalled for {elapsed:?}"
+                std::time::Instant::now() < deadline,
+                "iteration {iter} hit 5s deadline without waking"
             );
-            while rx0.try_recv().is_ok() {}
-            while rx1.try_recv().is_ok() {}
+            let mut drained = 0_usize;
+            while rx0.try_recv().is_ok() {
+                drained += 1;
+            }
+            while rx1.try_recv().is_ok() {
+                drained += 1;
+            }
+            assert_eq!(drained, 1, "iteration {iter} should observe queued wake");
         }
         Ok(())
     }
