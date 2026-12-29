@@ -2064,8 +2064,7 @@ impl WriteProfile {
         self.wal_v8_completion_timeline_sample_every.store(0, o);
         self.wal_v8_durability_sample_every.store(0, o);
         self.wal_cpu_attribution_sample_every.store(0, o);
-        self.producer_stage_probe_kind.store(0, o);
-        self.producer_stage_probe_sample_every.store(0, o);
+        self.set_producer_stage_probe(None, 0);
         self.clear_measurements(0);
     }
 
@@ -3066,24 +3065,36 @@ impl WriteProfile {
             Some(stage) if sample_every > 0 => (stage.as_u8(), sample_every),
             _ => (0, 0),
         };
-        // Disable first, then fence/clear under lock, then publish the new configuration.
+        let mut samples = self.producer_stage_probe_samples_ns.lock();
+        self.producer_stage_probe_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.producer_stage_probe_kind
-            .store(0, std::sync::atomic::Ordering::Release);
+            .store(kind, std::sync::atomic::Ordering::SeqCst);
         self.producer_stage_probe_sample_every
-            .store(0, std::sync::atomic::Ordering::Release);
-        self.clear_producer_stage_probe_measurements();
-        self.producer_stage_probe_sample_every
-            .store(effective_every, std::sync::atomic::Ordering::Release);
-        self.producer_stage_probe_kind
-            .store(kind, std::sync::atomic::Ordering::Release);
+            .store(effective_every, std::sync::atomic::Ordering::SeqCst);
+        self.producer_stage_probe_sequence
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        self.producer_stage_probe_selected_samples
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        self.producer_stage_probe_dropped_samples
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        samples.clear();
+        self.producer_stage_probe_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     #[cfg(feature = "bench")]
     #[inline]
     fn select_stage_probe(&self, stage: ProducerStageProbe) -> Option<u64> {
+        let generation = self
+            .producer_stage_probe_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        if generation & 1 != 0 {
+            return None;
+        }
         if self
             .producer_stage_probe_kind
-            .load(std::sync::atomic::Ordering::Relaxed)
+            .load(std::sync::atomic::Ordering::Acquire)
             != stage.as_u8()
         {
             return None;
@@ -3094,10 +3105,11 @@ impl WriteProfile {
         if every == 0 {
             return None;
         }
-        let generation = self
+        if self
             .producer_stage_probe_generation
-            .load(std::sync::atomic::Ordering::Acquire);
-        if generation & 1 != 0 {
+            .load(std::sync::atomic::Ordering::SeqCst)
+            != generation
+        {
             return None;
         }
         let sequence = self
@@ -3173,6 +3185,7 @@ impl WriteProfile {
 
     #[cfg(feature = "bench")]
     pub(crate) fn producer_stage_probe_snapshot(&self) -> Option<ProducerStageProbeSnapshot> {
+        let samples = self.producer_stage_probe_samples_ns.lock();
         let kind = self
             .producer_stage_probe_kind
             .load(std::sync::atomic::Ordering::Acquire);
@@ -3183,7 +3196,6 @@ impl WriteProfile {
         if sample_every == 0 {
             return None;
         }
-        let samples_ns = self.producer_stage_probe_samples_ns.lock().clone();
         Some(ProducerStageProbeSnapshot {
             stage: stage.as_str(),
             sample_every,
@@ -3196,7 +3208,7 @@ impl WriteProfile {
             dropped_samples: self
                 .producer_stage_probe_dropped_samples
                 .load(std::sync::atomic::Ordering::Relaxed),
-            samples_ns,
+            samples_ns: samples.clone(),
         })
     }
 
@@ -9478,6 +9490,50 @@ mod tests {
         assert!(ProducerStageProbe::parse("unknown_stage").is_none());
         profile.reset();
         assert!(profile.producer_stage_probe_snapshot().is_none());
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn producer_stage_probe_stage_switch_discards_inflight_samples_from_previous_stage() {
+        use super::ProducerStageProbe;
+
+        let profile = WriteProfile::default();
+        profile.set_producer_stage_probe(Some(ProducerStageProbe::FrameLogicalEncode), 1);
+
+        let stale_guard = profile
+            .begin_stage_probe(ProducerStageProbe::FrameLogicalEncode)
+            .expect("frame_logical_encode guard selected");
+        let stale_async = profile
+            .begin_stage_probe_async(ProducerStageProbe::FrameLogicalEncode)
+            .expect("frame_logical_encode async token selected");
+
+        profile.set_producer_stage_probe(Some(ProducerStageProbe::MemtableSkiplistInsert), 1);
+
+        drop(stale_guard);
+        profile.finish_stage_probe_async(stale_async);
+
+        let after_switch = profile
+            .producer_stage_probe_snapshot()
+            .expect("switched stage probe snapshot");
+        assert_eq!(after_switch.stage, "memtable_skiplist_insert");
+        assert_eq!(after_switch.operations_seen, 0);
+        assert_eq!(after_switch.selected_samples, 0);
+        assert_eq!(after_switch.dropped_samples, 0);
+        assert!(after_switch.samples_ns.is_empty());
+
+        drop(
+            profile
+                .begin_stage_probe(ProducerStageProbe::MemtableSkiplistInsert)
+                .expect("memtable_skiplist_insert guard selected"),
+        );
+
+        let after_sample = profile
+            .producer_stage_probe_snapshot()
+            .expect("post-sample stage probe snapshot");
+        assert_eq!(after_sample.stage, "memtable_skiplist_insert");
+        assert_eq!(after_sample.operations_seen, 1);
+        assert_eq!(after_sample.selected_samples, 1);
+        assert_eq!(after_sample.samples_ns.len(), 1);
     }
 
     #[cfg(feature = "bench")]

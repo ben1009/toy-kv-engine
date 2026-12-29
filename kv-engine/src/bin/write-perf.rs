@@ -13964,11 +13964,17 @@ fn validate_run_mode(cfg: &HarnessConfig, bench_arg: Option<&str>) -> Result<()>
             );
         }
     }
-    if cfg.producer_stage_probe.is_some() {
+    if let Some(stage_name) = cfg.producer_stage_probe.as_deref() {
         anyhow::ensure!(
             matches!(bench_arg, Some("wal_concurrent" | "wal_async_point")),
             "--producer-stage-probe requires --bench wal_concurrent or wal_async_point"
         );
+        if stage_name == "mvcc_publish_commit_ts" {
+            anyhow::ensure!(
+                bench_arg == Some("wal_async_point"),
+                "--producer-stage-probe mvcc_publish_commit_ts requires --bench wal_async_point"
+            );
+        }
     }
     if cfg.offered_rate_ops_per_sec.is_some() {
         anyhow::ensure!(
@@ -14746,6 +14752,31 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("requires --bench wal_concurrent or wal_async_point")
+        );
+
+        let async_only = HarnessConfig::from_args(
+            Args::try_parse_from([
+                "write-perf",
+                "--bench",
+                "wal_async_point",
+                "--pitr",
+                "--pitr-format",
+                "v8",
+                "--wal-io-mode",
+                "parallel",
+                "--producer-stage-probe",
+                "mvcc_publish_commit_ts",
+            ])
+            .expect("parse mvcc_publish_commit_ts probe options"),
+        );
+        validate_config(&async_only).expect("valid mvcc_publish_commit_ts config");
+        validate_run_mode(&async_only, Some("wal_async_point"))
+            .expect("valid async point run mode");
+        assert!(
+            validate_run_mode(&async_only, Some("wal_concurrent"))
+                .unwrap_err()
+                .to_string()
+                .contains("mvcc_publish_commit_ts requires --bench wal_async_point")
         );
 
         let unknown = HarnessConfig::from_args(
