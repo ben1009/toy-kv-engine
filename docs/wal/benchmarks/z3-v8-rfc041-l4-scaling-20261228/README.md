@@ -28,14 +28,17 @@ SSD** **does not scale** and regresses below `L=2` at `P=4`:
      nearly linearly (`49.2 → 24.5 → 10.2–12.1` ops/retire batch in `diag`).
      Steady-state SSD write IOPS jumps **4.8×** (`34.6k → 164.9k` at `C1024`),
      SSD write bandwidth climbs **+80%** (`878.0 → 1,577.9 MiB/s`), and
-     single-NVMe utilization hits **96.7% (`C1024` Arm D) / 97.4% (`C512` Arm D)**
-     while `end_WAL_B/op` rises from **`1,487` → `2,228` B/op (+49.8%)**.
-  2. **Shared-lock contention**: `resource_ledger_admission` contention jumps
-     **125×** (`0.1% → 12.5%`, `est_wait` `42.0 → 390.3 ms`),
-     `resource_ledger_retire` jumps **`0.0% → 14.0%`**, and at `P=6` (`E`)
-     shared `mvcc_sequencer` (`write_lock`) contention surges to **45.4%**
-     (`est_wait` `2,359.9 ms`, `wait_p99 = 65.5 µs`). Meanwhile, per-lane
-     `v8_coordinator_state_admission` contention *drops* (`20.5% → 6.9%–10.7%`).
+     single-NVMe busy utilization hits **96.7% (`C1024` Arm D) / 97.4% (`C512` Arm D)**
+     (indicating the device is continuously busy, not proof of physical bandwidth
+     saturation) while `end_WAL_B/op` rises from **`1,487` → `2,228` B/op (+49.8%)**.
+  2. **Shared-lock contention**: `resource_ledger_admission` contention rises
+     from **`0.09%` (`7/8,094`) → `12.47%` (`1,408/11,290`, `+12.38 pp`)**
+     (`est_wait` `42.0 → 390.3 ms`), `resource_ledger_retire` rises from
+     **`0.00%` (`0/162`) → `13.99%` (`143/1,022`, `+13.99 pp`)** at Arm `D`,
+     and at `P=6` (`E`) shared `mvcc_sequencer` (`write_lock`) contention surges
+     to **`45.39%` (`5,115/11,270`, `est_wait` `2,359.9 ms`, `wait_p99 = 65.5 µs`)**.
+     Meanwhile, per-lane `v8_coordinator_state_admission` contention *drops*
+     (`20.5% → 6.9%–10.7%`).
 
 ## Host, Build, and Important Caveats
 
@@ -69,6 +72,17 @@ SSD** **does not scale** and regresses below `L=2` at `P=4`:
    - `mvcc_publication` lock entries and `mvcc_publication_diagnostics` returned
      `0` samples on this path across `A..E`.
    - `direct_tokio_point:` stderr line appeared only for `diag_c1024_A`.
+4. **`SSD await` formula caveat**: `ssd_await_ms` in the frozen
+   `run_l4_scaling_z3.py` and `runs.csv` was computed as
+   `weighted_io_ms / writes_completed`, which includes all I/O types rather than
+   Linux's write-specific `write_ticks / writes_completed` (`/proc/diskstats`
+   field 11 / field 8, i.e., 0-based `[10]` / `[7]`; `io_ms` is `[12]` and
+   `weighted_io_ms` is `[13]`). Treat the reported `Await (ms)` column as a
+   mixed-I/O proxy and record `write_ticks / writes_completed` in future
+   runners.
+5. **NVMe utilization vs saturation**: `SSD Util` (`io_ms / dt_ms`) near
+   `96.7%–97.4%` measures device busy time (≥1 in-flight I/O), not necessarily
+   physical NVMe bandwidth saturation.
 
 ## Experiment Arms
 
@@ -165,11 +179,11 @@ Full raw stats are in [`diag_summary.json`](diag_summary.json).
 
 | Arm | TPS | Retire Batches | Ops / Batch | WAL B/op | `resource_ledger_adm` cont (`est_wait`) | `resource_ledger_ret` cont (`est_wait`) | `reservation_owner_adm` cont (`est_wait`) | `mvcc_sequencer` cont (`est_wait`, `p99`) | `v8_coord_state_adm` cont |
 | --- | ---: | ---: | ---: | ---: | --- | --- | --- | --- | ---: |
-| `A` | 256,075.5 | 10,416 | 49.2 | 1,504.1 | 0.1% (42.0 ms) | 0.0% (0.7 ms) | 12.1% (553.2 ms) | 33.0% (804.7 ms, 32.8 µs) | 20.5% |
-| `B` | 353,839.1 | 28,849 | 24.5 | 1,639.5 | 3.1% (179.0 ms) | 8.2% (10.6 ms) | 15.2% (877.9 ms) | 24.9% (656.2 ms, 32.8 µs) | 15.7% |
-| `C` | 337,858.8 | 55,885 | 12.1 | 1,952.8 | 7.0% (227.5 ms) | 12.6% (33.5 ms) | 12.9% (743.1 ms) | 24.5% (781.8 ms, 32.8 µs) | 10.7% |
-| `D` | 334,748.0 | 65,529 | 10.2 | 2,207.5 | 10.3% (322.7 ms) | 14.0% (43.3 ms) | 9.6% (598.1 ms) | 28.8% (1,030.5 ms, 32.8 µs) | 6.9% |
-| `E` | 359,885.4 | 60,577 | 11.9 | 2,086.0 | 12.5% (390.3 ms) | 13.0% (41.8 ms) | 12.8% (1,033.7 ms) | 45.4% (2,359.9 ms, 65.5 µs) | 8.0% |
+| `A` | 256,075.5 | 10,416 | 49.2 | 1,504.1 | 0.09% (42.0 ms) | 0.00% (0.7 ms) | 12.1% (553.2 ms) | 32.98% (804.7 ms, 32.8 µs) | 20.5% |
+| `B` | 353,839.1 | 28,849 | 24.5 | 1,639.5 | 3.12% (179.0 ms) | 8.22% (10.6 ms) | 15.2% (877.9 ms) | 24.90% (656.2 ms, 32.8 µs) | 15.7% |
+| `C` | 337,858.8 | 55,885 | 12.1 | 1,952.8 | 6.97% (227.5 ms) | 12.63% (33.5 ms) | 12.9% (743.1 ms) | 24.50% (781.8 ms, 32.8 µs) | 10.7% |
+| `D` | 334,748.0 | 65,529 | 10.2 | 2,207.5 | 10.32% (322.7 ms) | 13.99% (43.3 ms) | 9.6% (598.1 ms) | 28.83% (1,030.5 ms, 32.8 µs) | 6.9% |
+| `E` | 359,885.4 | 60,577 | 11.9 | 2,086.0 | 12.47% (390.3 ms) | 13.00% (41.8 ms) | 12.8% (1,033.7 ms) | 45.39% (2,359.9 ms, 65.5 µs) | 8.0% |
 
 ## `perf` Top Self Symbols (`cpu-clock:u`, 397 Hz, `C1024`)
 
@@ -199,14 +213,17 @@ Full symbol tables and raw (shallow) caller entries are in
    locks**, not by per-lane worker state or lane skew. `L=2` (`W=256, P=4`) is
    the practical sweet spot on a single NVMe SSD (`378.6k–380.7k` TPS,
    `30.1 µs/op`, `81–91%` SSD util).
-2. **To unlock `L=4` scaling before moving to multi-NVMe**, target:
+2. **To unlock `L=4` scaling before moving to multi-NVMe**, first run a
+   **dual-SSD control experiment** to separate single-NVMe pressure from
+   shared-lock bottlenecks (`mvcc_sequencer` / `WalV7ResourceLedger`). Depending
+   on the result, target:
    - **Batch coalescing / write-amplification reduction** (group more ops per
      lane flush or decouple `FRONTIER`/padding overhead from lane count).
    - **Sharded or batched `WalV7ResourceLedger` / `reservation_owner` accounting**
-     to cut the `125×` `resource_ledger_admission` contention jump and `14%`
-     retire contention.
+     to cut the `+12.38 pp` `resource_ledger_admission` contention rise
+     (`0.09% → 12.47%`) and `13.99%` retire contention.
    - **Sequencer (`mvcc_sequencer`) hold time** (`1.6–1.9 s` cumulative hold
-     across 2 s runs; spikes to `45.4%` contention at `P=6`).
+     across 2 s runs; spikes to `45.39%` contention at `P=6`).
 3. **Align multi-lane `.seal` & diagnostics**: add incremental `.seal` parity
    for `L>1` and wire `wal_commit_groups` / `mvcc_publication` counters for
    multi-lane runs so future `L=1` vs `L>1` comparisons are apples-to-apples.
