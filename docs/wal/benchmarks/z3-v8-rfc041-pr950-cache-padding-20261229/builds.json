@@ -1,0 +1,52 @@
+{
+  "A_release": {
+    "arm": "A",
+    "sha": "a0c60896f8ce1ec9e0881a1b6be96f02771231ae",
+    "profile": "release",
+    "path": "/home/tester/bench-work/bins/write-perf-A-release-a0c60896",
+    "sha256": "b74550ebfaece287e2582918bdcd40aefce9b88ee60e731f11f0ec3738b225db",
+    "build_secs": 54.51,
+    "feature_args": [
+      "--no-default-features"
+    ],
+    "source_patch_sha256": null
+  },
+  "A_bench": {
+    "arm": "A",
+    "sha": "a0c60896f8ce1ec9e0881a1b6be96f02771231ae",
+    "profile": "bench",
+    "path": "/home/tester/bench-work/bins/write-perf-A-bench-a0c60896",
+    "sha256": "6c3a6aaf190b392c50cceea14a9955a79f3bf42a17ab5135b748540da7dddac5",
+    "build_secs": 47.78,
+    "feature_args": [
+      "--features",
+      "bench"
+    ],
+    "source_patch_sha256": null
+  },
+  "B_release": {
+    "arm": "B",
+    "sha": "c6a628ef4b1b2f231c1e2e032b10c0ff7355e656",
+    "profile": "release",
+    "path": "/home/tester/bench-work/bins/write-perf-B-release-c6a628ef",
+    "sha256": "439dcc5f7ac49f319f768d78a6f5bd541aedf282a3917f0244a4178c64bebdc6",
+    "build_secs": 36.35,
+    "feature_args": [
+      "--no-default-features"
+    ],
+    "source_patch_sha256": null
+  },
+  "B_bench": {
+    "arm": "B",
+    "sha": "c6a628ef4b1b2f231c1e2e032b10c0ff7355e656",
+    "profile": "bench",
+    "path": "/home/tester/bench-work/bins/write-perf-B-bench-c6a628ef",
+    "sha256": "a2f90b0af9e7a955ed174501a4135bdb2dd837f5f580aaa219f7c9666de8432d",
+    "build_secs": 40.53,
+    "feature_args": [
+      "--features",
+      "bench"
+    ],
+    "source_patch_sha256": null
+  }
+}
