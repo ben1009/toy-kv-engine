@@ -1,0 +1,487 @@
+[
+  {
+    "run_id": "rel_l2_2ssd_base_r1_A",
+    "suite": "release",
+    "profile": "release",
+    "tokio_threads": 10,
+    "round": 1,
+    "arm": "A",
+    "label": "L2_2SSD_base",
+    "lanes": 2,
+    "w_per_lane": 512,
+    "w_total": 1024,
+    "p_total": 4,
+    "extra_env": {}
+  },
+  {
+    "run_id": "rel_l4_2ssd_base_r1_B",
+    "suite": "release",
+    "profile": "release",
+    "tokio_threads": 10,
+    "round": 1,
+    "arm": "B",
+    "label": "L4_2SSD_base",
+    "lanes": 4,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "p_total": 4,
+    "extra_env": {}
+  },
+  {
+    "run_id": "rel_l4_t16_w100_r1_C",
+    "suite": "release",
+    "profile": "release",
+    "tokio_threads": 10,
+    "round": 1,
+    "arm": "C",
+    "label": "L4_T16_W100",
+    "lanes": 4,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "p_total": 4,
+    "extra_env": {
+      "TOYKV_WAL_V8_COALESCING": "point-target16",
+      "TOYKV_WAL_V8_WORKER_COALESCE_US": "100"
+    }
+  },
+  {
+    "run_id": "rel_l4_t20_w200_r1_D",
+    "suite": "release",
+    "profile": "release",
+    "tokio_threads": 10,
+    "round": 1,
+    "arm": "D",
+    "label": "L4_T20_W200",
+    "lanes": 4,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "p_total": 4,
+    "extra_env": {
+      "TOYKV_WAL_V8_COALESCING": "point-target20",
+      "TOYKV_WAL_V8_WORKER_COALESCE_US": "200"
+    }
+  },
+  {
+    "run_id": "rel_l4_t24_w300_r1_E",
+    "suite": "release",
+    "profile": "release",
+    "tokio_threads": 10,
+    "round": 1,
+    "arm": "E",
+    "label": "L4_T24_W300",
+    "lanes": 4,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "p_total": 4,
+    "extra_env": {
+      "TOYKV_WAL_V8_COALESCING": "point-target24",
+      "TOYKV_WAL_V8_WORKER_COALESCE_US": "300"
+    }
+  },
+  {
+    "run_id": "rel_l4_t20_w200_unc_r1_F",
+    "suite": "release",
+    "profile": "release",
+    "tokio_threads": 10,
+    "round": 1,
+    "arm": "F",
+    "label": "L4_T20_W200_unc",
+    "lanes": 4,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "p_total": 4,
+    "extra_env": {
+      "TOYKV_WAL_V8_COALESCING": "point-target20",
+      "TOYKV_WAL_V8_WORKER_COALESCE_US": "200",
+      "TOYKV_WAL_V8_WORKER_COALESCE_UNCONDITIONAL": "1"
+    }
+  },
+  {
+    "run_id": "rel_l4_t16_w100_r2_C",
+    "suite": "release",
+    "profile": "release",
+    "tokio_threads": 10,
+    "round": 2,
+    "arm": "C",
+    "label": "L4_T16_W100",
+    "lanes": 4,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "p_total": 4,
+    "extra_env": {
+      "TOYKV_WAL_V8_COALESCING": "point-target16",
+      "TOYKV_WAL_V8_WORKER_COALESCE_US": "100"
+    }
+  },
+  {
+    "run_id": "rel_l4_t24_w300_r2_E",
+    "suite": "release",
+    "profile": "release",
+    "tokio_threads": 10,
+    "round": 2,
+    "arm": "E",
+    "label": "L4_T24_W300",
+    "lanes": 4,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "p_total": 4,
+    "extra_env": {
+      "TOYKV_WAL_V8_COALESCING": "point-target24",
+      "TOYKV_WAL_V8_WORKER_COALESCE_US": "300"
+    }
+  },
+  {
+    "run_id": "rel_l2_2ssd_base_r2_A",
+    "suite": "release",
+    "profile": "release",
+    "tokio_threads": 10,
+    "round": 2,
+    "arm": "A",
+    "label": "L2_2SSD_base",
+    "lanes": 2,
+    "w_per_lane": 512,
+    "w_total": 1024,
+    "p_total": 4,
+    "extra_env": {}
+  },
+  {
+    "run_id": "rel_l4_t20_w200_unc_r2_F",
+    "suite": "release",
+    "profile": "release",
+    "tokio_threads": 10,
+    "round": 2,
+    "arm": "F",
+    "label": "L4_T20_W200_unc",
+    "lanes": 4,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "p_total": 4,
+    "extra_env": {
+      "TOYKV_WAL_V8_COALESCING": "point-target20",
+      "TOYKV_WAL_V8_WORKER_COALESCE_US": "200",
+      "TOYKV_WAL_V8_WORKER_COALESCE_UNCONDITIONAL": "1"
+    }
+  },
+  {
+    "run_id": "rel_l4_2ssd_base_r2_B",
+    "suite": "release",
+    "profile": "release",
+    "tokio_threads": 10,
+    "round": 2,
+    "arm": "B",
+    "label": "L4_2SSD_base",
+    "lanes": 4,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "p_total": 4,
+    "extra_env": {}
+  },
+  {
+    "run_id": "rel_l4_t20_w200_r2_D",
+    "suite": "release",
+    "profile": "release",
+    "tokio_threads": 10,
+    "round": 2,
+    "arm": "D",
+    "label": "L4_T20_W200",
+    "lanes": 4,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "p_total": 4,
+    "extra_env": {
+      "TOYKV_WAL_V8_COALESCING": "point-target20",
+      "TOYKV_WAL_V8_WORKER_COALESCE_US": "200"
+    }
+  },
+  {
+    "run_id": "rel_l4_t20_w200_unc_r3_F",
+    "suite": "release",
+    "profile": "release",
+    "tokio_threads": 10,
+    "round": 3,
+    "arm": "F",
+    "label": "L4_T20_W200_unc",
+    "lanes": 4,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "p_total": 4,
+    "extra_env": {
+      "TOYKV_WAL_V8_COALESCING": "point-target20",
+      "TOYKV_WAL_V8_WORKER_COALESCE_US": "200",
+      "TOYKV_WAL_V8_WORKER_COALESCE_UNCONDITIONAL": "1"
+    }
+  },
+  {
+    "run_id": "rel_l4_t20_w200_r3_D",
+    "suite": "release",
+    "profile": "release",
+    "tokio_threads": 10,
+    "round": 3,
+    "arm": "D",
+    "label": "L4_T20_W200",
+    "lanes": 4,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "p_total": 4,
+    "extra_env": {
+      "TOYKV_WAL_V8_COALESCING": "point-target20",
+      "TOYKV_WAL_V8_WORKER_COALESCE_US": "200"
+    }
+  },
+  {
+    "run_id": "rel_l4_2ssd_base_r3_B",
+    "suite": "release",
+    "profile": "release",
+    "tokio_threads": 10,
+    "round": 3,
+    "arm": "B",
+    "label": "L4_2SSD_base",
+    "lanes": 4,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "p_total": 4,
+    "extra_env": {}
+  },
+  {
+    "run_id": "rel_l4_t24_w300_r3_E",
+    "suite": "release",
+    "profile": "release",
+    "tokio_threads": 10,
+    "round": 3,
+    "arm": "E",
+    "label": "L4_T24_W300",
+    "lanes": 4,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "p_total": 4,
+    "extra_env": {
+      "TOYKV_WAL_V8_COALESCING": "point-target24",
+      "TOYKV_WAL_V8_WORKER_COALESCE_US": "300"
+    }
+  },
+  {
+    "run_id": "rel_l4_t16_w100_r3_C",
+    "suite": "release",
+    "profile": "release",
+    "tokio_threads": 10,
+    "round": 3,
+    "arm": "C",
+    "label": "L4_T16_W100",
+    "lanes": 4,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "p_total": 4,
+    "extra_env": {
+      "TOYKV_WAL_V8_COALESCING": "point-target16",
+      "TOYKV_WAL_V8_WORKER_COALESCE_US": "100"
+    }
+  },
+  {
+    "run_id": "rel_l2_2ssd_base_r3_A",
+    "suite": "release",
+    "profile": "release",
+    "tokio_threads": 10,
+    "round": 3,
+    "arm": "A",
+    "label": "L2_2SSD_base",
+    "lanes": 2,
+    "w_per_lane": 512,
+    "w_total": 1024,
+    "p_total": 4,
+    "extra_env": {}
+  },
+  {
+    "run_id": "rel_l4_2ssd_base_r4_B",
+    "suite": "release",
+    "profile": "release",
+    "tokio_threads": 10,
+    "round": 4,
+    "arm": "B",
+    "label": "L4_2SSD_base",
+    "lanes": 4,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "p_total": 4,
+    "extra_env": {}
+  },
+  {
+    "run_id": "rel_l4_t20_w200_unc_r4_F",
+    "suite": "release",
+    "profile": "release",
+    "tokio_threads": 10,
+    "round": 4,
+    "arm": "F",
+    "label": "L4_T20_W200_unc",
+    "lanes": 4,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "p_total": 4,
+    "extra_env": {
+      "TOYKV_WAL_V8_COALESCING": "point-target20",
+      "TOYKV_WAL_V8_WORKER_COALESCE_US": "200",
+      "TOYKV_WAL_V8_WORKER_COALESCE_UNCONDITIONAL": "1"
+    }
+  },
+  {
+    "run_id": "rel_l4_t20_w200_r4_D",
+    "suite": "release",
+    "profile": "release",
+    "tokio_threads": 10,
+    "round": 4,
+    "arm": "D",
+    "label": "L4_T20_W200",
+    "lanes": 4,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "p_total": 4,
+    "extra_env": {
+      "TOYKV_WAL_V8_COALESCING": "point-target20",
+      "TOYKV_WAL_V8_WORKER_COALESCE_US": "200"
+    }
+  },
+  {
+    "run_id": "rel_l2_2ssd_base_r4_A",
+    "suite": "release",
+    "profile": "release",
+    "tokio_threads": 10,
+    "round": 4,
+    "arm": "A",
+    "label": "L2_2SSD_base",
+    "lanes": 2,
+    "w_per_lane": 512,
+    "w_total": 1024,
+    "p_total": 4,
+    "extra_env": {}
+  },
+  {
+    "run_id": "rel_l4_t24_w300_r4_E",
+    "suite": "release",
+    "profile": "release",
+    "tokio_threads": 10,
+    "round": 4,
+    "arm": "E",
+    "label": "L4_T24_W300",
+    "lanes": 4,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "p_total": 4,
+    "extra_env": {
+      "TOYKV_WAL_V8_COALESCING": "point-target24",
+      "TOYKV_WAL_V8_WORKER_COALESCE_US": "300"
+    }
+  },
+  {
+    "run_id": "rel_l4_t16_w100_r4_C",
+    "suite": "release",
+    "profile": "release",
+    "tokio_threads": 10,
+    "round": 4,
+    "arm": "C",
+    "label": "L4_T16_W100",
+    "lanes": 4,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "p_total": 4,
+    "extra_env": {
+      "TOYKV_WAL_V8_COALESCING": "point-target16",
+      "TOYKV_WAL_V8_WORKER_COALESCE_US": "100"
+    }
+  },
+  {
+    "run_id": "diag_l2_2ssd_base_A",
+    "suite": "diag",
+    "profile": "bench",
+    "tokio_threads": 10,
+    "round": 1,
+    "arm": "A",
+    "label": "L2_2SSD_base",
+    "lanes": 2,
+    "w_per_lane": 512,
+    "w_total": 1024,
+    "p_total": 4,
+    "extra_env": {}
+  },
+  {
+    "run_id": "diag_l4_2ssd_base_B",
+    "suite": "diag",
+    "profile": "bench",
+    "tokio_threads": 10,
+    "round": 1,
+    "arm": "B",
+    "label": "L4_2SSD_base",
+    "lanes": 4,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "p_total": 4,
+    "extra_env": {}
+  },
+  {
+    "run_id": "diag_l4_t16_w100_C",
+    "suite": "diag",
+    "profile": "bench",
+    "tokio_threads": 10,
+    "round": 1,
+    "arm": "C",
+    "label": "L4_T16_W100",
+    "lanes": 4,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "p_total": 4,
+    "extra_env": {
+      "TOYKV_WAL_V8_COALESCING": "point-target16",
+      "TOYKV_WAL_V8_WORKER_COALESCE_US": "100"
+    }
+  },
+  {
+    "run_id": "diag_l4_t20_w200_D",
+    "suite": "diag",
+    "profile": "bench",
+    "tokio_threads": 10,
+    "round": 1,
+    "arm": "D",
+    "label": "L4_T20_W200",
+    "lanes": 4,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "p_total": 4,
+    "extra_env": {
+      "TOYKV_WAL_V8_COALESCING": "point-target20",
+      "TOYKV_WAL_V8_WORKER_COALESCE_US": "200"
+    }
+  },
+  {
+    "run_id": "diag_l4_t24_w300_E",
+    "suite": "diag",
+    "profile": "bench",
+    "tokio_threads": 10,
+    "round": 1,
+    "arm": "E",
+    "label": "L4_T24_W300",
+    "lanes": 4,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "p_total": 4,
+    "extra_env": {
+      "TOYKV_WAL_V8_COALESCING": "point-target24",
+      "TOYKV_WAL_V8_WORKER_COALESCE_US": "300"
+    }
+  },
+  {
+    "run_id": "diag_l4_t20_w200_unc_F",
+    "suite": "diag",
+    "profile": "bench",
+    "tokio_threads": 10,
+    "round": 1,
+    "arm": "F",
+    "label": "L4_T20_W200_unc",
+    "lanes": 4,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "p_total": 4,
+    "extra_env": {
+      "TOYKV_WAL_V8_COALESCING": "point-target20",
+      "TOYKV_WAL_V8_WORKER_COALESCE_US": "200",
+      "TOYKV_WAL_V8_WORKER_COALESCE_UNCONDITIONAL": "1"
+    }
+  }
+]
