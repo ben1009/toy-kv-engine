@@ -3687,11 +3687,9 @@ impl LsmMvccInner {
                 self.poison_commit_ts(commit_ts);
                 return Err(error);
             }
-            let encoded_key = encode_internal_key(user_key, commit_ts);
-            if let Err(error) = memtable.publish_raw_batch(&[(
-                crate::key::KeySlice::from_slice(&encoded_key),
-                prefixed_value.as_ref(),
-            )]) {
+            // The durable ticket ends the retry path. Move both buffers into the map.
+            let encoded_key = Self::encode_internal_key_bytes(user_key, commit_ts, true);
+            if let Err(error) = memtable.publish_raw_batch_owned([(encoded_key, prefixed_value)]) {
                 cancel_guard.active = false;
                 self.poison_commit_ts(commit_ts);
                 return Err(error);
@@ -6756,6 +6754,22 @@ mod v8_native_async_tests {
         }
         assert_eq!(recovered_ts.len(), total);
 
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn multi_lane_async_point_retains_value_storage() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (memtable, _) = open_test_multi_lane_memtable(dir.path(), 2)?;
+        let mvcc = super::LsmMvccInner::new(0);
+        let value = bytes::Bytes::from(vec![crate::vlog::KvKind::Inline as u8, 42]);
+        let ts = mvcc
+            .write_v8_multi_lane_point_async(b"a\0b", value.clone(), &memtable)
+            .await?;
+        let stored = memtable.get_versioned_raw(b"a\0b", ts).unwrap();
+        assert_eq!(stored, value);
+        assert_eq!(stored.as_ptr(), value.as_ptr());
+        memtable.v8_multi_lane().unwrap().close_all()?;
         Ok(())
     }
 

@@ -8194,7 +8194,12 @@ impl MemTable {
         Ok(())
     }
 
-    pub(crate) fn publish_raw_batch_owned(&self, entries: Vec<(Bytes, Bytes)>) -> Result<()> {
+    pub(crate) fn publish_raw_batch_owned<I>(&self, entries: I) -> Result<()>
+    where
+        I: IntoIterator<Item = (Bytes, Bytes)>,
+        I::IntoIter: ExactSizeIterator,
+    {
+        let entries = entries.into_iter();
         struct AbortOnPanic;
         impl Drop for AbortOnPanic {
             fn drop(&mut self) {
