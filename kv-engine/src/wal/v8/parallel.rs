@@ -7101,10 +7101,22 @@ impl WalV8ParallelCoordinator {
             !credit.consumed,
             "v8 async resource credit was already consumed"
         );
-        debug_assert!(self.progress_cursor_enabled() && !self.legacy_driver_state_enabled());
-        debug_assert!(prechecked.reserved_bytes <= self.inner.max_inflight_bytes);
-        debug_assert!(credit.matches_coordinator(self));
-        debug_assert!(credit.bytes >= prechecked.reserved_bytes);
+        ensure!(
+            self.progress_cursor_enabled() && !self.legacy_driver_state_enabled(),
+            "v8 deferred placement requires Cursor/WorkerLocal mode"
+        );
+        ensure!(
+            prechecked.reserved_bytes <= self.inner.max_inflight_bytes,
+            "v8 Parallel batch exceeds the configured byte window"
+        );
+        ensure!(
+            credit.matches_coordinator(self),
+            "v8 async resource credit belongs to another coordinator"
+        );
+        ensure!(
+            credit.bytes >= prechecked.reserved_bytes,
+            "v8 async resource credit is smaller than the admitted batch"
+        );
         let plan = WalV8AdmissionPlan {
             commit_ts,
             recorded_at,
@@ -17103,7 +17115,7 @@ mod tests {
         };
 
         // Mismatched coordinator credit is rejected.
-        let other_credit = acquire_now(&other_coord, reserved_bytes);
+        let mut other_credit = acquire_now(&other_coord, reserved_bytes);
         let err = coord
             .precheck_deferred_credit(template, &other_credit)
             .unwrap_err();
@@ -17113,7 +17125,7 @@ mod tests {
         );
 
         // Undersized credit is rejected.
-        let small_credit = acquire_now(&coord, reserved_bytes - 1);
+        let mut small_credit = acquire_now(&coord, reserved_bytes - 1);
         let err = coord
             .precheck_deferred_credit(template, &small_credit)
             .unwrap_err();
@@ -17134,9 +17146,43 @@ mod tests {
             "unexpected error: {err}"
         );
 
-        // Consumed credit is rejected both in precheck and at admission time.
+        // Consumed credit is rejected both in precheck and at admission time,
+        // and swapping a wrong credit after precheck fails closed before state mutation.
         let mut consumed_credit = acquire_now(&coord, reserved_bytes);
         let prechecked = coord.precheck_deferred_credit(template, &consumed_credit)?;
+
+        let err = coord
+            .admit_deferred_prechecked_with_credit(
+                &prechecked,
+                1,
+                crate::pitr::RecordedAt { secs: 10, nanos: 0 },
+                &mut other_credit,
+            )
+            .err()
+            .expect("swapped credit from another coordinator must be rejected");
+        assert!(
+            err.to_string().contains("another coordinator"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(coord.admitted_ticket_end(), 0);
+        assert!(!other_credit.consumed);
+
+        let err = coord
+            .admit_deferred_prechecked_with_credit(
+                &prechecked,
+                1,
+                crate::pitr::RecordedAt { secs: 10, nanos: 0 },
+                &mut small_credit,
+            )
+            .err()
+            .expect("swapped undersized credit must be rejected");
+        assert!(
+            err.to_string().contains("smaller than the admitted batch"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(coord.admitted_ticket_end(), 0);
+        assert!(!small_credit.consumed);
+
         let (assignment, guard) = coord.admit_deferred_prechecked_with_credit(
             &prechecked,
             1,
