@@ -1,0 +1,20 @@
+{
+  "raid0": {
+    "phase": "raid0",
+    "write_iops": 45854.4,
+    "write_mib_s": 716.48,
+    "write_clat_mean_us": 35.26,
+    "write_clat_p99_us": 91.65,
+    "sync_lat_mean_us": 51.31,
+    "sync_lat_p99_us": 113.15
+  },
+  "single": {
+    "phase": "single",
+    "write_iops": 50509.3,
+    "write_mib_s": 789.21,
+    "write_clat_mean_us": 35.64,
+    "write_clat_p99_us": 90.62,
+    "sync_lat_mean_us": 42.95,
+    "sync_lat_p99_us": 108.03
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "timestamp_utc": "2026-12-29T01:54:03.195194+00:00",
+  "kernel": "7.0.0-1022-gcp",
+  "arch": "x86_64",
+  "cpu_count": 16,
+  "cpu_model": "Intel(R) Xeon(R) Platinum 8481C CPU @ 2.70GHz",
+  "mem_total_kib": "131895672",
+  "mount_point": "/mnt/test-ssd",
+  "raid0_mount_source": "/dev/md127",
+  "raid0_device": "md127",
+  "nvme_devices": [
+    "nvme1n1",
+    "nvme2n1"
+  ],
+  "raid0_mount_opts": "/dev/md127 ext4   rw,noatime,stripe=256",
+  "mdadm_detail": "/dev/md/test-ssd:\n           Version : 1.2\n     Creation Time : Tue Dec 29 01:52:52 2026\n        Raid Level : raid0\n        Array Size : 6291191808 (5.86 TiB 6.44 TB)\n      Raid Devices : 2\n     Total Devices : 2\n       Persistence : Superblock is persistent\n\n       Update Time : Tue Dec 29 01:52:52 2026\n             State : clean \n    Active Devices : 2\n   Working Devices : 2\n    Failed Devices : 0\n     Spare Devices : 0\n\n            Layout : original\n        Chunk Size : 512K\n\nConsistency Policy : none\n\n              Name : gcp-dualssd-z3-host:test-ssd  (local to host gcp-dualssd-z3-host)\n              UUID : 0cb42a20:bef52822:490e6c51:2ff37e03\n            Events : 0\n\n    Number   Major   Minor   RaidDevice State\n       0     259        5        0      active sync   /dev/nvme1n1\n       1     259        6        1      active sync   /dev/nvme2n1",
+  "head_sha": "829cb6b47b060cfdb332b608bc3d102598e93b3f",
+  "source_patch_sha256": null,
+  "default_rustc_version": "rustc 1.101.0 (4fe83d837 2026-12-22)",
+  "cargo_version": "cargo 1.101.0 (6b5fa4792 2026-12-16)",
+  "single_mount_source": "/dev/nvme1n1",
+  "single_device": "nvme1n1",
+  "single_mount_opts": "/dev/nvme1n1 ext4   rw,noatime"
+}
