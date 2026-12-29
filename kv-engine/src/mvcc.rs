@@ -3307,8 +3307,11 @@ impl LsmMvccInner {
         Ok(Some((published, lease)))
     }
 
-    /// Write a single inline Point Put through a multi-lane V8 WAL using the
-    /// shared MVCC sequencer lock to jointly allocate `(commit_ts, lane_ticket)`.
+    /// Multi-lane point and batch writers take the selected lane before the
+    /// sequencer. The sequencer orders recorded_at and commit_ts across lanes.
+    /// The lane stays locked until ticket assignment or admission failure, so
+    /// later writers on that lane cannot overtake a timestamp reservation.
+    /// The MVCC in-flight count covers the gap through publication or retirement.
     ///
     /// Credit is acquired off-lock; if the selected lane stops being routable
     /// before sequencer entry, credit is dropped and the write retries on a
@@ -3321,7 +3324,7 @@ impl LsmMvccInner {
         value: &[u8],
         memtable: &MemTable,
     ) -> anyhow::Result<u64> {
-        self.write_v8_multi_lane_point_blocking_inner(user_key, value, memtable, |_| {})
+        self.write_v8_multi_lane_point_blocking_inner(user_key, value, memtable, |_| {}, |_| {})
     }
 
     fn write_v8_multi_lane_point_blocking_inner(
@@ -3330,6 +3333,7 @@ impl LsmMvccInner {
         value: &[u8],
         memtable: &MemTable,
         mut on_before_write_lock: impl FnMut(u8),
+        after_reservation: impl FnOnce(u8),
     ) -> anyhow::Result<u64> {
         use crate::wal::v8::{
             leader::WalV8PointAdmissionScratch, multi_lane::LaneSelectionError,
@@ -3367,6 +3371,7 @@ impl LsmMvccInner {
             let sampled_recorded_at =
                 crate::pitr::RecordedAt::from_system_time(std::time::SystemTime::now())?;
             let mut prechecked = owner.precheck_deferred_point_admission(&scratch)?;
+            let lane_guard = multi_lane.lock_admission(lane_id)?;
             let write_lock_guard = self.write_lock.lock();
             match multi_lane.check_lane_routable(lane_id) {
                 Ok(()) => {}
@@ -3387,6 +3392,8 @@ impl LsmMvccInner {
             let recorded_at = self.next_pitr_recorded_at_sampled(sampled_recorded_at)?;
             let commit_ts = self.reserve_commit_ts()?;
             let mut unwind_guard = self.guard_versioned_commit_unwind(memtable, commit_ts);
+            drop(write_lock_guard);
+            after_reservation(lane_id);
             let admitted = if let Some(prechecked_plan) = prechecked.take() {
                 match owner.admit_prechecked_deferred_point_locked(
                     &mut scratch,
@@ -3397,7 +3404,7 @@ impl LsmMvccInner {
                     Ok((assignment, admission_guard)) => {
                         let ticket = assignment.segment_ticket;
                         unwind_guard.extent_pending = true;
-                        drop(write_lock_guard);
+                        drop(lane_guard);
                         (
                             ticket,
                             Some((scratch, prechecked_plan, assignment, admission_guard)),
@@ -3418,7 +3425,7 @@ impl LsmMvccInner {
                     Ok(job) => {
                         let ticket = job.assignment().segment_ticket;
                         unwind_guard.extent_pending = true;
-                        drop(write_lock_guard);
+                        drop(lane_guard);
                         (ticket, None, Some(job))
                     }
                     Err(error) => {
@@ -3554,6 +3561,7 @@ impl LsmMvccInner {
                 let write_profile = memtable.write_profile();
                 #[cfg(feature = "bench")]
                 let mut cpu_attribution = write_profile.begin_wal_cpu_attribution_sample(8, 1);
+                let lane_guard = multi_lane.lock_admission(lane_id)?;
                 #[cfg(feature = "bench")]
                 let seq_wait_timer = WalCpuPhaseTimer::start(cpu_attribution.is_some());
                 let write_lock_guard = self.write_lock.lock();
@@ -3695,6 +3703,13 @@ impl LsmMvccInner {
                     active: true,
                 };
                 #[cfg(feature = "bench")]
+                if let Some(sample) = cpu_attribution.as_mut() {
+                    let (h_wall_ns, h_cpu_ns) = hold_timer.finish();
+                    sample.observation.sequencer_hold_wall_ns = h_wall_ns;
+                    sample.observation.sequencer_hold_cpu_ns = h_cpu_ns;
+                }
+                drop(write_lock_guard);
+                #[cfg(feature = "bench")]
                 let admission_timer =
                     WalCpuPhaseTimer::start(!outer_only && cpu_attribution.is_some());
                 #[cfg(feature = "bench")]
@@ -3785,19 +3800,13 @@ impl LsmMvccInner {
                 let admitted = match admitted_result {
                     Ok(admitted) => admitted,
                     Err(error) => {
-                        #[cfg(feature = "bench")]
-                        if let Some(sample) = cpu_attribution.as_mut() {
-                            let (h_wall_ns, h_cpu_ns) = hold_timer.finish();
-                            sample.observation.sequencer_hold_wall_ns = h_wall_ns;
-                            sample.observation.sequencer_hold_cpu_ns = h_cpu_ns;
-                        }
                         cancel_guard.active = false;
                         if owner.is_poisoned() {
                             self.poison_commit_ts(commit_ts);
                         } else {
                             self.retire_commit_ts(commit_ts);
                         }
-                        drop(write_lock_guard);
+                        drop(lane_guard);
                         drop(preparation);
                         return Err(error);
                     }
@@ -3808,14 +3817,11 @@ impl LsmMvccInner {
                     }
                     AdmittedMultiLanePoint::Full(job) => job.assignment().segment_ticket,
                 };
+                drop(lane_guard);
                 #[cfg(feature = "bench")]
                 if let Some(sample) = cpu_attribution.as_mut() {
-                    let (h_wall_ns, h_cpu_ns) = hold_timer.finish();
-                    sample.observation.sequencer_hold_wall_ns = h_wall_ns;
-                    sample.observation.sequencer_hold_cpu_ns = h_cpu_ns;
                     sample.observation.ticket = Some(ticket);
                 }
-                drop(write_lock_guard);
                 // Release the global preparation permit immediately after
                 // admission, matching single-lane write_v8_point_direct_tokio.
                 drop(preparation);
@@ -3939,6 +3945,7 @@ impl LsmMvccInner {
 
             let sampled_recorded_at =
                 crate::pitr::RecordedAt::from_system_time(std::time::SystemTime::now())?;
+            let lane_guard = multi_lane.lock_admission(lane_id)?;
             let write_lock_guard = self.write_lock.lock();
             match multi_lane.check_lane_routable(lane_id) {
                 Ok(()) => {}
@@ -3960,6 +3967,7 @@ impl LsmMvccInner {
             let recorded_at = self.next_pitr_recorded_at_sampled(sampled_recorded_at)?;
             let commit_ts = self.reserve_commit_ts()?;
             let mut unwind_guard = self.guard_versioned_commit_unwind(memtable, commit_ts);
+            drop(write_lock_guard);
             let frame_job = match owner.admit_prepared_batch_with_guard_and_credit(
                 prepared,
                 commit_ts,
@@ -3979,7 +3987,7 @@ impl LsmMvccInner {
             };
             let ticket = frame_job.assignment().segment_ticket;
             unwind_guard.extent_pending = true;
-            drop(write_lock_guard);
+            drop(lane_guard);
 
             if let Err(error) = frame_job.finish() {
                 unwind_guard.extent_pending = false;
@@ -7067,6 +7075,84 @@ mod v8_native_async_tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn multi_lane_reserved_gap_allows_other_lane_but_blocks_visibility_and_drain()
+    -> anyhow::Result<()> {
+        use crate::wal::v8::multi_lane::{LaneAvailability, LaneSelector};
+        use std::sync::{Arc, atomic::Ordering, mpsc};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir()?;
+        let (mt, _) = open_test_multi_lane_memtable(dir.path(), 2)?;
+        let mvcc = Arc::new(super::LsmMvccInner::new(0));
+        let multi = mt.v8_multi_lane().unwrap();
+        // The current-thread runtime keeps the second writer on its preferred lane.
+        let second = (LaneSelector.preferred_lane() % 2) as u8;
+        multi.set_lane_availability(second, LaneAvailability::Rotating)?;
+        let (paused, reserved) = mpsc::channel();
+        let (resume, go) = mpsc::channel();
+        let limit = Duration::from_secs(5);
+        let first = {
+            let mvcc = mvcc.clone();
+            let mt = mt.clone();
+            std::thread::spawn(move || {
+                mvcc.write_v8_multi_lane_point_blocking_inner(
+                    b"first",
+                    b"one",
+                    &mt,
+                    |_| {},
+                    |lane| {
+                        paused.send(lane).unwrap();
+                        go.recv_timeout(limit).unwrap();
+                    },
+                )
+            })
+        };
+        let paused_lane = reserved.recv_timeout(limit)?;
+        assert_eq!(paused_lane, 1 - second);
+        assert!(multi.admission_locked(paused_lane)?);
+        assert!(!multi.admission_locked(second)?);
+        multi.set_lane_availability(second, LaneAvailability::Active)?;
+        let mut later = std::pin::pin!(mvcc.write_v8_multi_lane_point_async(
+            b"second",
+            bytes::Bytes::from(vec![crate::vlog::KvKind::Inline as u8, 2]),
+            &mt
+        ));
+        tokio::time::timeout(limit, async {
+            loop {
+                tokio::select! {
+                    result = &mut later => panic!("premature completion {result:?}"),
+                    () = tokio::task::yield_now() => {}
+                }
+                if mvcc.publication.lock().ready.contains(&2) {
+                    break;
+                }
+            }
+        })
+        .await?;
+        assert_eq!(mvcc.latest_commit_ts(), 0);
+        assert_eq!(mvcc.in_flight.load(Ordering::SeqCst), 2);
+        let drain = {
+            let mvcc = mvcc.clone();
+            std::thread::spawn(move || mvcc.stop_commit_admission_and_capture())
+        };
+        tokio::time::timeout(limit, async {
+            while !mvcc.commit_gate.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        assert!(!drain.is_finished());
+        resume.send(())?;
+        assert_eq!(tokio::time::timeout(limit, later).await??, 2);
+        assert!(!multi.admission_locked(paused_lane)?);
+        assert_eq!(first.join().unwrap()?, 1);
+        assert_eq!(drain.join().unwrap()?, Some(2));
+        assert_eq!(mvcc.latest_commit_ts(), 2);
+        multi.close_all()?;
+        Ok(())
+    }
+
     #[test]
     fn multi_lane_reroutes_safely_when_lane_becomes_rotating_during_admission() -> anyhow::Result<()>
     {
@@ -7088,8 +7174,11 @@ mod v8_native_async_tests {
         // so the re-check under write_lock must reroute the write.
         let mut attempts = Vec::new();
         let mut flipped_lane = None;
-        let ts1 =
-            mvcc.write_v8_multi_lane_point_blocking_inner(b"r1", b"v1", &memtable, |lane_id| {
+        let ts1 = mvcc.write_v8_multi_lane_point_blocking_inner(
+            b"r1",
+            b"v1",
+            &memtable,
+            |lane_id| {
                 attempts.push(lane_id);
                 if flipped_lane.is_none() {
                     flipped_lane = Some(lane_id);
@@ -7098,7 +7187,9 @@ mod v8_native_async_tests {
                         .unwrap();
                     assert_eq!(mvcc.next_commit_ts.load(Ordering::SeqCst), 1);
                 }
-            })?;
+            },
+            |_| {},
+        )?;
         let chosen = flipped_lane.expect("hook must observe first lane");
         let other = 1 - chosen;
         assert_eq!(attempts, vec![chosen, other]);
