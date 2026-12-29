@@ -22,16 +22,20 @@ added `#[cfg(feature = "bench")]` sequencer substage attribution with
 
 ## Executive Summary
 
-1. **The PR #938 `381k TPS` sequencer-ceiling hypothesis is refuted — real
-   `write_lock` hold time is much shorter.**
+1. **The PR #938 `381k TPS` sequencer-ceiling estimate must be withdrawn —
+   observed `write_lock` hold time is much shorter than `2.63 µs`.**
    - In `outer_only` (`sample_every = 256`, no nested timers), mean
      `sequencer_hold` wall time is **`1.68 µs` (`B`: `L=2 P=4`, `p50 = 1.51 µs`)**
-     and **`1.88 µs` (`E`: `L=4 P=6`, `p50 = 1.58 µs`)** — even *including* one
-     outer `CLOCK_THREAD_CPUTIME_ID` read pair inside the lock (`~250–470 ns`).
-   - Net of that outer clock read, the real critical section is roughly
-     **`1.2–1.4 µs`** (**`~714k–833k TPS` implied single-lock ceiling**), not
-     the `2.63 µs` / `381k TPS` seen in PR #938's `bench` + `--profile` +
-     `mutex_lock_sample_every=64` diagnostic run.
+     and **`1.88 µs` (`E`: `L=4 P=6`, `p50 = 1.58 µs`)** (`2.05 µs` /
+     `p50 = 1.77 µs` on `A`).
+   - Treat `outer_only` as a directional observation rather than a hard ceiling:
+     it still includes `bench`-build and outer `CLOCK_THREAD_CPUTIME_ID`
+     overhead while omitting mutex acquisition, release, and lock-handoff
+     costs outside the inner timer boundary. Subtracting an estimated clock
+     floor and taking `1 / t` yields only an idealized rough bound, not a
+     measured throughput ceiling. What the data cleanly establishes is that
+     PR #938's `2.63 µs` / `381k TPS` estimate was heavily inflated by
+     `bench` + `--profile` + `mutex_lock_sample_every=64` overhead.
 2. **Nested `CLOCK_THREAD_CPUTIME_ID` timers inflate `full_attr`
    `sequencer_hold` by `6.23×–6.78×` (`+9.58 to +10.72 µs`).**
    - Every single shortest substage (`check_routable`, `recorded_at`,
@@ -45,17 +49,26 @@ added `#[cfg(feature = "bench")]` sequencer substage attribution with
    TPS (`bench_off` vs `release`), even with all attribution flags disabled.**
    - `outer_only` at `sample_every = 256` adds essentially zero TPS overhead
      relative to `bench_off` (`−0.68%` to `+2.23%`, within run noise).
-4. **Actual bottleneck at `~372–382k TPS`: non-sequencer Tokio producer CPU
-   (`~24–26 µs/op`) — led by `frame_job.finish()` (`~4.7–5.2 µs` including one
-   timer pair, ~3× larger than the entire `write_lock` hold) — plus `P=6`
-   queueing tail on `sequencer_wait`.**
-   - In `Release`, `C1024 B` saturates **`969.8%` Tokio CPU (`9.70` cores,
-     `25.66 µs/op`)** + **`160.3%` WAL worker CPU (`1.60` cores, `4.24 µs/op`)**
-     = `11.30` cores (`30.552 µs` process CPU/op).
-   - Raising `P=4 → P=6` (`E` vs `B`) barely moves `sequencer_hold` `p50`
-     (`1,514 → 1,577 ns`, `+63 ns`) yet spikes `sequencer_wait` mean **`2.66×`**
-     (`1,632 → 4,348 ns`) and **`p90` `5.00×`** (`2,365 → 11,823 ns`,
-     `p99 = 50.6 µs`).
+4. **CPU distribution and `B` vs `E` queueing shift at `~372–382k TPS`.**
+   - In `Release`, `C1024 B` (`L=2, W=512, P=4`) burns **`969.8%` total Tokio
+     worker CPU (`9.70` of 12 workers busy, `25.66 µs/op`)** + **`160.3%` WAL
+     worker CPU (`1.60` cores, `4.24 µs/op`)** = `11.30` cores
+     (`30.552 µs` process CPU/op). Note that Tokio worker CPU includes
+     sequencer-internal execution, lock spin/contention, and all other Tokio
+     producer work — and `9.70` of 12 workers busy does not by itself prove the
+     Tokio pool is saturated.
+   - Moving from `B` (`L=2, W=512, P=4`) to `E` (`L=4, W=1024, P=6`) increases
+     WAL worker CPU/op by **`+63.0%`** (`4.24 → 6.91 µs/op`, `1.60 → 2.57`
+     cores) with flat/slightly lower throughput (`377.9k → 372.4k` TPS).
+   - `E` also shows much higher `sequencer_wait` (mean `1,632 → 4,348 ns`,
+     `2.66×`; `p90` `2,365 → 11,823 ns`, `5.00×`; `p99` `21.47 → 50.61 µs`,
+     `2.36×`). Because `B` and `E` simultaneously change **`L` (`2 → 4`), total
+     `W` (`512 → 1024`), and `P` (`4 → 6`)**, this wait jump reflects the
+     combined `L/W/P` shift and cannot be attributed to `P=6` alone without
+     holding `L` and `W` fixed.
+   - Outside `write_lock`, `frame_job.finish()` alone measures
+     **`4.76–5.20 µs`** (including one timer pair), roughly `3×` larger than
+     the observed `outer_only` `sequencer_hold`.
 
 ## Host, Build, and Caveats
 
@@ -165,10 +178,13 @@ All inner substages verified exact `0` across every `outer_only` sample.
 | `C2048 B` | `5,597` | `1,547.2 / 611.0 / 2,338.6 / 20,985.8` | `1,687.7 / 1,528.0 / 1,918.0 / 4,256.1` | `1,671.1 / 1,563.0 / 4,335.3` | `9,625.3` | `6,390.4` (incl. `frame_finish`) |
 | `C2048 E` | `5,712` | `4,236.2 / 869.5 / 11,697.0 / 49,199.1` | `1,823.9 / 1,595.0 / 2,031.9 / 8,040.1` | `1,792.7 / 1,630.5 / 5,827.1` | `13,503.3` | `7,443.3` (incl. `frame_finish`) |
 
-Key observation: `B` (`P=4`) and `E` (`P=6`) have nearly identical
-`sequencer_hold` medians (`1,514` vs `1,577 ns`, `+63 ns`), yet `P=6` drives
-`sequencer_wait` `p90` from **`2.36 µs → 11.82 µs` (`5.00×`)** and `p99` from
-**`21.47 µs → 50.61 µs` (`2.36×`)**.
+Key observation: `B` (`L=2, total W=512, P=4`) and `E` (`L=4, total W=1024,
+P=6`) have nearly identical `sequencer_hold` medians (`1,514` vs `1,577 ns`,
+`+63 ns`), yet `E` shows `sequencer_wait` `p90` rising from
+**`2.36 µs → 11.82 µs` (`5.00×`)** and `p99` from **`21.47 µs → 50.61 µs`
+(`2.36×`)**. Because `L`, `W`, and `P` all change between `B` and `E`, this
+increase cannot be attributed to `P=6` alone without a controlled experiment
+holding `L` and `W` fixed.
 
 ## 3. `full_attr` Substage Breakdown (Inflated by Nested Clocks)
 
@@ -229,26 +245,27 @@ timer floor:
    (`E`) — untimed remainder inside `admit_single_with_credit_inner` (above its
    `~3.8 µs` baseline).
 
-## Recommendation: Where to Cut First
+## Recommendation: Next Investigation Order
 
-1. **Primary cut — non-sequencer Tokio producer CPU (`~25 µs/op`, 9.7 cores),
-   not splitting `write_lock` yet.**
-   - `frame_job.finish()` alone (`~4.7–5.2 µs` incl. one timer pair, ~`4.3–4.7 µs`
-     net) is **~3× larger** than the entire `write_lock` critical section
-     (`~1.2–1.4 µs` net). Together with `SkipList` insert, `InlineOrDetach`,
-     `mvcc` publish, and Tokio scheduling, the 12 Tokio workers are the primary
-     throughput wall at `~372–382k TPS`.
-   - Keep `P=4` on multi-lane (`P=6` raises `sequencer_wait` `p90` `5×` for
-     negligible mean TPS gain).
-2. **Secondary cut — tail spikes inside `write_lock` (when scaling past
-   `~500k TPS`).**
-   - Target `admit_coordinator_enter_and_alloc_lock` (`p99 = 2.9–9.6 µs`) and
-     `admit_state_drop` (`p99 = 3.1–3.7 µs`) before considering full
-     `write_lock` sharding.
-3. **Instrumentation hygiene.**
-   - Do not use nested `CLOCK_THREAD_CPUTIME_ID` timers to estimate real hold
-     times (`6.23×–6.78×` inflation). Prefer `outer_only` for ceiling checks and
-     single-substage or monotonic-only probes for inner attribution.
+Defer splitting `write_lock` for now and focus on where CPU time actually sits,
+using single-stage low-overhead timing paired with frame-pointer `perf` call
+stacks (no production algorithm changes in the next attribution PR):
+
+| Priority | Target |
+| --- | --- |
+| **P0** | `frame_job.finish()` internal CPU attribution (`4.76–5.20 µs` incl. one timer pair, outside `write_lock` on multi-lane) |
+| **P0** | `SkipList` insertion and MemTable publication |
+| **P1** | `InlineOrDetach`, future polling, and waker overhead |
+| **P1** | Cross-lane MVCC publication |
+| **P2** | Sequencer-internal lock contention (`admit_coordinator_enter_and_alloc_lock` `p99 = 2.93–9.60 µs`, `admit_state_drop` `p99 = 3.09–3.75 µs`) |
+
+### Instrumentation Hygiene
+
+- Do not use nested `CLOCK_THREAD_CPUTIME_ID` timers to estimate real hold
+  times (`6.23×–6.78×` inflation). Prefer `outer_only` for relative hold-time
+  checks and single-substage or monotonic-only probes plus frame-pointer `perf`
+  for inner attribution.
+- Any isolated `P=4` vs `P=6` comparison must hold `L` and `W` fixed.
 
 ## Artifacts in This Directory
 
