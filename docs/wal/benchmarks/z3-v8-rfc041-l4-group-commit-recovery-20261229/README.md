@@ -3,7 +3,7 @@
 **Verdict: Restoring `L4` group-commit batching to `L2` parity (`ops/sync 10.55 → 19.86`, `fsync/1k 94.78 → 50.34`, `frontier_writes 67,933 → 36,222`) recovers only `+1.63%` TPS over baseline `L4` (`B`) — roughly one-quarter of the `−6.27%` `L4`-vs-`L2` gap (`A` vs `B`). The best coalesced `L4` arm (`D`: `L4_T20_W200`) still trails `L2` (`A`) by `−4.74%` TPS (`0/4` wins), `+12.24%` CPU/op, and `+5.67%` P99 latency, with `wal_io_worker` CPU barely dropping (`268.40% → 261.93%`, still `+88.25 pp` above `L2`'s `173.68%`) and rate-over-rate device write amplification still `+562.3 B/op` higher (`4,249.9` vs `3,687.6 B/op`). Group-commit batch dilution alone does not explain the `L4` scaling gap under this configuration.**
 
 This experiment also fixes both telemetry issues disclosed in PR #954:
-- **Steady-window sampling alignment**: `sample_dt_s` is captured strictly inside the `2.0 s` steady window (`t_start + 0.65 s` once all workers are live, spanning `1.00 s` nominal; actual `1.0131–1.0181 s` across all 30 runs), and `agg_bytes_per_op` uses rate-over-rate `(agg_mib_s × 1024²) / tps`.
+- **Steady-window sampling alignment**: `sample_dt_s` is estimated to lie within the `2.0 s` steady window (anchored by process spawn elapsed time `>= 0.65 s` and live worker thread counts, not synchronized to an explicit measurement-start signal from `write-perf`; spanning `1.00 s` nominal, actual `1.0131–1.0181 s` across all 30 runs), and `agg_bytes_per_op` uses rate-over-rate `(agg_mib_s × 1024²) / tps`.
 - **Tokio worker CPU tracking**: `tokio-rt-worker` / `tokio-runtime-w` threads are now captured (`816.27%–849.90%` across Release runs; `write-perf` spawns 12 Tokio worker threads: 10 benchmark + 2 engine/PITR).
 
 ## Experimental Setup & Verification Metadata
