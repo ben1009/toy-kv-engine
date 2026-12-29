@@ -3696,7 +3696,15 @@ impl LsmMvccInner {
                 self.poison_commit_ts(commit_ts);
                 return Err(error);
             }
+            #[cfg(feature = "bench")]
+            let publish_ts_probe = memtable
+                .write_profile()
+                .begin_stage_probe_async(crate::mem_table::ProducerStageProbe::MvccPublishCommitTs);
             let publish_result = self.publish_commit_ts_async(commit_ts).await;
+            #[cfg(feature = "bench")]
+            if let Some(token) = publish_ts_probe {
+                memtable.write_profile().finish_stage_probe_async(token);
+            }
             cancel_guard.active = false;
             publish_result?;
 
