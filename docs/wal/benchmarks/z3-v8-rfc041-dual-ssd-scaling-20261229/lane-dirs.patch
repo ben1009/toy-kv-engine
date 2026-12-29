@@ -1,0 +1,54 @@
+diff --git a/kv-engine/src/bin/write-perf.rs b/kv-engine/src/bin/write-perf.rs
+index 8ce5170b12f3e23179fcdf3b97dc060776d4ca63..7c983ed4956f49a1921861e6f0f301f5c300908c 100644
+--- a/kv-engine/src/bin/write-perf.rs
++++ b/kv-engine/src/bin/write-perf.rs
+@@ -799,6 +799,9 @@ mod cli_args {
+         /// lanes).
+         #[arg(long, requires = "pitr")]
+         pub(super) pitr_max_unarchived_bytes: Option<u64>,
++        /// Comma-separated per-lane directories for multi-lane V8 WAL placement.
++        #[arg(long, value_delimiter = ',', requires = "pitr")]
++        pub(super) wal_v8_lane_dirs: Vec<PathBuf>,
+         /// Run `wal_async_point` in fixed-window timed steady-state mode using `--warmup-secs` and
+         /// `--measurement-secs`, separating in-window ops from post-deadline drain.
+         #[arg(long)]
+@@ -901,6 +904,7 @@ struct HarnessConfig {
+     pitr_format: Option<PitrFormatArg>,
+     pitr_max_segment_bytes: Option<u64>,
+     pitr_max_unarchived_bytes: Option<u64>,
++    wal_v8_lane_dirs: Vec<PathBuf>,
+     timed_steady: bool,
+     clients: usize,
+     warmup_secs: u64,
+@@ -1038,6 +1042,7 @@ impl HarnessConfig {
+             pitr_format: args.pitr_format,
+             pitr_max_segment_bytes: args.pitr_max_segment_bytes,
+             pitr_max_unarchived_bytes: args.pitr_max_unarchived_bytes,
++            wal_v8_lane_dirs: args.wal_v8_lane_dirs,
+             timed_steady: args.timed_steady,
+             clients: args.clients.unwrap_or(clients),
+             warmup_secs: args.warmup_secs.unwrap_or(warmup_secs),
+@@ -1130,6 +1135,7 @@ impl HarnessConfig {
+             block_cache_capacity: self.cache_capacity,
+             enable_cache_backfill: true,
+             prefix_bloom: PrefixBloomOptions::default(),
++            wal_v8_lane_dirs: self.wal_v8_lane_dirs.clone(),
+             ..Default::default()
+         }
+     }
+@@ -16475,6 +16481,7 @@ mod tests {
+             wal_io_mode: WalIoModeArg::Leader,
+             wal_io_mode_explicit: false,
+             expected_v8_data_backend: None,
++            wal_v8_lane_dirs: Vec::new(),
+             wal_sync_diagnostics: false,
+             wal_durability_cycle_trace: false,
+             wal_durability_cycle_client_sample_every: 16,
+@@ -19431,6 +19438,7 @@ mod tests {
+             wal_io_mode: WalIoModeArg::Leader,
+             wal_io_mode_explicit: false,
+             expected_v8_data_backend: None,
++            wal_v8_lane_dirs: Vec::new(),
+             wal_sync_diagnostics: false,
+             wal_durability_cycle_trace: false,
+             wal_durability_cycle_client_sample_every: 16,
