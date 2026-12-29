@@ -1,7 +1,7 @@
 # RFC 041 Z3 Paired A/B: PR #952 Per-Lane WAL Admission (`L=2/4 × T=10/12`, 2026-12-29)
 
 **Verdict: Per-lane WAL admission (PR #952, `c01a1549` vs PR #950 `c6a628ef`) delivers modest positive Release TPS gains across all 4 cells (`+0.53%` to `+2.44%`, strongest at `T=12`: `+2.44%` on `l2_t12` and `+1.97%` on `l4_t12`, both `4/4` pairs) and lowers `process_cpu_us_per_op` across all 4 cells (`−0.17%` to `−1.31%`).**
-Wait attribution confirms contention shifts from `sequencer_wait` (wall p99 cut from `21.0–31.1 µs` to `0.76–0.94 µs`) to `lane_admission_wait` (`1.06–1.22 µs` mean, `17.2–21.0 µs` p99). `L4` still trails `L2` (`385.7k` vs `407.3k` at `T=10`; `371.4k` vs `397.3k` at `T=12`) because single-NVMe utilization is already `96.6%–96.9%` (`1.60–1.66 GiB/s`, QD `3.7–4.0`) and `wal_io_worker` CPU is `+55%–58%` higher (`~270%` vs `~173%`).
+Wait attribution confirms contention shifts from `sequencer_wait` (wall p99 cut from `21.0–31.1 µs` to `0.76–0.94 µs`) to `lane_admission_wait` (`1.06–1.22 µs` mean, `17.2–21.0 µs` p99). `L4` still trails `L2` (`385.7k` vs `407.3k` at `T=10`; `371.4k` vs `397.3k` at `T=12`): diagnostic runs show group-commit batching roughly halved (`ops/sync` `20.11 → 11.41` at `T=10`, `21.62 → 10.78` at `T=12`), increasing syncs/1k ops (`+76.3%` / `+100.5%`), device `bytes/op` (`+22.4%` / `+25.4%`), and `wal_io_worker` CPU (`+54.4%` / `+57.6%`). Single-SSD saturation remains a hypothesis (`96.6%–96.9%` util alone does not establish an NVMe throughput ceiling) to be isolated in a dual-SSD experiment.
 
 ## Experimental Setup & Verification Metadata
 
@@ -32,11 +32,23 @@ All values below are arithmetic means across the 4 paired rounds per cell from [
 
 - **Throughput & CPU**: Arm B wins `3/4` pairs at `T=10` (`+0.53%` / `+0.55%`) and `4/4` pairs at `T=12` (`+2.44%` / `+1.97%`), while reducing `process_cpu_us_per_op` in every cell (`−0.17%` to `−1.31%`; `B>A` CPU counts: `2/4`, `2/4`, `1/4`, `0/4`).
 - **Tail latency**: P99 stays within `−0.11%` to `+3.13%`. P99.9 improves on `l2_t12` (`−5.93%`, `1/4` higher) and rises on `l2_t10` (`+7.10%`, `3/4`), `l4_t10` (`+7.82%`, `4/4`), and `l4_t12` (`+12.94%`, `3/4`).
-- **`L4` vs `L2` scaling**: Even after PR #952, `l4_t10` (`385,748.3` TPS) remains `5.3%` below `l2_t10` (`407,280.8` TPS), and `l4_t12` (`371,354.9` TPS) remains `6.5%` below `l2_t12` (`397,292.3` TPS). Single-NVMe utilization is `96.59%–96.93%` on `L4` (`QD 3.71–3.96`, `1,601–1,658 MiB/s`) vs `90.42%–92.62%` on `L2` (`QD 2.49–2.80`, `1,366–1,430 MiB/s`), while `wal_io_worker` CPU rises by `+55%–58%` (`~173% → ~270%–273%`).
+- **`L4` vs `L2` batching & device comparison (Arm B)**: Even after PR #952, `l4_t10` (`385,748.3` TPS) remains `5.29%` below `l2_t10` (`407,280.8` TPS), and `l4_t12` (`371,354.9` TPS) remains `6.53%` below `l2_t12` (`397,292.3` TPS). Adding lanes halves requests per lane and cuts group-commit efficiency nearly in half:
+
+| Metric (Arm B, PR #952) | `l2_t10` | `l4_t10` | Δ (`L4` vs `L2`) | `l2_t12` | `l4_t12` | Δ (`L4` vs `L2`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Release TPS (mean) | 407,280.8 | 385,748.3 | −5.29% | 397,292.3 | 371,354.9 | −6.53% |
+| `ops_per_sync` (diag) | 20.11 | 11.41 | −43.26% | 21.62 | 10.78 | −50.14% |
+| `fsync_per_1k_ops` (diag) | 49.72 | 87.64 | +76.28% | 46.25 | 92.74 | +100.50% |
+| `frontier_writes` (diag) | 37,951 | 64,584 | +70.18% | 33,884 | 65,028 | +91.91% |
+| Device `bytes/op` (Release mean) | 3,682.3 | 4,507.1 | +22.40% | 3,605.6 | 4,521.8 | +25.41% |
+| `wal_io_worker` CPU (Release mean) | 174.22% | 268.90% | +54.35% | 173.27% | 273.06% | +57.59% |
+| NVMe util (Release mean) | 92.62% | 96.59% | +3.97 pp | 90.42% | 96.92% | +6.51 pp |
+
+  *Attribution note:* `96.59%–96.92%` NVMe utilization alone does not prove the device hit its throughput ceiling. Both single-SSD saturation and higher per-op sync/`FRONTIER`/worker overhead from smaller group-commit batches remain plausible contributors; a dual-SSD `L2/L4 × 1/2 SSD` experiment is needed to separate them.
 
 ## Diagnostic Wait Attribution (8 Runs, `dropped = 0`)
 
-Values in nanoseconds from [waits.csv](waits.csv) (`--wal-cpu-attribution-sample-every 256`). Arm A does not emit `lane_admission_wait`, so its combined wait equals `sequencer_wait`.
+Values in nanoseconds from [waits.csv](waits.csv) (`--wal-cpu-attribution-sample-every 256`), reproduced by [analyze_waits.py](analyze_waits.py) from the extracted off-repo archive (`python3 analyze_waits.py <archive-root>`). Arm A does not emit `lane_admission_wait`, so its combined wait equals `sequencer_wait`. For Arm B, `combined` mean and p99 are computed by summing `lane_admission_wait + sequencer_wait` **per completed producer sample** first and then taking the arithmetic mean and nearest-rank 99th percentile (`sorted_vals[ceil(0.99 * N) - 1]`), rather than adding separate p99s.
 
 | Cell | Arm | Completed Samples | `lane` Wall (mean / p99) | `sequencer` Wall (mean / p99) | Combined Wall (mean / p99) | Combined CPU (mean / p99) |
 | --- | :---: | ---: | ---: | ---: | ---: | ---: |
@@ -60,4 +72,4 @@ Values in nanoseconds from [waits.csv](waits.csv) (`--wal-cpu-attribution-sample
 - Single NVMe (`/dev/nvme1n1`, `ext4 rw,noatime`) on one Z3 host; multi-SSD scaling is not tested here.
 - `2 s` steady-state window per run with no warmup.
 - Diagnostic runs (`--features bench`) are excluded from Release performance tables and used solely for `lane_admission_wait` / `sequencer_wait` attribution.
-- Archived artifacts in this directory: [builds.json](builds.json), [host-metadata.json](host-metadata.json), [plan.json](plan.json), [remote-exit.json](remote-exit.json), [run_pr952_ab_z3.py](run_pr952_ab_z3.py), [runs.csv](runs.csv), [summary.json](summary.json), [sweep_summary.json](sweep_summary.json), and [waits.csv](waits.csv).
+- Archived artifacts in this directory: [analyze_waits.py](analyze_waits.py), [builds.json](builds.json), [host-metadata.json](host-metadata.json), [plan.json](plan.json), [remote-exit.json](remote-exit.json), [run_pr952_ab_z3.py](run_pr952_ab_z3.py), [runs.csv](runs.csv), [summary.json](summary.json), [sweep_summary.json](sweep_summary.json), and [waits.csv](waits.csv).
