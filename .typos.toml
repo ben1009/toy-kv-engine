@@ -35,4 +35,6 @@ extend-exclude = [
     "docs/wal/benchmarks/z3-v8-rfc041-single-stage-attribution-20261229/run_stage_attr_z3.py",
     # Verbatim archived benchmark runner (thr_before/thr_after identifiers).
     "docs/wal/benchmarks/z3-v8-rfc041-dual-ssd-scaling-20261229/run_dualssd_scaling_z3.py",
+    # Verbatim archived benchmark patch (pendings identifier).
+    "docs/wal/benchmarks/z3-v8-rfc041-l4-shared-worker-waitfix-20261230/shared-worker-waitfix.patch",
 ]
