@@ -83,6 +83,11 @@ SSD** **does not scale** and regresses below `L=2` at `P=4`:
 5. **NVMe utilization vs saturation**: `SSD Util` (`io_ms / dt_ms`) near
    `96.7%–97.4%` measures device busy time (≥1 in-flight I/O), not necessarily
    physical NVMe bandwidth saturation.
+6. **Frozen runner exception cleanup limitation**: `run_l4_scaling_z3.py` is kept
+   frozen as exact provenance for the 68 completed runs (all succeeded with
+   `rc=0`). Note that on a `perf record` timeout or `diskstats` exception,
+   `run_cmd_with_rusage` would not terminate/reap the child processes; future
+   runner copies will wrap both subprocesses in exception-safe cleanup.
 
 ## Experiment Arms
 
@@ -205,7 +210,7 @@ Full symbol tables and raw (shallow) caller entries are in
 | `LsmMvccInner::publish_commit_ts_async` | 1.80% | 1.88% | 1.40% |
 | `std::sys::sync::mutex::futex::Mutex::lock_contended` | 1.80% | 1.45% | 1.31% |
 | `WalV8FrameJob::finish` | 1.41% | 1.13% | 1.37% |
-| `flush_durable_batch` (`wal-io-worker`) | — | 0.97% | 1.35% |
+| `flush_durable_batch` (`wal-io-worker`) | 0.72% | 0.97% | 1.35% |
 
 ## Key Conclusions & Next Steps
 
