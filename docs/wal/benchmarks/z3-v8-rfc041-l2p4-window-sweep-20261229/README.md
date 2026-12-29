@@ -37,10 +37,13 @@ credit-queue tail latency (`P99` drops `−13.4%` at `C1024` and `−32.8%` at
        `4/4` wins)** while TPS changes only **`+0.56%`** (`383.5k → 385.7k`).
      - `C2048`: `W=512 → 2048` cuts P99 **`9.977 → 6.703 ms` (`−32.81%`,
        `4/4` wins)** while TPS rises only **`+1.72%`** (`377.8k → 384.3k`).
-   - Even with **`v8_credit_grant_batches = 0`** (`C512` `W=1024/2048` and
-     `C1024` `W=2048`), Release throughput remains capped at
-     **`379.6k–386.1k TPS`**. **Credit exhaustion is NOT the `~386k TPS`
-     ceiling.**
+   - In the `diag` runs where `v8_credit_grant_batches` drops to **`0`**
+     (`C512` `W=1024/2048` and `C1024` `W=2048`, `349.6k–361.4k TPS` under
+     `--features bench`), credit queuing is eliminated; in the matching
+     uninstrumented `release` cells (which do not report grant counters),
+     throughput still remains capped at **`379.6k–386.1k TPS`**. Inferring
+     zero/near-zero credit queueing in `release` from the matching `diag`
+     regime, **credit exhaustion is NOT the `~386k TPS` ceiling.**
 2. **Event-sampled mean inflight stays capped at `~52–62` tickets/lane
    regardless of `W/lane` (`128 → 1024`):**
    - `v8_inflight_occ_mean_per_lane` (an event-sampled mean across ticket
