@@ -1,0 +1,23 @@
+{
+  "release": {
+    "sha": "93decd6c275e81946805a2d60d34b290f2684d40",
+    "path": "/home/tester/bench-work/bins/write-perf-release-93decd6c",
+    "sha256": "12969cdb68f5716e0d85cd9703127d394ce7ad41c566d4a21840df96c93a4a3a",
+    "build_secs": 0.1,
+    "feature_args": [
+      "--no-default-features"
+    ],
+    "source_patch_sha256": null
+  },
+  "bench": {
+    "sha": "93decd6c275e81946805a2d60d34b290f2684d40",
+    "path": "/home/tester/bench-work/bins/write-perf-bench-93decd6c",
+    "sha256": "ac8f01268817e0e07651a04d75b39322ac1308fbc73c428b4257ccbc1cca003d",
+    "build_secs": 0.09,
+    "feature_args": [
+      "--features",
+      "bench"
+    ],
+    "source_patch_sha256": null
+  }
+}
