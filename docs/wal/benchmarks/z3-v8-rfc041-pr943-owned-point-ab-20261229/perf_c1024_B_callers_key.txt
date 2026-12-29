@@ -1,0 +1,413 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 17K of event 'cpu-clock:u'
+# Event count (approx.): 17566699626
+#
+# Overhead  Command          Shared Object                     Symbol                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         
+# ........  ...............  ................................  .................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................
+#
+     5.97%  tokio-rt-worker  write-perf-B-release_fp-c3cbba93  [.] _blake3_compress_in_place_avx512
+# Extracted caller blocks (first 40 lines each) for key symbols from perf-process-self.txt.
+
+     5.97%  tokio-rt-worker  write-perf-B-release_fp-c3cbba93  [.] _blake3_compress_in_place_avx512
+            |
+            ---_blake3_compress_in_place_avx512
+               |          
+               |--4.20%--is_empty<u8> (inlined)
+               |          update_with_join<blake3::join::SerialJoin> (inlined)
+               |          <blake3::Hasher>::update
+               |          update (inlined)
+               |          {closure#0}<kv_engine::wal::v8::parallel::WalV8ParallelAdmissionGuard, kv_engine::wal::v8::leader::WalV8PreflightReservation> (inlined)
+               |          <kv_engine::pitr::CanonicalWalEntryStream>::encode_into_with_observer::<<kv_engine::wal::v8::prepare::AdmittedWalV8Batch<kv_engine::wal::v8::parallel::WalV8ParallelAdmissionGuard, kv_engine::wal::v8::leader::WalV8PreflightReservation>>::encode::{closure#0}>
+               |          branch<(usize, u32), anyhow::Error> (inlined)
+               |          <kv_engine::wal::v8::prepare::AdmittedWalV8Batch<kv_engine::wal::v8::parallel::WalV8ParallelAdmissionGuard, kv_engine::wal::v8::leader::WalV8PreflightReservation>>::encode
+               |          finish_with_point_direct_frame_and_phases (inlined)
+               |          finish_with_point_direct_frame (inlined)
+               |          <kv_engine::wal::v8::leader::WalV8FrameJob>::finish
+               |          {async_fn#0}<kv_engine::mvcc::{impl#8}::write_v8_multi_lane_point_async::{async_fn#0}::{closure_env#0}> (inlined)
+               |          {async_fn#0} (inlined)
+               |          {async_fn#0} (inlined)
+               |          {async_block#0} (inlined)
+               |          <kv_engine::future_ext::InlineOrDetach<<kv_engine::lsm_storage::KvEngine>::put_async::{closure#0}::{closure#0}> as core::future::future::Future>::poll
+               |          <kv_engine::lsm_storage::KvEngine>::put_async::{closure#0}
+               |          write_perf::run_wal_async_point::{closure#0}::{closure#0}
+               |          {closure#0}<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::current_thread::Handle, alloc::alloc::Global>> (inlined)
+               |          with_mut<tokio::runtime::task::core::Stage<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}>, core::task::poll::Poll<core::result::Result<write_perf::run_wal_async_point::TimedPointTaskResult, anyhow::Error>>, tokio::runtime::task::core::{impl#6}::poll::{closure_env#0}<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::current_thread::Handle, alloc::alloc::Global>>> (inlined)
+               |          <tokio::runtime::task::core::Core<write_perf::run_wal_async_point::{closure#0}::{closure#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle>>>::poll
+               |          new<core::task::poll::Poll<core::result::Result<write_perf::run_wal_async_point::TimedPointTaskResult, anyhow::Error>>> (inlined)
+               |          do_call<core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future::{closure_env#0}<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>>>, core::task::poll::Poll<core::result::Result<write_perf::run_wal_async_point::TimedPointTaskResult, anyhow::Error>>> (inlined)
+               |          catch_unwind<core::task::poll::Poll<core::result::Result<write_perf::run_wal_async_point::TimedPointTaskResult, anyhow::Error>>, core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future::{closure_env#0}<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>>>> (inlined)
+               |          catch_unwind<core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future::{closure_env#0}<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>>>, core::task::poll::Poll<core::result::Result<write_perf::run_wal_async_point::TimedPointTaskResult, anyhow::Error>>> (inlined)
+               |          poll_future<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>> (inlined)
+               |          poll_inner<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>> (inlined)
+               |          <tokio::runtime::task::harness::Harness<write_perf::run_wal_async_point::{closure#0}::{closure#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle>>>::poll
+               |          |          
+               |          |--3.19%--poll (inlined)
+               |          |          run<alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>> (inlined)
+               |          |          {closure#0} (inlined)
+               |          |          with_budget<core::result::Result<alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core, alloc::alloc::Global>, ()>, tokio::runtime::scheduler::multi_thread::worker::{impl#1}::run_task::{closure_env#0}> (inlined)
+               |          |          budget<core::result::Result<alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core, alloc::alloc::Global>, ()>, tokio::runtime::scheduler::multi_thread::worker::{impl#1}::run_task::{closure_env#0}> (inlined)
+               |          |          <tokio::runtime::scheduler::multi_thread::worker::Context>::run_task
+               |          |          branch<alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core, alloc::alloc::Global>, ()> (inlined)
+
+     5.44%  tokio-rt-worker  write-perf-B-release_fp-c3cbba93  [.] <kv_engine::future_ext::InlineOrDetach<<kv_engine::lsm_storage::KvEngine>::put_async::{closure#0}::{closure#0}> as core::future::future::Future>::poll
+            |          
+            |--1.27%--{async_block#0} (inlined)
+            |          <kv_engine::future_ext::InlineOrDetach<<kv_engine::lsm_storage::KvEngine>::put_async::{closure#0}::{closure#0}> as core::future::future::Future>::poll
+            |          <kv_engine::lsm_storage::KvEngine>::put_async::{closure#0}
+            |          write_perf::run_wal_async_point::{closure#0}::{closure#0}
+            |          {closure#0}<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::current_thread::Handle, alloc::alloc::Global>> (inlined)
+            |          with_mut<tokio::runtime::task::core::Stage<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}>, core::task::poll::Poll<core::result::Result<write_perf::run_wal_async_point::TimedPointTaskResult, anyhow::Error>>, tokio::runtime::task::core::{impl#6}::poll::{closure_env#0}<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::current_thread::Handle, alloc::alloc::Global>>> (inlined)
+            |          <tokio::runtime::task::core::Core<write_perf::run_wal_async_point::{closure#0}::{closure#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle>>>::poll
+            |          new<core::task::poll::Poll<core::result::Result<write_perf::run_wal_async_point::TimedPointTaskResult, anyhow::Error>>> (inlined)
+            |          do_call<core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future::{closure_env#0}<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>>>, core::task::poll::Poll<core::result::Result<write_perf::run_wal_async_point::TimedPointTaskResult, anyhow::Error>>> (inlined)
+            |          catch_unwind<core::task::poll::Poll<core::result::Result<write_perf::run_wal_async_point::TimedPointTaskResult, anyhow::Error>>, core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future::{closure_env#0}<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>>>> (inlined)
+            |          catch_unwind<core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future::{closure_env#0}<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>>>, core::task::poll::Poll<core::result::Result<write_perf::run_wal_async_point::TimedPointTaskResult, anyhow::Error>>> (inlined)
+            |          poll_future<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>> (inlined)
+            |          poll_inner<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>> (inlined)
+            |          <tokio::runtime::task::harness::Harness<write_perf::run_wal_async_point::{closure#0}::{closure#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle>>>::poll
+            |          |          
+            |           --1.00%--new (inlined)
+            |                     try_borrow_mut<core::option::Option<alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core, alloc::alloc::Global>>> (inlined)
+            |                     borrow_mut<core::option::Option<alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core, alloc::alloc::Global>>> (inlined)
+            |                     {closure#0} (inlined)
+            |                     with_budget<core::result::Result<alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core, alloc::alloc::Global>, ()>, tokio::runtime::scheduler::multi_thread::worker::{impl#1}::run_task::{closure_env#0}> (inlined)
+            |                     budget<core::result::Result<alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core, alloc::alloc::Global>, ()>, tokio::runtime::scheduler::multi_thread::worker::{impl#1}::run_task::{closure_env#0}> (inlined)
+            |                     <tokio::runtime::scheduler::multi_thread::worker::Context>::run_task
+            |                     branch<alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core, alloc::alloc::Global>, ()> (inlined)
+            |                     <tokio::runtime::scheduler::multi_thread::worker::Context>::run
+            |                     is_ok<alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core, alloc::alloc::Global>, ()> (inlined)
+            |                     is_err<alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core, alloc::alloc::Global>, ()> (inlined)
+            |                     {closure#0} (inlined)
+            |                     <tokio::runtime::context::scoped::Scoped<tokio::runtime::scheduler::Context>>::set::<tokio::runtime::scheduler::multi_thread::worker::run::{closure#0}::{closure#0}, ()>
+            |                     {closure#0} (inlined)
+            |                     tokio::runtime::context::runtime::enter_runtime::<tokio::runtime::scheduler::multi_thread::worker::run::{closure#0}, ()>
+            |                     atomic_sub<usize, usize> (inlined)
+            |                     fetch_sub (inlined)
+            |                     drop<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global> (inlined)
+            |                     drop_glue<alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>> (inlined)
+            |                     drop_glue<tokio::runtime::scheduler::Handle> (inlined)
+            |                     tokio::runtime::scheduler::multi_thread::worker::run
+            |                     <tokio::runtime::blocking::task::BlockingTask<<tokio::runtime::scheduler::multi_thread::worker::Launch>::launch::{closure#0}> as core::future::future::Future>::poll
+            |                     {closure#0}<tokio::runtime::blocking::task::BlockingTask<tokio::runtime::scheduler::multi_thread::worker::{impl#0}::launch::{closure_env#0}>, tokio::runtime::blocking::schedule::BlockingSchedule> (inlined)
+
+     5.38%  tokio-rt-worker  write-perf-B-release_fp-c3cbba93  [.] <parking_lot::raw_mutex::RawMutex>::lock_slow
+            |          
+            |--2.42%--atomic_load<u8, false> (inlined)
+            |          load (inlined)
+            |          <parking_lot::raw_mutex::RawMutex>::lock_slow
+            |          |          
+            |          |--1.92%--lock (inlined)
+            |          |          |          
+            |          |          |--0.94%--lock<parking_lot::raw_mutex::RawMutex, kv_engine::mvcc::PublicationState> (inlined)
+            |          |          |          <kv_engine::mvcc::LsmMvccInner>::publish_commit_ts_async::{closure#0}
+            |          |          |          {async_fn#0}<kv_engine::mvcc::{impl#8}::write_v8_multi_lane_point_async::{async_fn#0}::{closure_env#0}> (inlined)
+            |          |          |          {async_fn#0} (inlined)
+            |          |          |          {async_fn#0} (inlined)
+            |          |          |          {async_block#0} (inlined)
+            |          |          |          <kv_engine::future_ext::InlineOrDetach<<kv_engine::lsm_storage::KvEngine>::put_async::{closure#0}::{closure#0}> as core::future::future::Future>::poll
+            |          |          |          <kv_engine::lsm_storage::KvEngine>::put_async::{closure#0}
+            |          |          |          write_perf::run_wal_async_point::{closure#0}::{closure#0}
+            |          |          |          {closure#0}<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::current_thread::Handle, alloc::alloc::Global>> (inlined)
+            |          |          |          with_mut<tokio::runtime::task::core::Stage<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}>, core::task::poll::Poll<core::result::Result<write_perf::run_wal_async_point::TimedPointTaskResult, anyhow::Error>>, tokio::runtime::task::core::{impl#6}::poll::{closure_env#0}<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::current_thread::Handle, alloc::alloc::Global>>> (inlined)
+            |          |          |          <tokio::runtime::task::core::Core<write_perf::run_wal_async_point::{closure#0}::{closure#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle>>>::poll
+            |          |          |          new<core::task::poll::Poll<core::result::Result<write_perf::run_wal_async_point::TimedPointTaskResult, anyhow::Error>>> (inlined)
+            |          |          |          do_call<core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future::{closure_env#0}<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>>>, core::task::poll::Poll<core::result::Result<write_perf::run_wal_async_point::TimedPointTaskResult, anyhow::Error>>> (inlined)
+            |          |          |          catch_unwind<core::task::poll::Poll<core::result::Result<write_perf::run_wal_async_point::TimedPointTaskResult, anyhow::Error>>, core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future::{closure_env#0}<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>>>> (inlined)
+            |          |          |          catch_unwind<core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future::{closure_env#0}<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>>>, core::task::poll::Poll<core::result::Result<write_perf::run_wal_async_point::TimedPointTaskResult, anyhow::Error>>> (inlined)
+            |          |          |          poll_future<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>> (inlined)
+            |          |          |          poll_inner<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>> (inlined)
+            |          |          |          <tokio::runtime::task::harness::Harness<write_perf::run_wal_async_point::{closure#0}::{closure#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle>>>::poll
+            |          |          |          |          
+            |          |          |           --0.91%--new (inlined)
+            |          |          |                     try_borrow_mut<core::option::Option<alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core, alloc::alloc::Global>>> (inlined)
+            |          |          |                     borrow_mut<core::option::Option<alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core, alloc::alloc::Global>>> (inlined)
+            |          |          |                     {closure#0} (inlined)
+            |          |          |                     with_budget<core::result::Result<alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core, alloc::alloc::Global>, ()>, tokio::runtime::scheduler::multi_thread::worker::{impl#1}::run_task::{closure_env#0}> (inlined)
+            |          |          |                     budget<core::result::Result<alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core, alloc::alloc::Global>, ()>, tokio::runtime::scheduler::multi_thread::worker::{impl#1}::run_task::{closure_env#0}> (inlined)
+            |          |          |                     <tokio::runtime::scheduler::multi_thread::worker::Context>::run_task
+            |          |          |                     branch<alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core, alloc::alloc::Global>, ()> (inlined)
+            |          |          |                     <tokio::runtime::scheduler::multi_thread::worker::Context>::run
+            |          |          |                     is_ok<alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core, alloc::alloc::Global>, ()> (inlined)
+            |          |          |                     is_err<alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core, alloc::alloc::Global>, ()> (inlined)
+            |          |          |                     {closure#0} (inlined)
+
+     5.22%  tokio-rt-worker  write-perf-B-release_fp-c3cbba93  [.] <crossbeam_skiplist::base::SkipList<bytes::bytes::Bytes, bytes::bytes::Bytes>>::search_position::<bytes::bytes::Bytes>
+            |          
+            |--3.35%--decompose_tag<crossbeam_skiplist::base::Node<bytes::bytes::Bytes, bytes::bytes::Bytes>> (inlined)
+            |          tag<crossbeam_skiplist::base::Node<bytes::bytes::Bytes, bytes::bytes::Bytes>> (inlined)
+            |          <crossbeam_skiplist::base::SkipList<bytes::bytes::Bytes, bytes::bytes::Bytes>>::search_position::<bytes::bytes::Bytes>
+            |          <crossbeam_skiplist::base::SkipList<bytes::bytes::Bytes, bytes::bytes::Bytes>>::insert_internal::<<crossbeam_skiplist::base::SkipList<bytes::bytes::Bytes, bytes::bytes::Bytes>>::insert::{closure#0}, <crossbeam_skiplist::base::SkipList<bytes::bytes::Bytes, bytes::bytes::Bytes>>::insert::{closure#1}>
+            |          runtime (inlined)
+            |          is_null<crossbeam_epoch::internal::Local> (inlined)
+            |          as_ref<crossbeam_epoch::internal::Local> (inlined)
+            |          drop (inlined)
+            |          drop_glue<crossbeam_epoch::guard::Guard> (inlined)
+            |          <crossbeam_skiplist::map::SkipMap<bytes::bytes::Bytes, bytes::bytes::Bytes>>::insert
+            |          {closure#0}<[(bytes::bytes::Bytes, bytes::bytes::Bytes); 1]> (inlined)
+            |          try_with<core::cell::RefCell<alloc::vec::Vec<u8, alloc::alloc::Global>>, kv_engine::mem_table::{impl#4}::publish_raw_batch_owned::{closure_env#0}<[(bytes::bytes::Bytes, bytes::bytes::Bytes); 1]>, ()> (inlined)
+            |          <std::thread::local::LocalKey<core::cell::RefCell<alloc::vec::Vec<u8>>>>::with::<<kv_engine::mem_table::MemTable>::publish_raw_batch_owned<[(bytes::bytes::Bytes, bytes::bytes::Bytes); 1]>::{closure#0}, ()>
+            |          <kv_engine::mem_table::MemTable>::publish_raw_batch_owned::<[(bytes::bytes::Bytes, bytes::bytes::Bytes); 1]>
+            |          {async_fn#0}<kv_engine::mvcc::{impl#8}::write_v8_multi_lane_point_async::{async_fn#0}::{closure_env#0}> (inlined)
+            |          {async_fn#0} (inlined)
+            |          {async_fn#0} (inlined)
+            |          {async_block#0} (inlined)
+            |          <kv_engine::future_ext::InlineOrDetach<<kv_engine::lsm_storage::KvEngine>::put_async::{closure#0}::{closure#0}> as core::future::future::Future>::poll
+            |          <kv_engine::lsm_storage::KvEngine>::put_async::{closure#0}
+            |          write_perf::run_wal_async_point::{closure#0}::{closure#0}
+            |          {closure#0}<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::current_thread::Handle, alloc::alloc::Global>> (inlined)
+            |          with_mut<tokio::runtime::task::core::Stage<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}>, core::task::poll::Poll<core::result::Result<write_perf::run_wal_async_point::TimedPointTaskResult, anyhow::Error>>, tokio::runtime::task::core::{impl#6}::poll::{closure_env#0}<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::current_thread::Handle, alloc::alloc::Global>>> (inlined)
+            |          <tokio::runtime::task::core::Core<write_perf::run_wal_async_point::{closure#0}::{closure#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle>>>::poll
+            |          new<core::task::poll::Poll<core::result::Result<write_perf::run_wal_async_point::TimedPointTaskResult, anyhow::Error>>> (inlined)
+            |          do_call<core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future::{closure_env#0}<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>>>, core::task::poll::Poll<core::result::Result<write_perf::run_wal_async_point::TimedPointTaskResult, anyhow::Error>>> (inlined)
+            |          catch_unwind<core::task::poll::Poll<core::result::Result<write_perf::run_wal_async_point::TimedPointTaskResult, anyhow::Error>>, core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future::{closure_env#0}<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>>>> (inlined)
+            |          catch_unwind<core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future::{closure_env#0}<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>>>, core::task::poll::Poll<core::result::Result<write_perf::run_wal_async_point::TimedPointTaskResult, anyhow::Error>>> (inlined)
+            |          poll_future<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>> (inlined)
+            |          poll_inner<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>> (inlined)
+            |          <tokio::runtime::task::harness::Harness<write_perf::run_wal_async_point::{closure#0}::{closure#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle>>>::poll
+            |          new (inlined)
+            |          try_borrow_mut<core::option::Option<alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core, alloc::alloc::Global>>> (inlined)
+            |          borrow_mut<core::option::Option<alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core, alloc::alloc::Global>>> (inlined)
+            |          {closure#0} (inlined)
+            |          with_budget<core::result::Result<alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core, alloc::alloc::Global>, ()>, tokio::runtime::scheduler::multi_thread::worker::{impl#1}::run_task::{closure_env#0}> (inlined)
+            |          budget<core::result::Result<alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core, alloc::alloc::Global>, ()>, tokio::runtime::scheduler::multi_thread::worker::{impl#1}::run_task::{closure_env#0}> (inlined)
+            |          <tokio::runtime::scheduler::multi_thread::worker::Context>::run_task
+
+     3.64%  tokio-rt-worker  libc.so.6                         [.] 0x000000000019838d
+            |
+            ---0x79c08519838d
+               <crossbeam_skiplist::base::SkipList<bytes::bytes::Bytes, bytes::bytes::Bytes>>::insert_internal::<<crossbeam_skiplist::base::SkipList<bytes::bytes::Bytes, bytes::bytes::Bytes>>::insert::{closure#0}, <crossbeam_skiplist::base::SkipList<bytes::bytes::Bytes, bytes::bytes::Bytes>>::insert::{closure#1}>
+               runtime (inlined)
+               is_null<crossbeam_epoch::internal::Local> (inlined)
+               as_ref<crossbeam_epoch::internal::Local> (inlined)
+               drop (inlined)
+               drop_glue<crossbeam_epoch::guard::Guard> (inlined)
+               <crossbeam_skiplist::map::SkipMap<bytes::bytes::Bytes, bytes::bytes::Bytes>>::insert
+               {closure#0}<[(bytes::bytes::Bytes, bytes::bytes::Bytes); 1]> (inlined)
+               try_with<core::cell::RefCell<alloc::vec::Vec<u8, alloc::alloc::Global>>, kv_engine::mem_table::{impl#4}::publish_raw_batch_owned::{closure_env#0}<[(bytes::bytes::Bytes, bytes::bytes::Bytes); 1]>, ()> (inlined)
+               <std::thread::local::LocalKey<core::cell::RefCell<alloc::vec::Vec<u8>>>>::with::<<kv_engine::mem_table::MemTable>::publish_raw_batch_owned<[(bytes::bytes::Bytes, bytes::bytes::Bytes); 1]>::{closure#0}, ()>
+               <kv_engine::mem_table::MemTable>::publish_raw_batch_owned::<[(bytes::bytes::Bytes, bytes::bytes::Bytes); 1]>
+               {async_fn#0}<kv_engine::mvcc::{impl#8}::write_v8_multi_lane_point_async::{async_fn#0}::{closure_env#0}> (inlined)
+               {async_fn#0} (inlined)
+               {async_fn#0} (inlined)
+               {async_block#0} (inlined)
+               <kv_engine::future_ext::InlineOrDetach<<kv_engine::lsm_storage::KvEngine>::put_async::{closure#0}::{closure#0}> as core::future::future::Future>::poll
+               <kv_engine::lsm_storage::KvEngine>::put_async::{closure#0}
+               write_perf::run_wal_async_point::{closure#0}::{closure#0}
+               {closure#0}<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::current_thread::Handle, alloc::alloc::Global>> (inlined)
+               with_mut<tokio::runtime::task::core::Stage<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}>, core::task::poll::Poll<core::result::Result<write_perf::run_wal_async_point::TimedPointTaskResult, anyhow::Error>>, tokio::runtime::task::core::{impl#6}::poll::{closure_env#0}<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::current_thread::Handle, alloc::alloc::Global>>> (inlined)
+               <tokio::runtime::task::core::Core<write_perf::run_wal_async_point::{closure#0}::{closure#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle>>>::poll
+               new<core::task::poll::Poll<core::result::Result<write_perf::run_wal_async_point::TimedPointTaskResult, anyhow::Error>>> (inlined)
+               do_call<core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future::{closure_env#0}<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>>>, core::task::poll::Poll<core::result::Result<write_perf::run_wal_async_point::TimedPointTaskResult, anyhow::Error>>> (inlined)
+               catch_unwind<core::task::poll::Poll<core::result::Result<write_perf::run_wal_async_point::TimedPointTaskResult, anyhow::Error>>, core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future::{closure_env#0}<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>>>> (inlined)
+               catch_unwind<core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future::{closure_env#0}<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>>>, core::task::poll::Poll<core::result::Result<write_perf::run_wal_async_point::TimedPointTaskResult, anyhow::Error>>> (inlined)
+               poll_future<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>> (inlined)
+               poll_inner<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>> (inlined)
+               <tokio::runtime::task::harness::Harness<write_perf::run_wal_async_point::{closure#0}::{closure#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle>>>::poll
+               new (inlined)
+               try_borrow_mut<core::option::Option<alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core, alloc::alloc::Global>>> (inlined)
+               borrow_mut<core::option::Option<alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core, alloc::alloc::Global>>> (inlined)
+               {closure#0} (inlined)
+               with_budget<core::result::Result<alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core, alloc::alloc::Global>, ()>, tokio::runtime::scheduler::multi_thread::worker::{impl#1}::run_task::{closure_env#0}> (inlined)
+               budget<core::result::Result<alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core, alloc::alloc::Global>, ()>, tokio::runtime::scheduler::multi_thread::worker::{impl#1}::run_task::{closure_env#0}> (inlined)
+               <tokio::runtime::scheduler::multi_thread::worker::Context>::run_task
+               branch<alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core, alloc::alloc::Global>, ()> (inlined)
+               <tokio::runtime::scheduler::multi_thread::worker::Context>::run
+
+     2.38%  tokio-rt-worker  write-perf-B-release_fp-c3cbba93  [.] <tokio::sync::notify::NotifiedProject>::poll_notified
+            |          
+            |--0.79%--unlock (inlined)
+            |          drop<tokio::util::linked_list::LinkedList<tokio::sync::notify::Waiter, tokio::sync::notify::Waiter>> (inlined)
+            |          drop_glue<std::sync::poison::mutex::MutexGuard<tokio::util::linked_list::LinkedList<tokio::sync::notify::Waiter, tokio::sync::notify::Waiter>>> (inlined)
+            |          drop<std::sync::poison::mutex::MutexGuard<tokio::util::linked_list::LinkedList<tokio::sync::notify::Waiter, tokio::sync::notify::Waiter>>> (inlined)
+            |          <tokio::sync::notify::NotifiedProject>::poll_notified
+            |          |          
+            |           --0.67%--is_ready<()> (inlined)
+            |                     <tokio::sync::notify::Notified>::enable
+            |                     |          
+            |                      --0.60%--<kv_engine::mvcc::LsmMvccInner>::publish_commit_ts_async::{closure#0}
+            |                                {async_fn#0}<kv_engine::mvcc::{impl#8}::write_v8_multi_lane_point_async::{async_fn#0}::{closure_env#0}> (inlined)
+            |                                {async_fn#0} (inlined)
+            |                                {async_fn#0} (inlined)
+            |                                {async_block#0} (inlined)
+            |                                <kv_engine::future_ext::InlineOrDetach<<kv_engine::lsm_storage::KvEngine>::put_async::{closure#0}::{closure#0}> as core::future::future::Future>::poll
+            |                                <kv_engine::lsm_storage::KvEngine>::put_async::{closure#0}
+            |                                write_perf::run_wal_async_point::{closure#0}::{closure#0}
+            |                                {closure#0}<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::current_thread::Handle, alloc::alloc::Global>> (inlined)
+            |                                with_mut<tokio::runtime::task::core::Stage<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}>, core::task::poll::Poll<core::result::Result<write_perf::run_wal_async_point::TimedPointTaskResult, anyhow::Error>>, tokio::runtime::task::core::{impl#6}::poll::{closure_env#0}<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::current_thread::Handle, alloc::alloc::Global>>> (inlined)
+            |                                <tokio::runtime::task::core::Core<write_perf::run_wal_async_point::{closure#0}::{closure#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle>>>::poll
+            |                                new<core::task::poll::Poll<core::result::Result<write_perf::run_wal_async_point::TimedPointTaskResult, anyhow::Error>>> (inlined)
+            |                                do_call<core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future::{closure_env#0}<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>>>, core::task::poll::Poll<core::result::Result<write_perf::run_wal_async_point::TimedPointTaskResult, anyhow::Error>>> (inlined)
+            |                                catch_unwind<core::task::poll::Poll<core::result::Result<write_perf::run_wal_async_point::TimedPointTaskResult, anyhow::Error>>, core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future::{closure_env#0}<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>>>> (inlined)
+            |                                catch_unwind<core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future::{closure_env#0}<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>>>, core::task::poll::Poll<core::result::Result<write_perf::run_wal_async_point::TimedPointTaskResult, anyhow::Error>>> (inlined)
+            |                                poll_future<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>> (inlined)
+            |                                poll_inner<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>> (inlined)
+            |                                <tokio::runtime::task::harness::Harness<write_perf::run_wal_async_point::{closure#0}::{closure#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle>>>::poll
+            |                                |          
+            |                                 --0.57%--new (inlined)
+            |                                           try_borrow_mut<core::option::Option<alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core, alloc::alloc::Global>>> (inlined)
+            |                                           borrow_mut<core::option::Option<alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core, alloc::alloc::Global>>> (inlined)
+            |                                           {closure#0} (inlined)
+            |                                           with_budget<core::result::Result<alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core, alloc::alloc::Global>, ()>, tokio::runtime::scheduler::multi_thread::worker::{impl#1}::run_task::{closure_env#0}> (inlined)
+            |                                           budget<core::result::Result<alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core, alloc::alloc::Global>, ()>, tokio::runtime::scheduler::multi_thread::worker::{impl#1}::run_task::{closure_env#0}> (inlined)
+            |                                           <tokio::runtime::scheduler::multi_thread::worker::Context>::run_task
+            |                                           branch<alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core, alloc::alloc::Global>, ()> (inlined)
+            |                                           <tokio::runtime::scheduler::multi_thread::worker::Context>::run
+            |                                           is_ok<alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core, alloc::alloc::Global>, ()> (inlined)
+
+     2.13%  tokio-rt-worker  libc.so.6                         [.] malloc
+            |
+            ---malloc
+               |          
+               |--0.61%--box_new_uninit (inlined)
+               |          
+               |--0.55%--try_allocate_in<alloc::alloc::Global> (inlined)
+               |          with_capacity_in<alloc::alloc::Global> (inlined)
+               |          with_capacity_in<u8, alloc::alloc::Global> (inlined)
+               |          with_capacity_in<u8, alloc::alloc::Global> (inlined)
+               |          |          
+               |           --0.38%--<alloc::vec::Vec<u8>>::with_capacity
+               |                     <kv_engine::lsm_storage::KvEngine>::put_async::{closure#0}
+               |                     write_perf::run_wal_async_point::{closure#0}::{closure#0}
+               |                     {closure#0}<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::current_thread::Handle, alloc::alloc::Global>> (inlined)
+               |                     with_mut<tokio::runtime::task::core::Stage<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}>, core::task::poll::Poll<core::result::Result<write_perf::run_wal_async_point::TimedPointTaskResult, anyhow::Error>>, tokio::runtime::task::core::{impl#6}::poll::{closure_env#0}<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::current_thread::Handle, alloc::alloc::Global>>> (inlined)
+               |                     <tokio::runtime::task::core::Core<write_perf::run_wal_async_point::{closure#0}::{closure#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle>>>::poll
+               |                     new<core::task::poll::Poll<core::result::Result<write_perf::run_wal_async_point::TimedPointTaskResult, anyhow::Error>>> (inlined)
+               |                     do_call<core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future::{closure_env#0}<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>>>, core::task::poll::Poll<core::result::Result<write_perf::run_wal_async_point::TimedPointTaskResult, anyhow::Error>>> (inlined)
+               |                     catch_unwind<core::task::poll::Poll<core::result::Result<write_perf::run_wal_async_point::TimedPointTaskResult, anyhow::Error>>, core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future::{closure_env#0}<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>>>> (inlined)
+               |                     catch_unwind<core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future::{closure_env#0}<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>>>, core::task::poll::Poll<core::result::Result<write_perf::run_wal_async_point::TimedPointTaskResult, anyhow::Error>>> (inlined)
+               |                     poll_future<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>> (inlined)
+               |                     poll_inner<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>> (inlined)
+               |                     <tokio::runtime::task::harness::Harness<write_perf::run_wal_async_point::{closure#0}::{closure#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle>>>::poll
+               |                     |          
+               |                      --0.37%--new (inlined)
+               |                                try_borrow_mut<core::option::Option<alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core, alloc::alloc::Global>>> (inlined)
+               |                                borrow_mut<core::option::Option<alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core, alloc::alloc::Global>>> (inlined)
+               |                                {closure#0} (inlined)
+               |                                with_budget<core::result::Result<alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core, alloc::alloc::Global>, ()>, tokio::runtime::scheduler::multi_thread::worker::{impl#1}::run_task::{closure_env#0}> (inlined)
+               |                                budget<core::result::Result<alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core, alloc::alloc::Global>, ()>, tokio::runtime::scheduler::multi_thread::worker::{impl#1}::run_task::{closure_env#0}> (inlined)
+               |                                <tokio::runtime::scheduler::multi_thread::worker::Context>::run_task
+               |                                branch<alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core, alloc::alloc::Global>, ()> (inlined)
+               |                                <tokio::runtime::scheduler::multi_thread::worker::Context>::run
+               |                                is_ok<alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core, alloc::alloc::Global>, ()> (inlined)
+               |                                is_err<alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core, alloc::alloc::Global>, ()> (inlined)
+               |                                {closure#0} (inlined)
+               |                                <tokio::runtime::context::scoped::Scoped<tokio::runtime::scheduler::Context>>::set::<tokio::runtime::scheduler::multi_thread::worker::run::{closure#0}::{closure#0}, ()>
+               |                                {closure#0} (inlined)
+               |                                tokio::runtime::context::runtime::enter_runtime::<tokio::runtime::scheduler::multi_thread::worker::run::{closure#0}, ()>
+
+     1.68%  tokio-rt-worker  write-perf-B-release_fp-c3cbba93  [.] <kv_engine::wal::v8::parallel::WalV8AsyncResourceCreditFuture as core::future::future::Future>::poll
+            |          
+             --0.32%--<kv_engine::wal::v8::parallel::WalV8AsyncResourceCreditFuture as core::future::future::Future>::poll
+                       |          
+                        --0.31%--{async_fn#0} (inlined)
+                                  {async_fn#0} (inlined)
+                                  {async_fn#0}<kv_engine::mvcc::{impl#8}::write_v8_multi_lane_point_async::{async_fn#0}::{closure_env#0}> (inlined)
+                                  {async_fn#0} (inlined)
+                                  {async_fn#0} (inlined)
+                                  {async_block#0} (inlined)
+                                  <kv_engine::future_ext::InlineOrDetach<<kv_engine::lsm_storage::KvEngine>::put_async::{closure#0}::{closure#0}> as core::future::future::Future>::poll
+                                  <kv_engine::lsm_storage::KvEngine>::put_async::{closure#0}
+                                  write_perf::run_wal_async_point::{closure#0}::{closure#0}
+                                  {closure#0}<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::current_thread::Handle, alloc::alloc::Global>> (inlined)
+                                  with_mut<tokio::runtime::task::core::Stage<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}>, core::task::poll::Poll<core::result::Result<write_perf::run_wal_async_point::TimedPointTaskResult, anyhow::Error>>, tokio::runtime::task::core::{impl#6}::poll::{closure_env#0}<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::current_thread::Handle, alloc::alloc::Global>>> (inlined)
+                                  <tokio::runtime::task::core::Core<write_perf::run_wal_async_point::{closure#0}::{closure#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle>>>::poll
+                                  new<core::task::poll::Poll<core::result::Result<write_perf::run_wal_async_point::TimedPointTaskResult, anyhow::Error>>> (inlined)
+                                  do_call<core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future::{closure_env#0}<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>>>, core::task::poll::Poll<core::result::Result<write_perf::run_wal_async_point::TimedPointTaskResult, anyhow::Error>>> (inlined)
+                                  catch_unwind<core::task::poll::Poll<core::result::Result<write_perf::run_wal_async_point::TimedPointTaskResult, anyhow::Error>>, core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future::{closure_env#0}<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>>>> (inlined)
+                                  catch_unwind<core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future::{closure_env#0}<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>>>, core::task::poll::Poll<core::result::Result<write_perf::run_wal_async_point::TimedPointTaskResult, anyhow::Error>>> (inlined)
+                                  poll_future<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>> (inlined)
+                                  poll_inner<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>> (inlined)
+                                  <tokio::runtime::task::harness::Harness<write_perf::run_wal_async_point::{closure#0}::{closure#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle>>>::poll
+
+     1.48%  tokio-rt-worker  write-perf-B-release_fp-c3cbba93  [.] <std::sys::sync::mutex::futex::Mutex>::lock_contended
+            |          
+             --0.90%--<std::sys::sync::mutex::futex::Mutex>::spin (inlined)
+                       <std::sys::sync::mutex::futex::Mutex>::lock_contended
+                       lock (inlined)
+                       |          
+                        --0.65%--lock<tokio::util::linked_list::LinkedList<tokio::sync::notify::Waiter, tokio::sync::notify::Waiter>> (inlined)
+                                  lock<tokio::util::linked_list::LinkedList<tokio::sync::notify::Waiter, tokio::sync::notify::Waiter>> (inlined)
+                                  |          
+                                   --0.38%--<tokio::sync::notify::NotifiedProject>::poll_notified
+
+     1.34%  tokio-rt-worker  write-perf-B-release_fp-c3cbba93  [.] <kv_engine::wal::v8::leader::WalV8FrameJob>::finish
+            |          
+             --0.47%--keys<u64, kv_engine::wal::v8::leader::WalV8TicketResources, alloc::collections::btree::node::marker::LeafOrInternal> (inlined)
+                       find_key_index<alloc::collections::btree::node::marker::Mut, u64, kv_engine::wal::v8::leader::WalV8TicketResources, alloc::collections::btree::node::marker::LeafOrInternal, u64> (inlined)
+                       search_node<alloc::collections::btree::node::marker::Mut, u64, kv_engine::wal::v8::leader::WalV8TicketResources, alloc::collections::btree::node::marker::LeafOrInternal, u64> (inlined)
+                       search_tree<alloc::collections::btree::node::marker::Mut, u64, kv_engine::wal::v8::leader::WalV8TicketResources, u64> (inlined)
+                       entry<u64, kv_engine::wal::v8::leader::WalV8TicketResources, alloc::alloc::Global> (inlined)
+                       finish_with_point_direct_frame_and_phases (inlined)
+                       finish_with_point_direct_frame (inlined)
+                       <kv_engine::wal::v8::leader::WalV8FrameJob>::finish
+                       {async_fn#0}<kv_engine::mvcc::{impl#8}::write_v8_multi_lane_point_async::{async_fn#0}::{closure_env#0}> (inlined)
+                       {async_fn#0} (inlined)
+                       {async_fn#0} (inlined)
+                       {async_block#0} (inlined)
+                       <kv_engine::future_ext::InlineOrDetach<<kv_engine::lsm_storage::KvEngine>::put_async::{closure#0}::{closure#0}> as core::future::future::Future>::poll
+                       <kv_engine::lsm_storage::KvEngine>::put_async::{closure#0}
+                       write_perf::run_wal_async_point::{closure#0}::{closure#0}
+                       {closure#0}<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::current_thread::Handle, alloc::alloc::Global>> (inlined)
+                       with_mut<tokio::runtime::task::core::Stage<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}>, core::task::poll::Poll<core::result::Result<write_perf::run_wal_async_point::TimedPointTaskResult, anyhow::Error>>, tokio::runtime::task::core::{impl#6}::poll::{closure_env#0}<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::current_thread::Handle, alloc::alloc::Global>>> (inlined)
+                       <tokio::runtime::task::core::Core<write_perf::run_wal_async_point::{closure#0}::{closure#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle>>>::poll
+                       new<core::task::poll::Poll<core::result::Result<write_perf::run_wal_async_point::TimedPointTaskResult, anyhow::Error>>> (inlined)
+                       do_call<core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future::{closure_env#0}<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>>>, core::task::poll::Poll<core::result::Result<write_perf::run_wal_async_point::TimedPointTaskResult, anyhow::Error>>> (inlined)
+                       catch_unwind<core::task::poll::Poll<core::result::Result<write_perf::run_wal_async_point::TimedPointTaskResult, anyhow::Error>>, core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future::{closure_env#0}<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>>>> (inlined)
+                       catch_unwind<core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future::{closure_env#0}<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>>>, core::task::poll::Poll<core::result::Result<write_perf::run_wal_async_point::TimedPointTaskResult, anyhow::Error>>> (inlined)
+                       poll_future<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>> (inlined)
+                       poll_inner<write_perf::run_wal_async_point::{async_block#0}::{async_block_env#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>> (inlined)
+                       <tokio::runtime::task::harness::Harness<write_perf::run_wal_async_point::{closure#0}::{closure#0}, alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle>>>::poll
+                       |          
+                        --0.34%--poll (inlined)
+                                  run<alloc::rcs::arc::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle, alloc::alloc::Global>> (inlined)
+                                  {closure#0} (inlined)
+                                  with_budget<core::result::Result<alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core, alloc::alloc::Global>, ()>, tokio::runtime::scheduler::multi_thread::worker::{impl#1}::run_task::{closure_env#0}> (inlined)
+                                  budget<core::result::Result<alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core, alloc::alloc::Global>, ()>, tokio::runtime::scheduler::multi_thread::worker::{impl#1}::run_task::{closure_env#0}> (inlined)
+                                  <tokio::runtime::scheduler::multi_thread::worker::Context>::run_task
+                                  branch<alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core, alloc::alloc::Global>, ()> (inlined)
+                                  <tokio::runtime::scheduler::multi_thread::worker::Context>::run
+                                  is_ok<alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core, alloc::alloc::Global>, ()> (inlined)
+                                  is_err<alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core, alloc::alloc::Global>, ()> (inlined)
+                                  {closure#0} (inlined)
+                                  <tokio::runtime::context::scoped::Scoped<tokio::runtime::scheduler::Context>>::set::<tokio::runtime::scheduler::multi_thread::worker::run::{closure#0}::{closure#0}, ()>
+
+     0.62%  wal-io-worker    write-perf-B-release_fp-c3cbba93  [.] _blake3_compress_in_place_avx512
+            |
+            ---_blake3_compress_in_place_avx512
+               |          
+                --0.33%--start_flag (inlined)
+                          output (inlined)
+                          hash_all_at_once<blake3::join::SerialJoin> (inlined)
+                          blake3::hash
+                          checked_add (inlined)
+                          advance_from_coordinator_ring_bounded (inlined)
+                          advance_from_coordinator_ring_with_trace (inlined)
+                          advance_from_coordinator_ring (inlined)
+                          <kv_engine::wal::v8::leader::WalV8WorkerDurabilityHandler as kv_engine::wal::parallel_worker::DurabilityCqeHandler<kv_engine::wal::v8::leader::WalV8DataBuffer>>::poll_durability
+                          branch<kv_engine::wal::parallel_worker::DurabilityNextOp<kv_engine::wal::v8::leader::WalV8DataBuffer>, anyhow::Error> (inlined)
+                          kv_engine::wal::parallel_worker::run_worker_loop::<kv_engine::wal::v8::leader::WalV8DataBuffer>
+                          kv_engine::wal::parallel_worker::run_worker::<kv_engine::wal::v8::leader::WalV8DataBuffer>
+                          {closure#0}<kv_engine::wal::v8::leader::WalV8DataBuffer> (inlined)
+                          std::sys::backtrace::__rust_begin_short_backtrace::<<kv_engine::wal::parallel_worker::IoWorker<kv_engine::wal::v8::leader::WalV8DataBuffer>>::spawn_with_completion_sender_and_progress::{closure#0}, core::result::Result<(), anyhow::Error>>
+                          {closure#1}<kv_engine::wal::parallel_worker::{impl#26}::spawn_with_completion_sender_and_progress::{closure_env#0}<kv_engine::wal::v8::leader::WalV8DataBuffer>, core::result::Result<(), anyhow::Error>> (inlined)
+                          <std::thread::lifecycle::spawn_unchecked<<kv_engine::wal::parallel_worker::IoWorker<kv_engine::wal::v8::leader::WalV8DataBuffer>>::spawn_with_completion_sender_and_progress::{closure#0}, core::result::Result<(), anyhow::Error>>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
+                          core::mem::size_of_val_raw::<dyn core::ops::function::FnOnce<(), Output = ()> + core::marker::Send> (inlined)
+                          <core::alloc::layout::Layout>::for_value_raw::<dyn core::ops::function::FnOnce<(), Output = ()> + core::marker::Send> (inlined)
+                          <alloc::boxed::Box<dyn core::ops::function::FnOnce<(), Output = ()> + core::marker::Send> as core::ops::drop::Drop>::drop (inlined)
+                          <alloc::boxed::Box<dyn core::ops::function::FnOnce<(), Output = ()> + core::marker::Send> as core::ops::function::FnOnce<()>>::call_once (inlined)
+                          <std::sys::thread::unix::Thread>::new::thread_start
+                          0x79c08509c8a4
+                          0x79c085129b0c
+
+     0.39%  tokio-rt-worker  libc.so.6                         [.] cfree
+            |
+            ---cfree
+
+     0.36%  wal-io-worker    libc.so.6                         [.] cfree
+            |
+            ---cfree
+
