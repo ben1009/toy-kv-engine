@@ -139,6 +139,14 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     static V8_NATIVE_BATCH_SEQUENCER_TEST_OVERRIDE: std::cell::Cell<Option<(bool, usize)>> =
         const { std::cell::Cell::new(None) };
+    #[cfg(feature = "bench")]
+    static SEQ_DIAG_OUTER_ONLY_TEST_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(test, feature = "bench"))]
+pub(crate) fn set_seq_diag_outer_only_for_test(override_value: Option<bool>) -> Option<bool> {
+    SEQ_DIAG_OUTER_ONLY_TEST_OVERRIDE.with(|cell| cell.replace(override_value))
 }
 
 #[cfg(test)]
@@ -2129,6 +2137,10 @@ impl LsmMvccInner {
 
     #[cfg(feature = "bench")]
     fn seq_diag_outer_only_enabled() -> bool {
+        #[cfg(test)]
+        if let Some(enabled) = SEQ_DIAG_OUTER_ONLY_TEST_OVERRIDE.with(std::cell::Cell::get) {
+            return enabled;
+        }
         static OUTER_ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *OUTER_ONLY.get_or_init(|| {
             matches!(
@@ -2192,11 +2204,13 @@ impl LsmMvccInner {
         let reserve_ts_timer = WalCpuPhaseTimer::start(!outer_only && cpu_attribution.is_some());
         let commit_ts = self.reserve_commit_ts()?;
         #[cfg(feature = "bench")]
-        if !outer_only && let Some(sample) = cpu_attribution.as_mut() {
-            let (wall_ns, cpu_ns) = reserve_ts_timer.finish();
-            sample.observation.commit_setup_reserve_ts_wall_ns = wall_ns;
-            sample.observation.commit_setup_reserve_ts_cpu_ns = cpu_ns;
+        if let Some(sample) = cpu_attribution.as_mut() {
             sample.observation.commit_ts = Some(commit_ts);
+            if !outer_only {
+                let (wall_ns, cpu_ns) = reserve_ts_timer.finish();
+                sample.observation.commit_setup_reserve_ts_wall_ns = wall_ns;
+                sample.observation.commit_setup_reserve_ts_cpu_ns = cpu_ns;
+            }
         }
         #[cfg(feature = "bench")]
         memtable
@@ -3027,7 +3041,7 @@ impl LsmMvccInner {
             let seq_wait_timer = WalCpuPhaseTimer::start(cpu_attribution.is_some());
             #[cfg(feature = "bench")]
             let seq_wait_started = std::time::Instant::now();
-            let _write_lock_guard = self.write_lock.lock();
+            let write_lock_guard = self.write_lock.lock();
             #[cfg(feature = "bench")]
             let seq_hold_started = std::time::Instant::now();
             #[cfg(feature = "bench")]
@@ -3050,6 +3064,7 @@ impl LsmMvccInner {
                 #[cfg(feature = "bench")]
                 &mut cpu_attribution,
             )?;
+            drop(write_lock_guard);
             #[cfg(feature = "bench")]
             {
                 storage
@@ -3059,8 +3074,9 @@ impl LsmMvccInner {
                         seq_hold_started.elapsed().as_nanos() as u64,
                         std::sync::atomic::Ordering::Relaxed,
                     );
-                // Drop attribution sample strictly before any `.await` so Tokio
-                // thread migration never skews CLOCK_THREAD_CPUTIME_ID.
+                // Commit attribution sample after releasing write_lock and strictly
+                // before any `.await` so neither the sample mutex nor Tokio thread
+                // migration perturbs sequencer hold time or CLOCK_THREAD_CPUTIME_ID.
                 if let Some(mut sample) = cpu_attribution.take() {
                     sample.mark_completed();
                     drop(sample);
@@ -3410,16 +3426,19 @@ impl LsmMvccInner {
                     sample.observation.sequencer_wait_cpu_ns = cpu_ns;
                 }
                 #[cfg(feature = "bench")]
+                let outer_only = Self::seq_diag_outer_only_enabled();
+                #[cfg(feature = "bench")]
                 let hold_timer = WalCpuPhaseTimer::start(cpu_attribution.is_some());
                 #[cfg(feature = "bench")]
-                let setup_timer = WalCpuPhaseTimer::start(cpu_attribution.is_some());
+                let setup_timer = WalCpuPhaseTimer::start(!outer_only && cpu_attribution.is_some());
                 #[cfg(feature = "bench")]
-                let check_routable_timer = WalCpuPhaseTimer::start(cpu_attribution.is_some());
+                let check_routable_timer =
+                    WalCpuPhaseTimer::start(!outer_only && cpu_attribution.is_some());
                 match multi_lane.check_lane_routable(lane_id) {
                     Ok(()) =>
                     {
                         #[cfg(feature = "bench")]
-                        if let Some(sample) = cpu_attribution.as_mut() {
+                        if !outer_only && let Some(sample) = cpu_attribution.as_mut() {
                             let (wall_ns, cpu_ns) = check_routable_timer.finish();
                             sample.observation.commit_setup_check_routable_wall_ns = wall_ns;
                             sample.observation.commit_setup_check_routable_cpu_ns = cpu_ns;
@@ -3428,12 +3447,14 @@ impl LsmMvccInner {
                     Err(LaneSelectionError::LanePoisoned) => {
                         #[cfg(feature = "bench")]
                         if let Some(sample) = cpu_attribution.as_mut() {
-                            let (cr_wall_ns, cr_cpu_ns) = check_routable_timer.finish();
-                            sample.observation.commit_setup_check_routable_wall_ns = cr_wall_ns;
-                            sample.observation.commit_setup_check_routable_cpu_ns = cr_cpu_ns;
-                            let (su_wall_ns, su_cpu_ns) = setup_timer.finish();
-                            sample.observation.commit_setup_wall_ns = su_wall_ns;
-                            sample.observation.commit_setup_cpu_ns = su_cpu_ns;
+                            if !outer_only {
+                                let (cr_wall_ns, cr_cpu_ns) = check_routable_timer.finish();
+                                sample.observation.commit_setup_check_routable_wall_ns = cr_wall_ns;
+                                sample.observation.commit_setup_check_routable_cpu_ns = cr_cpu_ns;
+                                let (su_wall_ns, su_cpu_ns) = setup_timer.finish();
+                                sample.observation.commit_setup_wall_ns = su_wall_ns;
+                                sample.observation.commit_setup_cpu_ns = su_cpu_ns;
+                            }
                             let (h_wall_ns, h_cpu_ns) = hold_timer.finish();
                             sample.observation.sequencer_hold_wall_ns = h_wall_ns;
                             sample.observation.sequencer_hold_cpu_ns = h_cpu_ns;
@@ -3446,12 +3467,14 @@ impl LsmMvccInner {
                     Err(LaneSelectionError::AllLanesUnavailable | LaneSelectionError::NoLanes) => {
                         #[cfg(feature = "bench")]
                         if let Some(sample) = cpu_attribution.as_mut() {
-                            let (cr_wall_ns, cr_cpu_ns) = check_routable_timer.finish();
-                            sample.observation.commit_setup_check_routable_wall_ns = cr_wall_ns;
-                            sample.observation.commit_setup_check_routable_cpu_ns = cr_cpu_ns;
-                            let (su_wall_ns, su_cpu_ns) = setup_timer.finish();
-                            sample.observation.commit_setup_wall_ns = su_wall_ns;
-                            sample.observation.commit_setup_cpu_ns = su_cpu_ns;
+                            if !outer_only {
+                                let (cr_wall_ns, cr_cpu_ns) = check_routable_timer.finish();
+                                sample.observation.commit_setup_check_routable_wall_ns = cr_wall_ns;
+                                sample.observation.commit_setup_check_routable_cpu_ns = cr_cpu_ns;
+                                let (su_wall_ns, su_cpu_ns) = setup_timer.finish();
+                                sample.observation.commit_setup_wall_ns = su_wall_ns;
+                                sample.observation.commit_setup_cpu_ns = su_cpu_ns;
+                            }
                             let (h_wall_ns, h_cpu_ns) = hold_timer.finish();
                             sample.observation.sequencer_hold_wall_ns = h_wall_ns;
                             sample.observation.sequencer_hold_cpu_ns = h_cpu_ns;
@@ -3465,10 +3488,11 @@ impl LsmMvccInner {
                 }
 
                 #[cfg(feature = "bench")]
-                let recorded_at_timer = WalCpuPhaseTimer::start(cpu_attribution.is_some());
+                let recorded_at_timer =
+                    WalCpuPhaseTimer::start(!outer_only && cpu_attribution.is_some());
                 let recorded_at_result = self.next_pitr_recorded_at(std::time::SystemTime::now());
                 #[cfg(feature = "bench")]
-                if let Some(sample) = cpu_attribution.as_mut() {
+                if !outer_only && let Some(sample) = cpu_attribution.as_mut() {
                     let (wall_ns, cpu_ns) = recorded_at_timer.finish();
                     sample.observation.commit_setup_recorded_at_wall_ns = wall_ns;
                     sample.observation.commit_setup_recorded_at_cpu_ns = cpu_ns;
@@ -3478,9 +3502,11 @@ impl LsmMvccInner {
                     Err(error) => {
                         #[cfg(feature = "bench")]
                         if let Some(sample) = cpu_attribution.as_mut() {
-                            let (su_wall_ns, su_cpu_ns) = setup_timer.finish();
-                            sample.observation.commit_setup_wall_ns = su_wall_ns;
-                            sample.observation.commit_setup_cpu_ns = su_cpu_ns;
+                            if !outer_only {
+                                let (su_wall_ns, su_cpu_ns) = setup_timer.finish();
+                                sample.observation.commit_setup_wall_ns = su_wall_ns;
+                                sample.observation.commit_setup_cpu_ns = su_cpu_ns;
+                            }
                             let (h_wall_ns, h_cpu_ns) = hold_timer.finish();
                             sample.observation.sequencer_hold_wall_ns = h_wall_ns;
                             sample.observation.sequencer_hold_cpu_ns = h_cpu_ns;
@@ -3493,10 +3519,11 @@ impl LsmMvccInner {
                 };
 
                 #[cfg(feature = "bench")]
-                let reserve_ts_timer = WalCpuPhaseTimer::start(cpu_attribution.is_some());
+                let reserve_ts_timer =
+                    WalCpuPhaseTimer::start(!outer_only && cpu_attribution.is_some());
                 let commit_ts_result = self.reserve_commit_ts();
                 #[cfg(feature = "bench")]
-                if let Some(sample) = cpu_attribution.as_mut() {
+                if !outer_only && let Some(sample) = cpu_attribution.as_mut() {
                     let (rt_wall_ns, rt_cpu_ns) = reserve_ts_timer.finish();
                     sample.observation.commit_setup_reserve_ts_wall_ns = rt_wall_ns;
                     sample.observation.commit_setup_reserve_ts_cpu_ns = rt_cpu_ns;
@@ -3530,9 +3557,10 @@ impl LsmMvccInner {
                     active: true,
                 };
                 #[cfg(feature = "bench")]
-                let admission_timer = WalCpuPhaseTimer::start(cpu_attribution.is_some());
+                let admission_timer =
+                    WalCpuPhaseTimer::start(!outer_only && cpu_attribution.is_some());
                 #[cfg(feature = "bench")]
-                let substage_scope = if cpu_attribution.is_some() {
+                let substage_scope = if !outer_only && cpu_attribution.is_some() {
                     Some(crate::mem_table::AdmissionSubstageScope::enter())
                 } else {
                     None
@@ -3540,7 +3568,7 @@ impl LsmMvccInner {
                 let frame_job_result =
                     owner.admit_prepared_point_batch(scratch, commit_ts, recorded_at);
                 #[cfg(feature = "bench")]
-                if let Some(sample) = cpu_attribution.as_mut() {
+                if !outer_only && let Some(sample) = cpu_attribution.as_mut() {
                     let (wall_ns, cpu_ns) = admission_timer.finish();
                     sample.observation.admission_wall_ns = wall_ns;
                     sample.observation.admission_cpu_ns = cpu_ns;
@@ -3621,10 +3649,11 @@ impl LsmMvccInner {
                 drop(preparation);
 
                 #[cfg(feature = "bench")]
-                let frame_finish_timer = WalCpuPhaseTimer::start(cpu_attribution.is_some());
+                let frame_finish_timer =
+                    WalCpuPhaseTimer::start(!outer_only && cpu_attribution.is_some());
                 let finish_result = frame_job.finish();
                 #[cfg(feature = "bench")]
-                if let Some(sample) = cpu_attribution.as_mut() {
+                if !outer_only && let Some(sample) = cpu_attribution.as_mut() {
                     let (wall_ns, cpu_ns) = frame_finish_timer.finish();
                     sample.observation.frame_finish_wall_ns = wall_ns;
                     sample.observation.frame_finish_cpu_ns = cpu_ns;
