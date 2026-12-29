@@ -41,11 +41,12 @@ credit-queue tail latency (`P99` drops `−13.4%` at `C1024` and `−32.8%` at
      `C1024` `W=2048`), Release throughput remains capped at
      **`379.6k–386.1k TPS`**. **Credit exhaustion is NOT the `~386k TPS`
      ceiling.**
-2. **Steady-state mean inflight stays capped at `~52–62` tickets/lane
+2. **Event-sampled mean inflight stays capped at `~52–62` tickets/lane
    regardless of `W/lane` (`128 → 1024`):**
-   - `v8_inflight_occ_mean_per_lane` barely moves across an `8×` window sweep:
-     `52.3–54.5/lane` (`C512`), `53.4–59.5/lane` (`C1024`), and
-     `56.6–61.5/lane` (`C2048`).
+   - `v8_inflight_occ_mean_per_lane` (an event-sampled mean across ticket
+     events, not a time-weighted steady-state average) barely moves across an
+     `8×` window sweep: `52.28–54.45/lane` (`C512`), `53.38–59.54/lane`
+     (`C1024`), and `55.25–61.51/lane` (`C2048`).
    - Passing `W_total >= C` removes bursty FIFO credit waiting (`64`-grant cap,
      `93–162 µs` grant-to-poll lag), which **reduces group-commit batching**:
      - `ops/sync` drops from **`23.8–26.0` (`W_total < C`)** to
@@ -54,23 +55,36 @@ credit-queue tail latency (`P99` drops `−13.4%` at `C1024` and `−32.8%` at
      - `wal-io-worker` CPU rises from **`155–160%`** to **`171–175%`**
        (Release), and NVMe write IOPS jump **`+40–54%`** (`~75–79k → ~109–117k`,
        `util 80–83% → 90–92%`, `B/op 3,387–3,423 → 3,639–3,717`).
-3. **Implication for the next optimization step:**
-   - **Stop blaming Credit for the `~386k TPS` ceiling** — Credit queueing
+3. **Competing bottleneck hypotheses and next optimization step:**
+   - **Credit exhaustion is NOT the `~386k TPS` ceiling** — Credit queueing
      (`W_total < C`) drives the `C1024`/`C2048` **P99 tail**, NOT the steady
      throughput ceiling (and likely explains how faster turnaround can nudge P99
      up when `W_total <= C`).
-   - **NVMe latency is NOT saturated either** (`write_await_ms = 0.022–0.024 ms`,
-     `QD = 1.74–2.62`).
-   - **The real `~386k TPS` wall is `tokio-rt-worker` CPU efficiency**
-     (`922–944%`, `29.2–29.8 µs/op`, with `wal-io-worker` still at `171–175%`
-     of 200%). Based on the verified PR #942/#944 frame-pointer `perf`
-     profiles, the highest-leverage next targets are:
+   - **Three domains are heavily active simultaneously at `W_total >= C`:** on
+     this 16-vCPU host configured with 12 Tokio workers, Release runs show
+     Tokio workers at **`~922–934%` of `1200%`**, WAL I/O workers at
+     **`~171–175%` of `200%`**, and NVMe device utilization at **`~90–92%`**.
+     CPU utilization, average QD (`2.48–2.62` at `W_total >= C`; `1.74–2.62`
+     across the full sweep), and write await (`0.022–0.024 ms`) alone cannot
+     rule out serialized critical sections, worker submission cadence, or
+     device-side limits.
+   - **Tokio CPU efficiency is a candidate hypothesis — not yet proven to be
+     the sole ceiling:** alongside serialized critical sections, worker
+     submission cadence, and device-side limits, `tokio-rt-worker` CPU
+     efficiency (`29.2–29.8 µs/op` total CPU/op) remains a leading hypothesis
+     based on the verified PR #942/#944 frame-pointer `perf` profiles:
      1. **`SkipList::search_position` + `libc 0x19838d` (`insert_internal`)**
         (`~8.9%` combined self CPU on `tokio-rt-worker`, `~2.30 µs` stage time)
      2. **WAL encoding (`_blake3_compress_in_place_avx512` `~6.0%`,
         `crc32fast::baseline` `~1.6%`, `AdmittedWalV8Batch::encode` alloc)**
      3. **`InlineOrDetach` / async wrapper overhead (`~7.8%`) and
         `RawMutex::lock_slow` (`~5.4%`)**.
+   - **Recommended next diagnostic (before editing SkipList or production
+     code):** run a fixed `L=2, W_total=1024 (512/lane), P=4, C1024`
+     `--tokio-threads` sweep (`6, 8, 10, 12, 14`) measuring TPS, P99, Worker
+     CPU, Tokio CPU, lock wait, and SSD IOPS/util. If TPS scales with Tokio
+     threads, prioritize frontend CPU; if `T=8..14` stays flat, focus on
+     serialized shared paths and worker cadence.
    - Additionally, `W_total < C` shows a clear **batching-vs-tail trade-off**:
      if `W_total >= C` is used for tail latency, modest FRONTIER coalescing
      could reclaim the `ops/sync` (`20 → 25`) and `−10–15 pp` `wal-io-worker`
@@ -95,7 +109,7 @@ credit-queue tail latency (`P99` drops `−13.4%` at `C1024` and `−32.8%` at
 
 ## 2. Diagnostic `--profile` Sweep (`--features bench`, 1 Run per Cell)
 
-| Cell | Arm | `W_total` (`W/L`) | TPS | P99 (ms) | Grant Batches | Grants | Max Batch | Grant→Poll (µs) | Max Inflight/L | Mean Occ/L | `sync_count` | `ops/sync` | `fsync/1k` | `fdatasync` (µs) | `frontier` (µs) | Max SQEs | Write MiB/s | IOPS | QD | Util % |
+| Cell | Arm | `W_total` (`W/L`) | TPS | P99 (ms) | Grant Batches | Grants | Max Batch | Grant→Poll (µs) | Max Inflight/L | Event-Sampled Occ/L | `sync_count` | `ops/sync` | `fsync/1k` | `fdatasync` (µs) | `frontier` (µs) | Max SQEs | Write MiB/s | IOPS | QD | Util % |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `C512` | `A` | 256 (128) | 358,837.7 | 2.720 | 35,901 | 525,082 | 64 | 93.35 | 128 | 54.45 | 30,235 | 23.75 | 42.11 | 36.79 | 42.79 | 33 | 1,158.0 | 67,720.8 | 1.60 | 82.64% |
 | `C512` | `B` | 512 (256) | 360,178.4 | 2.625 | **57** | **104** | 4 | 46.61 | 256 | 52.69 | 35,573 | 20.26 | 49.37 | 34.04 | 38.78 | 55 | 1,229.6 | 94,236.7 | 2.16 | 89.99% |
@@ -135,9 +149,13 @@ credit-queue tail latency (`P99` drops `−13.4%` at `C1024` and `−32.8%` at
 2. **`diag` uses `--features bench --profile` (`n = 1` per cell)**, which
    lowers TPS ~5–10% relative to `release`; use `release` for throughput and
    P99 comparisons, and `diag` for mechanistic regime transitions.
-3. **`v8_inflight_tickets_max` and occupancy** reflect per-lane events folded
-   into the shared `WriteProfile`; `ops/sync` is total `ops / (sum of lane
-   sync_count)`.
+3. **`v8_inflight_tickets_max` and `v8_inflight_occ_mean_per_lane`** reflect
+   per-lane events folded into the shared `WriteProfile`; specifically,
+   `v8_inflight_occ_mean_per_lane` is computed as
+   `v8_inflight_tickets_event_sampled_occupancy_sum / v8_inflight_tickets_event_sampled_occupancy_samples`,
+   so it is an event-sampled mean across ticket events rather than a
+   time-weighted steady-state occupancy. `ops/sync` is total
+   `ops / (sum of lane sync_count)`.
 
 ## Files in This Directory
 
