@@ -572,6 +572,8 @@ pub struct WriteProfile {
     wal_data_submit_samples: Mutex<Vec<(bool, [u64; crate::wal::data_submit_cpu::PHASES])>>,
 
     #[cfg(feature = "bench")]
+    wal_cpu_attribution_generation: AtomicU64,
+    #[cfg(feature = "bench")]
     wal_cpu_attribution_sequence: AtomicU64,
     #[cfg(feature = "bench")]
     wal_cpu_attribution_selected_samples: AtomicU64,
@@ -579,6 +581,8 @@ pub struct WriteProfile {
     wal_cpu_attribution_dropped_samples: AtomicU64,
     #[cfg(feature = "bench")]
     wal_cpu_attribution_observations: Mutex<Vec<WalCpuAttributionObservation>>,
+    #[cfg(feature = "bench")]
+    wal_cpu_thread_generation: AtomicU64,
     #[cfg(feature = "bench")]
     wal_cpu_thread_sample_sequences: [AtomicU64; 3],
     #[cfg(feature = "bench")]
@@ -1171,12 +1175,25 @@ pub struct WalCpuThreadObservation {
     pub completed: bool,
 }
 
+/// Token allowing an async producer path to mark an already-recorded
+/// attribution sample as completed after an `.await` without holding a
+/// [`WriteProfile`] guard or thread-CPU timer across the suspension point.
+#[cfg(feature = "bench")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WalCpuAttributionPendingCompletion {
+    generation: u64,
+    sample_sequence: u64,
+    index: usize,
+}
+
 /// One sampled producer operation. Dropping the guard records both successful
 /// and incomplete samples, so an error cannot silently remove a selected
 /// sample from the report.
 #[cfg(feature = "bench")]
 pub(crate) struct WalCpuAttributionSample<'a> {
     profile: &'a WriteProfile,
+    generation: u64,
+    recorded: bool,
     pub(crate) observation: WalCpuAttributionObservation,
     #[cfg(feature = "bench")]
     wall_started: Instant,
@@ -1189,18 +1206,42 @@ impl WalCpuAttributionSample<'_> {
     pub(crate) fn mark_completed(&mut self) {
         self.observation.completed = true;
     }
+
+    /// Finalizes producer wall/CPU timings and records the sample immediately
+    /// before an `.await`, returning a generation-fenced token so post-await
+    /// completion can update `completed` without holding the sample guard.
+    pub(crate) fn finish_before_await(mut self) -> Option<WalCpuAttributionPendingCompletion> {
+        self.observation.producer_total_wall_ns =
+            self.wall_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        self.observation.producer_total_cpu_ns =
+            crate::wal::v8::digest::thread_cpu_time_ns().saturating_sub(self.cpu_started);
+        self.recorded = true;
+        let index = self
+            .profile
+            .record_wal_cpu_attribution(self.generation, self.observation)?;
+        Some(WalCpuAttributionPendingCompletion {
+            generation: self.generation,
+            sample_sequence: self.observation.sample_sequence,
+            index,
+        })
+    }
 }
 
 #[cfg(feature = "bench")]
 impl Drop for WalCpuAttributionSample<'_> {
     fn drop(&mut self) {
+        if self.recorded {
+            return;
+        }
         #[cfg(feature = "bench")]
         {
             self.observation.producer_total_wall_ns =
                 self.wall_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
             self.observation.producer_total_cpu_ns =
                 crate::wal::v8::digest::thread_cpu_time_ns().saturating_sub(self.cpu_started);
-            self.profile.record_wal_cpu_attribution(self.observation);
+            let _ = self
+                .profile
+                .record_wal_cpu_attribution(self.generation, self.observation);
         }
     }
 }
@@ -1385,6 +1426,7 @@ impl AdmissionSubstageTimer {
 #[cfg(feature = "bench")]
 pub(crate) struct WalCpuThreadSample {
     profile: Arc<WriteProfile>,
+    generation: u64,
     observation: WalCpuThreadObservation,
     wall_started: Instant,
     cpu_started: u64,
@@ -1409,7 +1451,7 @@ impl Drop for WalCpuThreadSample {
         self.observation.thread_cpu_ns =
             crate::wal::v8::digest::thread_cpu_time_ns().saturating_sub(self.cpu_started);
         self.profile
-            .record_wal_cpu_thread_observation(self.observation);
+            .record_wal_cpu_thread_observation(self.generation, self.observation);
     }
 }
 
@@ -2008,15 +2050,33 @@ impl WriteProfile {
             self.wal_completion_handoff_timeline.lock().clear();
             self.wal_completion_handoff_timeline_dropped_samples
                 .store(0, o);
-            self.wal_cpu_attribution_sequence.store(0, o);
-            self.wal_cpu_attribution_selected_samples.store(0, o);
-            self.wal_cpu_attribution_dropped_samples.store(0, o);
-            self.wal_cpu_attribution_observations.lock().clear();
-            for sequence in &self.wal_cpu_thread_sample_sequences {
-                sequence.store(0, o);
+            {
+                let mut samples = self.wal_cpu_attribution_observations.lock();
+                self.wal_cpu_attribution_generation
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.wal_cpu_attribution_sequence
+                    .store(0, std::sync::atomic::Ordering::SeqCst);
+                self.wal_cpu_attribution_selected_samples
+                    .store(0, std::sync::atomic::Ordering::SeqCst);
+                self.wal_cpu_attribution_dropped_samples
+                    .store(0, std::sync::atomic::Ordering::SeqCst);
+                samples.clear();
+                self.wal_cpu_attribution_generation
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
-            self.wal_cpu_thread_observations.lock().clear();
-            self.wal_cpu_thread_dropped_samples.store(0, o);
+            {
+                let mut samples = self.wal_cpu_thread_observations.lock();
+                self.wal_cpu_thread_generation
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                for sequence in &self.wal_cpu_thread_sample_sequences {
+                    sequence.store(0, std::sync::atomic::Ordering::SeqCst);
+                }
+                self.wal_cpu_thread_dropped_samples
+                    .store(0, std::sync::atomic::Ordering::SeqCst);
+                samples.clear();
+                self.wal_cpu_thread_generation
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
             self.wal_v8_durability_driver_attempt_count.store(0, o);
             self.wal_v8_durability_empty_driver_attempt_count
                 .store(0, o);
@@ -2637,18 +2697,31 @@ impl WriteProfile {
         if every == 0 {
             return None;
         }
+        let generation = self
+            .wal_cpu_attribution_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        if generation & 1 != 0 {
+            return None;
+        }
         let sequence = self
             .wal_cpu_attribution_sequence
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             .saturating_add(1);
         if !sequence.is_multiple_of(every) {
             return None;
         }
-        self.wal_cpu_attribution_selected_samples
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if self
+            .wal_cpu_attribution_generation
+            .load(std::sync::atomic::Ordering::SeqCst)
+            != generation
+        {
+            return None;
+        }
 
         Some(WalCpuAttributionSample {
             profile: self,
+            generation,
+            recorded: false,
             observation: WalCpuAttributionObservation {
                 sample_sequence: sequence,
                 wal_version,
@@ -2661,14 +2734,50 @@ impl WriteProfile {
     }
 
     #[cfg(feature = "bench")]
-    fn record_wal_cpu_attribution(&self, observation: WalCpuAttributionObservation) {
+    fn record_wal_cpu_attribution(
+        &self,
+        generation: u64,
+        observation: WalCpuAttributionObservation,
+    ) -> Option<usize> {
         const MAX_SAMPLES: usize = 4096;
         let mut samples = self.wal_cpu_attribution_observations.lock();
+        if self
+            .wal_cpu_attribution_generation
+            .load(std::sync::atomic::Ordering::Acquire)
+            != generation
+        {
+            return None;
+        }
+        self.wal_cpu_attribution_selected_samples
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if samples.len() < MAX_SAMPLES {
+            let index = samples.len();
             samples.push(observation);
+            Some(index)
         } else {
             self.wal_cpu_attribution_dropped_samples
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            None
+        }
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn mark_wal_cpu_attribution_completed(
+        &self,
+        token: WalCpuAttributionPendingCompletion,
+    ) {
+        let mut samples = self.wal_cpu_attribution_observations.lock();
+        if self
+            .wal_cpu_attribution_generation
+            .load(std::sync::atomic::Ordering::Acquire)
+            != token.generation
+        {
+            return;
+        }
+        if let Some(obs) = samples.get_mut(token.index)
+            && obs.sample_sequence == token.sample_sequence
+        {
+            obs.completed = true;
         }
     }
 
@@ -2690,15 +2799,31 @@ impl WriteProfile {
     }
 
     #[cfg(feature = "bench")]
-    pub(crate) fn next_wal_cpu_thread_sample(&self, role: WalCpuThreadRole) -> Option<u64> {
+    pub(crate) fn next_wal_cpu_thread_sample(&self, role: WalCpuThreadRole) -> Option<(u64, u64)> {
         let every = self.wal_cpu_attribution_sample_every();
         if every == 0 {
             return None;
         }
+        let generation = self
+            .wal_cpu_thread_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        if generation & 1 != 0 {
+            return None;
+        }
         let sequence = self.wal_cpu_thread_sample_sequences[role as usize]
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             .saturating_add(1);
-        sequence.is_multiple_of(every).then_some(sequence)
+        if !sequence.is_multiple_of(every) {
+            return None;
+        }
+        if self
+            .wal_cpu_thread_generation
+            .load(std::sync::atomic::Ordering::SeqCst)
+            != generation
+        {
+            return None;
+        }
+        Some((generation, sequence))
     }
 
     #[cfg(feature = "bench")]
@@ -2707,9 +2832,10 @@ impl WriteProfile {
         role: WalCpuThreadRole,
         work_items: u64,
     ) -> Option<WalCpuThreadSample> {
-        let sample_sequence = self.next_wal_cpu_thread_sample(role)?;
+        let (generation, sample_sequence) = self.next_wal_cpu_thread_sample(role)?;
         Some(WalCpuThreadSample {
             profile: Arc::clone(self),
+            generation,
             observation: WalCpuThreadObservation {
                 sample_sequence,
                 role: role.as_str(),
@@ -2722,9 +2848,20 @@ impl WriteProfile {
     }
 
     #[cfg(feature = "bench")]
-    pub(crate) fn record_wal_cpu_thread_observation(&self, observation: WalCpuThreadObservation) {
+    pub(crate) fn record_wal_cpu_thread_observation(
+        &self,
+        generation: u64,
+        observation: WalCpuThreadObservation,
+    ) {
         const MAX_SAMPLES: usize = 16_384;
         let mut samples = self.wal_cpu_thread_observations.lock();
+        if self
+            .wal_cpu_thread_generation
+            .load(std::sync::atomic::Ordering::Acquire)
+            != generation
+        {
+            return;
+        }
         if samples.len() < MAX_SAMPLES {
             samples.push(observation);
         } else {
@@ -8840,6 +8977,70 @@ mod tests {
         assert!(samples[0].completed);
         assert_eq!(samples[1].wal_version, 7);
         assert!(!samples[1].completed);
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn wal_cpu_attribution_reset_discards_in_flight_warmup_samples() {
+        use super::WalCpuThreadRole;
+
+        let profile = Arc::new(WriteProfile::default());
+        profile.set_wal_cpu_attribution_sample_every(1);
+
+        let mut stale_producer = profile
+            .begin_wal_cpu_attribution_sample(8, 1)
+            .expect("stale producer sample");
+        let mut stale_thread = profile
+            .begin_wal_cpu_thread_sample(WalCpuThreadRole::V8CompletionReaper, 4)
+            .expect("stale thread sample");
+
+        // Also record a sample before reset and keep its deferred token.
+        let pre_reset_token = profile
+            .begin_wal_cpu_attribution_sample(8, 1)
+            .expect("pre-reset deferred producer sample")
+            .finish_before_await()
+            .expect("pre-reset deferred token");
+
+        profile.reset_measurements();
+
+        stale_producer.mark_completed();
+        drop(stale_producer);
+        stale_thread.mark_completed();
+        drop(stale_thread);
+        profile.mark_wal_cpu_attribution_completed(pre_reset_token);
+
+        assert_eq!(profile.wal_cpu_attribution_counts(), (0, 0, 0));
+        assert!(profile.wal_cpu_attribution_observations().is_empty());
+        assert!(profile.wal_cpu_thread_observations().is_empty());
+        assert_eq!(profile.wal_cpu_thread_dropped_samples(), 0);
+
+        // Fresh post-reset samples start cleanly at sequence 1 with no duplicates.
+        let fresh_token = profile
+            .begin_wal_cpu_attribution_sample(8, 1)
+            .expect("fresh producer sample")
+            .finish_before_await()
+            .expect("fresh deferred token");
+        let mut fresh_thread = profile
+            .begin_wal_cpu_thread_sample(WalCpuThreadRole::V8CompletionReaper, 2)
+            .expect("fresh thread sample");
+        fresh_thread.mark_completed();
+        drop(fresh_thread);
+
+        // Replaying the stale token must not mark the fresh sample completed.
+        profile.mark_wal_cpu_attribution_completed(pre_reset_token);
+        assert!(!profile.wal_cpu_attribution_observations()[0].completed);
+
+        profile.mark_wal_cpu_attribution_completed(fresh_token);
+        assert_eq!(profile.wal_cpu_attribution_counts(), (1, 1, 0));
+        let producer_samples = profile.wal_cpu_attribution_observations();
+        assert_eq!(producer_samples.len(), 1);
+        assert_eq!(producer_samples[0].sample_sequence, 1);
+        assert!(producer_samples[0].completed);
+
+        let thread_samples = profile.wal_cpu_thread_observations();
+        assert_eq!(thread_samples.len(), 1);
+        assert_eq!(thread_samples[0].sample_sequence, 1);
+        assert!(thread_samples[0].completed);
     }
 
     #[cfg(feature = "bench")]

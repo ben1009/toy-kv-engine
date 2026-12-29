@@ -3024,6 +3024,10 @@ impl LsmMvccInner {
             prep_started.elapsed().as_nanos() as u64,
             std::sync::atomic::Ordering::Relaxed,
         );
+        #[cfg(feature = "bench")]
+        let mut pending_completion: Option<
+            crate::mem_table::WalCpuAttributionPendingCompletion,
+        > = None;
         let mut admitted = if storage.v8_native_batch_sequencer {
             self.admit_v8_point_put_batched(
                 storage,
@@ -3077,9 +3081,9 @@ impl LsmMvccInner {
                 // Commit attribution sample after releasing write_lock and strictly
                 // before any `.await` so neither the sample mutex nor Tokio thread
                 // migration perturbs sequencer hold time or CLOCK_THREAD_CPUTIME_ID.
-                if let Some(mut sample) = cpu_attribution.take() {
-                    sample.mark_completed();
-                    drop(sample);
+                // Mark `completed` only after `finish_v8_point_put_submission` succeeds.
+                if let Some(sample) = cpu_attribution.take() {
+                    pending_completion = sample.finish_before_await();
                 }
             }
             admitted
@@ -3186,6 +3190,12 @@ impl LsmMvccInner {
             #[cfg(feature = "bench")]
             &mut None,
         )?;
+        #[cfg(feature = "bench")]
+        if let Some(token) = pending_completion {
+            memtable
+                .write_profile()
+                .mark_wal_cpu_attribution_completed(token);
+        }
         #[cfg(feature = "bench")]
         {
             static DIRECT_TOKIO_SUBMIT_EPOCH: std::sync::OnceLock<std::time::Instant> =
