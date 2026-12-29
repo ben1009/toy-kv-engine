@@ -1,0 +1,5214 @@
+{
+  "groups": {
+    "c1024_A_bench_off": {
+      "cell": "c1024",
+      "arm": "A",
+      "mode": "bench_off",
+      "runs": 4,
+      "tps_mean": 263626.17,
+      "tps_min": 258847.57,
+      "tps_max": 269662.5,
+      "p50_ms_mean": 3.826,
+      "p99_ms_mean": 5.534,
+      "p999_ms_mean": 6.483,
+      "process_cpu_us_per_op_mean": 42.59,
+      "wal_io_worker_cpu_pct_mean": 93.42,
+      "tokio_worker_cpu_sum_pct_mean": 898.27,
+      "peak_rss_mib_mean": 719.69,
+      "nvme_write_mib_s_mean": 772.86,
+      "nvme_write_iops_mean": 31901.8,
+      "nvme_write_await_ms_mean": 0.025,
+      "nvme_util_pct_mean": 68.6
+    },
+    "c1024_A_full_attr": {
+      "cell": "c1024",
+      "arm": "A",
+      "mode": "full_attr",
+      "runs": 4,
+      "tps_mean": 258842.6,
+      "tps_min": 257560.89,
+      "tps_max": 259548.75,
+      "p50_ms_mean": 3.9,
+      "p99_ms_mean": 5.54,
+      "p999_ms_mean": 6.462,
+      "process_cpu_us_per_op_mean": 42.839,
+      "wal_io_worker_cpu_pct_mean": 93.71,
+      "tokio_worker_cpu_sum_pct_mean": 884.78,
+      "peak_rss_mib_mean": 708.99,
+      "nvme_write_mib_s_mean": 761.36,
+      "nvme_write_iops_mean": 32043.1,
+      "nvme_write_await_ms_mean": 0.024,
+      "nvme_util_pct_mean": 70.11,
+      "attribution": {
+        "operations_seen_total": 2077630,
+        "selected_samples_total": 8114,
+        "recorded_samples_total": 8114,
+        "dropped_producer_samples_total": 0,
+        "dropped_thread_samples_total": 0,
+        "incomplete_samples_total": 0,
+        "combiner_delegate_samples_total": 0,
+        "fields_ns": {
+          "sequencer_wait_wall_ns": {
+            "count": 8114,
+            "mean": 2354.33,
+            "p50": 828.0,
+            "p90": 3182.4,
+            "p99": 28036.32,
+            "min": 562.0,
+            "max": 133276.0
+          },
+          "sequencer_wait_cpu_ns": {
+            "count": 8114,
+            "mean": 1541.41,
+            "p50": 844.0,
+            "p90": 3167.4,
+            "p99": 7743.7,
+            "min": 564.0,
+            "max": 20781.0
+          },
+          "sequencer_hold_wall_ns": {
+            "count": 8114,
+            "mean": 12773.91,
+            "p50": 12160.0,
+            "p90": 14747.2,
+            "p99": 24984.09,
+            "min": 8481.0,
+            "max": 81874.0
+          },
+          "sequencer_hold_cpu_ns": {
+            "count": 8114,
+            "mean": 12606.47,
+            "p50": 12155.0,
+            "p90": 14739.7,
+            "p99": 20968.71,
+            "min": 8490.0,
+            "max": 30237.0
+          },
+          "commit_setup_wall_ns": {
+            "count": 8114,
+            "mean": 2476.99,
+            "p50": 2465.0,
+            "p90": 2637.0,
+            "p99": 2981.57,
+            "min": 1745.0,
+            "max": 14937.0
+          },
+          "commit_setup_cpu_ns": {
+            "count": 8114,
+            "mean": 2467.64,
+            "p50": 2459.5,
+            "p90": 2634.0,
+            "p99": 2985.74,
+            "min": 1729.0,
+            "max": 12571.0
+          },
+          "commit_setup_check_routable_wall_ns": {
+            "count": 8114,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "commit_setup_check_routable_cpu_ns": {
+            "count": 8114,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "commit_setup_recorded_at_wall_ns": {
+            "count": 8114,
+            "mean": 589.57,
+            "p50": 580.0,
+            "p90": 658.0,
+            "p99": 771.0,
+            "min": 367.0,
+            "max": 8205.0
+          },
+          "commit_setup_recorded_at_cpu_ns": {
+            "count": 8114,
+            "mean": 600.99,
+            "p50": 592.0,
+            "p90": 671.0,
+            "p99": 781.74,
+            "min": 371.0,
+            "max": 8731.0
+          },
+          "commit_setup_reserve_ts_wall_ns": {
+            "count": 8114,
+            "mean": 496.29,
+            "p50": 486.0,
+            "p90": 547.0,
+            "p99": 681.74,
+            "min": 305.0,
+            "max": 9691.0
+          },
+          "commit_setup_reserve_ts_cpu_ns": {
+            "count": 8114,
+            "mean": 510.93,
+            "p50": 503.0,
+            "p90": 565.0,
+            "p99": 701.87,
+            "min": 318.0,
+            "max": 8230.0
+          },
+          "admission_wall_ns": {
+            "count": 8114,
+            "mean": 8720.68,
+            "p50": 8067.0,
+            "p90": 10526.7,
+            "p99": 20354.74,
+            "min": 5481.0,
+            "max": 78160.0
+          },
+          "admission_cpu_ns": {
+            "count": 8114,
+            "mean": 8584.68,
+            "p50": 8095.0,
+            "p90": 10551.7,
+            "p99": 16320.53,
+            "min": 5494.0,
+            "max": 25653.0
+          },
+          "admit_reserve_resources_wall_ns": {
+            "count": 8114,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_reserve_resources_cpu_ns": {
+            "count": 8114,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_data_buffer_acquire_wall_ns": {
+            "count": 8114,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_data_buffer_acquire_cpu_ns": {
+            "count": 8114,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_coordinator_enter_and_alloc_lock_wall_ns": {
+            "count": 8114,
+            "mean": 847.04,
+            "p50": 564.0,
+            "p90": 848.0,
+            "p99": 9601.99,
+            "min": 380.0,
+            "max": 70750.0
+          },
+          "admit_coordinator_enter_and_alloc_lock_cpu_ns": {
+            "count": 8114,
+            "mean": 724.38,
+            "p50": 582.0,
+            "p90": 869.0,
+            "p99": 4291.87,
+            "min": 392.0,
+            "max": 15324.0
+          },
+          "admit_deferred_alloc_wall_ns": {
+            "count": 8114,
+            "mean": 499.69,
+            "p50": 493.0,
+            "p90": 567.0,
+            "p99": 662.0,
+            "min": 298.0,
+            "max": 9495.0
+          },
+          "admit_deferred_alloc_cpu_ns": {
+            "count": 8114,
+            "mean": 513.48,
+            "p50": 506.0,
+            "p90": 587.0,
+            "p99": 707.87,
+            "min": 301.0,
+            "max": 8943.0
+          },
+          "admit_register_callback_wall_ns": {
+            "count": 8114,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_register_callback_cpu_ns": {
+            "count": 8114,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_ticket_publish_and_signal_wall_ns": {
+            "count": 8114,
+            "mean": 819.28,
+            "p50": 791.0,
+            "p90": 977.0,
+            "p99": 1201.74,
+            "min": 471.0,
+            "max": 14837.0
+          },
+          "admit_ticket_publish_and_signal_cpu_ns": {
+            "count": 8114,
+            "mean": 785.2,
+            "p50": 758.0,
+            "p90": 941.0,
+            "p99": 1152.87,
+            "min": 455.0,
+            "max": 12870.0
+          },
+          "admit_state_drop_wall_ns": {
+            "count": 8114,
+            "mean": 986.01,
+            "p50": 555.0,
+            "p90": 2402.0,
+            "p99": 3745.57,
+            "min": 336.0,
+            "max": 50644.0
+          },
+          "admit_state_drop_cpu_ns": {
+            "count": 8114,
+            "mean": 983.83,
+            "p50": 557.0,
+            "p90": 2414.7,
+            "p99": 3771.92,
+            "min": 340.0,
+            "max": 13797.0
+          },
+          "admit_ticket_resources_wall_ns": {
+            "count": 8114,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_ticket_resources_cpu_ns": {
+            "count": 8114,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_frame_job_construct_wall_ns": {
+            "count": 8114,
+            "mean": 459.6,
+            "p50": 458.0,
+            "p90": 515.0,
+            "p99": 577.0,
+            "min": 304.0,
+            "max": 9940.0
+          },
+          "admit_frame_job_construct_cpu_ns": {
+            "count": 8114,
+            "mean": 475.16,
+            "p50": 472.0,
+            "p90": 532.0,
+            "p99": 593.0,
+            "min": 312.0,
+            "max": 10033.0
+          },
+          "admit_wal_finish_wall_ns": {
+            "count": 8114,
+            "mean": 504.84,
+            "p50": 493.0,
+            "p90": 566.7,
+            "p99": 651.74,
+            "min": 298.0,
+            "max": 11208.0
+          },
+          "admit_wal_finish_cpu_ns": {
+            "count": 8114,
+            "mean": 510.4,
+            "p50": 500.0,
+            "p90": 575.0,
+            "p99": 658.0,
+            "min": 303.0,
+            "max": 12622.0
+          },
+          "frame_finish_wall_ns": {
+            "count": 8114,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "frame_finish_cpu_ns": {
+            "count": 8114,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_logical_encode_wall_ns": {
+            "count": 8114,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_logical_encode_cpu_ns": {
+            "count": 8114,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_digest_ready_wall_ns": {
+            "count": 8114,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_digest_ready_cpu_ns": {
+            "count": 8114,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_frame_encode_wall_ns": {
+            "count": 8114,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_frame_encode_cpu_ns": {
+            "count": 8114,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_frames_ready_submit_wall_ns": {
+            "count": 8114,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_frames_ready_submit_cpu_ns": {
+            "count": 8114,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "producer_total_wall_ns": {
+            "count": 8114,
+            "mean": 18872.06,
+            "p50": 17160.0,
+            "p90": 23139.2,
+            "p99": 47821.24,
+            "min": 10763.0,
+            "max": 148197.0
+          },
+          "producer_total_cpu_ns": {
+            "count": 8114,
+            "mean": 17634.64,
+            "p50": 16903.0,
+            "p90": 21210.1,
+            "p99": 27886.27,
+            "min": 10765.0,
+            "max": 36624.0
+          }
+        },
+        "residuals_ns": {
+          "sequencer_hold_unattributed_wall_ns": {
+            "count": 8114,
+            "mean": 1576.25,
+            "p50": 1568.0,
+            "p90": 1680.0,
+            "p99": 1809.87,
+            "min": 1030.0,
+            "max": 13313.0
+          },
+          "sequencer_hold_unattributed_cpu_ns": {
+            "count": 8114,
+            "mean": 1554.16,
+            "p50": 1549.0,
+            "p90": 1655.0,
+            "p99": 1778.61,
+            "min": 1037.0,
+            "max": 11481.0
+          },
+          "commit_setup_unattributed_wall_ns": {
+            "count": 8114,
+            "mean": 1391.13,
+            "p50": 1385.0,
+            "p90": 1492.0,
+            "p99": 1615.0,
+            "min": 973.0,
+            "max": 13869.0
+          },
+          "commit_setup_unattributed_cpu_ns": {
+            "count": 8114,
+            "mean": 1355.71,
+            "p50": 1349.5,
+            "p90": 1456.0,
+            "p99": 1582.87,
+            "min": 954.0,
+            "max": 11388.0
+          },
+          "admission_unattributed_wall_ns": {
+            "count": 8114,
+            "mean": 4604.22,
+            "p50": 4564.0,
+            "p90": 4884.0,
+            "p99": 8389.0,
+            "min": 3087.0,
+            "max": 18207.0
+          },
+          "admission_unattributed_cpu_ns": {
+            "count": 8114,
+            "mean": 4592.23,
+            "p50": 4562.0,
+            "p90": 4877.0,
+            "p99": 8082.74,
+            "min": 3101.0,
+            "max": 16878.0
+          }
+        }
+      }
+    },
+    "c1024_A_outer_only": {
+      "cell": "c1024",
+      "arm": "A",
+      "mode": "outer_only",
+      "runs": 4,
+      "tps_mean": 261845.93,
+      "tps_min": 260026.54,
+      "tps_max": 264144.89,
+      "p50_ms_mean": 3.85,
+      "p99_ms_mean": 5.564,
+      "p999_ms_mean": 6.813,
+      "process_cpu_us_per_op_mean": 42.724,
+      "wal_io_worker_cpu_pct_mean": 93.11,
+      "tokio_worker_cpu_sum_pct_mean": 895.65,
+      "peak_rss_mib_mean": 717.8,
+      "nvme_write_mib_s_mean": 767.71,
+      "nvme_write_iops_mean": 31286.8,
+      "nvme_write_await_ms_mean": 0.025,
+      "nvme_util_pct_mean": 69.34,
+      "attribution": {
+        "operations_seen_total": 2102189,
+        "selected_samples_total": 8210,
+        "recorded_samples_total": 8210,
+        "dropped_producer_samples_total": 0,
+        "dropped_thread_samples_total": 0,
+        "incomplete_samples_total": 0,
+        "combiner_delegate_samples_total": 0,
+        "fields_ns": {
+          "sequencer_wait_wall_ns": {
+            "count": 8210,
+            "mean": 2354.07,
+            "p50": 819.0,
+            "p90": 2981.3,
+            "p99": 28847.78,
+            "min": 512.0,
+            "max": 110355.0
+          },
+          "sequencer_wait_cpu_ns": {
+            "count": 8210,
+            "mean": 1529.93,
+            "p50": 837.0,
+            "p90": 2967.4,
+            "p99": 7626.83,
+            "min": 520.0,
+            "max": 21270.0
+          },
+          "sequencer_hold_wall_ns": {
+            "count": 8210,
+            "mean": 2051.02,
+            "p50": 1765.0,
+            "p90": 2294.0,
+            "p99": 10278.23,
+            "min": 994.0,
+            "max": 34340.0
+          },
+          "sequencer_hold_cpu_ns": {
+            "count": 8210,
+            "mean": 2009.14,
+            "p50": 1837.0,
+            "p90": 2370.0,
+            "p99": 6087.46,
+            "min": 1026.0,
+            "max": 18630.0
+          },
+          "commit_setup_wall_ns": {
+            "count": 8210,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "commit_setup_cpu_ns": {
+            "count": 8210,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "commit_setup_check_routable_wall_ns": {
+            "count": 8210,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "commit_setup_check_routable_cpu_ns": {
+            "count": 8210,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "commit_setup_recorded_at_wall_ns": {
+            "count": 8210,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "commit_setup_recorded_at_cpu_ns": {
+            "count": 8210,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "commit_setup_reserve_ts_wall_ns": {
+            "count": 8210,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "commit_setup_reserve_ts_cpu_ns": {
+            "count": 8210,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admission_wall_ns": {
+            "count": 8210,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admission_cpu_ns": {
+            "count": 8210,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_reserve_resources_wall_ns": {
+            "count": 8210,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_reserve_resources_cpu_ns": {
+            "count": 8210,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_data_buffer_acquire_wall_ns": {
+            "count": 8210,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_data_buffer_acquire_cpu_ns": {
+            "count": 8210,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_coordinator_enter_and_alloc_lock_wall_ns": {
+            "count": 8210,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_coordinator_enter_and_alloc_lock_cpu_ns": {
+            "count": 8210,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_deferred_alloc_wall_ns": {
+            "count": 8210,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_deferred_alloc_cpu_ns": {
+            "count": 8210,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_register_callback_wall_ns": {
+            "count": 8210,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_register_callback_cpu_ns": {
+            "count": 8210,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_ticket_publish_and_signal_wall_ns": {
+            "count": 8210,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_ticket_publish_and_signal_cpu_ns": {
+            "count": 8210,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_state_drop_wall_ns": {
+            "count": 8210,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_state_drop_cpu_ns": {
+            "count": 8210,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_ticket_resources_wall_ns": {
+            "count": 8210,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_ticket_resources_cpu_ns": {
+            "count": 8210,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_frame_job_construct_wall_ns": {
+            "count": 8210,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_frame_job_construct_cpu_ns": {
+            "count": 8210,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_wal_finish_wall_ns": {
+            "count": 8210,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_wal_finish_cpu_ns": {
+            "count": 8210,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "frame_finish_wall_ns": {
+            "count": 8210,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "frame_finish_cpu_ns": {
+            "count": 8210,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_logical_encode_wall_ns": {
+            "count": 8210,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_logical_encode_cpu_ns": {
+            "count": 8210,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_digest_ready_wall_ns": {
+            "count": 8210,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_digest_ready_cpu_ns": {
+            "count": 8210,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_frame_encode_wall_ns": {
+            "count": 8210,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_frame_encode_cpu_ns": {
+            "count": 8210,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_frames_ready_submit_wall_ns": {
+            "count": 8210,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_frames_ready_submit_cpu_ns": {
+            "count": 8210,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "producer_total_wall_ns": {
+            "count": 8210,
+            "mean": 6866.21,
+            "p50": 5107.0,
+            "p90": 8585.2,
+            "p99": 35388.96,
+            "min": 2920.0,
+            "max": 114742.0
+          },
+          "producer_total_cpu_ns": {
+            "count": 8210,
+            "mean": 5663.99,
+            "p50": 4830.0,
+            "p90": 8105.2,
+            "p99": 13822.67,
+            "min": 2891.0,
+            "max": 36105.0
+          }
+        },
+        "residuals_ns": {
+          "sequencer_hold_unattributed_wall_ns": {
+            "count": 8210,
+            "mean": 2051.02,
+            "p50": 1765.0,
+            "p90": 2294.0,
+            "p99": 10278.23,
+            "min": 994.0,
+            "max": 34340.0
+          },
+          "sequencer_hold_unattributed_cpu_ns": {
+            "count": 8210,
+            "mean": 2009.14,
+            "p50": 1837.0,
+            "p90": 2370.0,
+            "p99": 6087.46,
+            "min": 1026.0,
+            "max": 18630.0
+          },
+          "commit_setup_unattributed_wall_ns": {
+            "count": 8210,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "commit_setup_unattributed_cpu_ns": {
+            "count": 8210,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admission_unattributed_wall_ns": {
+            "count": 8210,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admission_unattributed_cpu_ns": {
+            "count": 8210,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          }
+        }
+      }
+    },
+    "c1024_A_release": {
+      "cell": "c1024",
+      "arm": "A",
+      "mode": "release",
+      "runs": 4,
+      "tps_mean": 303113.23,
+      "tps_min": 291535.44,
+      "tps_max": 310868.69,
+      "p50_ms_mean": 3.322,
+      "p99_ms_mean": 4.988,
+      "p999_ms_mean": 6.104,
+      "process_cpu_us_per_op_mean": 37.405,
+      "wal_io_worker_cpu_pct_mean": 90.94,
+      "tokio_worker_cpu_sum_pct_mean": 900.64,
+      "peak_rss_mib_mean": 820.75,
+      "nvme_write_mib_s_mean": 882.58,
+      "nvme_write_iops_mean": 34539.0,
+      "nvme_write_await_ms_mean": 0.025,
+      "nvme_util_pct_mean": 67.97
+    },
+    "c1024_B_bench_off": {
+      "cell": "c1024",
+      "arm": "B",
+      "mode": "bench_off",
+      "runs": 4,
+      "tps_mean": 353090.21,
+      "tps_min": 350230.65,
+      "tps_max": 355219.07,
+      "p50_ms_mean": 2.839,
+      "p99_ms_mean": 4.919,
+      "p999_ms_mean": 6.082,
+      "process_cpu_us_per_op_mean": 32.742,
+      "wal_io_worker_cpu_pct_mean": 166.94,
+      "tokio_worker_cpu_sum_pct_mean": 967.2,
+      "peak_rss_mib_mean": 891.29,
+      "nvme_write_mib_s_mean": 1138.73,
+      "nvme_write_iops_mean": 65894.2,
+      "nvme_write_await_ms_mean": 0.024,
+      "nvme_util_pct_mean": 77.81
+    },
+    "c1024_B_full_attr": {
+      "cell": "c1024",
+      "arm": "B",
+      "mode": "full_attr",
+      "runs": 4,
+      "tps_mean": 352370.69,
+      "tps_min": 349031.6,
+      "tps_max": 354168.66,
+      "p50_ms_mean": 2.853,
+      "p99_ms_mean": 4.783,
+      "p999_ms_mean": 5.608,
+      "process_cpu_us_per_op_mean": 32.599,
+      "wal_io_worker_cpu_pct_mean": 167.07,
+      "tokio_worker_cpu_sum_pct_mean": 959.13,
+      "peak_rss_mib_mean": 891.5,
+      "nvme_write_mib_s_mean": 1134.74,
+      "nvme_write_iops_mean": 64783.4,
+      "nvme_write_await_ms_mean": 0.023,
+      "nvme_util_pct_mean": 77.86,
+      "attribution": {
+        "operations_seen_total": 2825752,
+        "selected_samples_total": 11036,
+        "recorded_samples_total": 11036,
+        "dropped_producer_samples_total": 0,
+        "dropped_thread_samples_total": 0,
+        "incomplete_samples_total": 0,
+        "combiner_delegate_samples_total": 0,
+        "fields_ns": {
+          "sequencer_wait_wall_ns": {
+            "count": 11036,
+            "mean": 1562.6,
+            "p50": 610.0,
+            "p90": 2335.5,
+            "p99": 22331.25,
+            "min": 340.0,
+            "max": 95274.0
+          },
+          "sequencer_wait_cpu_ns": {
+            "count": 11036,
+            "mean": 1162.1,
+            "p50": 618.0,
+            "p90": 2352.5,
+            "p99": 7054.85,
+            "min": 351.0,
+            "max": 17960.0
+          },
+          "sequencer_hold_wall_ns": {
+            "count": 11036,
+            "mean": 11386.33,
+            "p50": 11010.0,
+            "p90": 12311.5,
+            "p99": 21606.9,
+            "min": 7687.0,
+            "max": 46206.0
+          },
+          "sequencer_hold_cpu_ns": {
+            "count": 11036,
+            "mean": 11307.79,
+            "p50": 11009.0,
+            "p90": 12312.0,
+            "p99": 19119.1,
+            "min": 7699.0,
+            "max": 31242.0
+          },
+          "commit_setup_wall_ns": {
+            "count": 11036,
+            "mean": 3110.16,
+            "p50": 3068.5,
+            "p90": 3276.0,
+            "p99": 3852.95,
+            "min": 2195.0,
+            "max": 17524.0
+          },
+          "commit_setup_cpu_ns": {
+            "count": 11036,
+            "mean": 3108.7,
+            "p50": 3075.0,
+            "p90": 3284.0,
+            "p99": 3838.3,
+            "min": 2206.0,
+            "max": 13119.0
+          },
+          "commit_setup_check_routable_wall_ns": {
+            "count": 11036,
+            "mean": 482.38,
+            "p50": 472.0,
+            "p90": 540.0,
+            "p99": 629.3,
+            "min": 297.0,
+            "max": 8065.0
+          },
+          "commit_setup_check_routable_cpu_ns": {
+            "count": 11036,
+            "mean": 503.66,
+            "p50": 497.0,
+            "p90": 569.0,
+            "p99": 653.0,
+            "min": 307.0,
+            "max": 8027.0
+          },
+          "commit_setup_recorded_at_wall_ns": {
+            "count": 11036,
+            "mean": 550.12,
+            "p50": 533.0,
+            "p90": 608.0,
+            "p99": 713.65,
+            "min": 341.0,
+            "max": 14185.0
+          },
+          "commit_setup_recorded_at_cpu_ns": {
+            "count": 11036,
+            "mean": 561.51,
+            "p50": 547.0,
+            "p90": 623.0,
+            "p99": 728.65,
+            "min": 347.0,
+            "max": 10023.0
+          },
+          "commit_setup_reserve_ts_wall_ns": {
+            "count": 11036,
+            "mean": 475.86,
+            "p50": 462.0,
+            "p90": 523.0,
+            "p99": 676.0,
+            "min": 319.0,
+            "max": 11838.0
+          },
+          "commit_setup_reserve_ts_cpu_ns": {
+            "count": 11036,
+            "mean": 486.58,
+            "p50": 474.0,
+            "p90": 538.0,
+            "p99": 696.0,
+            "min": 327.0,
+            "max": 9105.0
+          },
+          "admission_wall_ns": {
+            "count": 11036,
+            "mean": 6887.03,
+            "p50": 6557.0,
+            "p90": 7498.5,
+            "p99": 15371.45,
+            "min": 4353.0,
+            "max": 41582.0
+          },
+          "admission_cpu_ns": {
+            "count": 11036,
+            "mean": 6838.36,
+            "p50": 6574.0,
+            "p90": 7518.5,
+            "p99": 13584.65,
+            "min": 4360.0,
+            "max": 26527.0
+          },
+          "admit_reserve_resources_wall_ns": {
+            "count": 11036,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_reserve_resources_cpu_ns": {
+            "count": 11036,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_data_buffer_acquire_wall_ns": {
+            "count": 11036,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_data_buffer_acquire_cpu_ns": {
+            "count": 11036,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_coordinator_enter_and_alloc_lock_wall_ns": {
+            "count": 11036,
+            "mean": 705.66,
+            "p50": 583.0,
+            "p90": 702.0,
+            "p99": 2925.15,
+            "min": 381.0,
+            "max": 35206.0
+          },
+          "admit_coordinator_enter_and_alloc_lock_cpu_ns": {
+            "count": 11036,
+            "mean": 672.21,
+            "p50": 600.0,
+            "p90": 722.0,
+            "p99": 2993.05,
+            "min": 403.0,
+            "max": 13245.0
+          },
+          "admit_deferred_alloc_wall_ns": {
+            "count": 11036,
+            "mean": 499.64,
+            "p50": 491.0,
+            "p90": 561.0,
+            "p99": 655.65,
+            "min": 305.0,
+            "max": 8559.0
+          },
+          "admit_deferred_alloc_cpu_ns": {
+            "count": 11036,
+            "mean": 510.29,
+            "p50": 501.0,
+            "p90": 575.0,
+            "p99": 685.0,
+            "min": 315.0,
+            "max": 8646.0
+          },
+          "admit_register_callback_wall_ns": {
+            "count": 11036,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_register_callback_cpu_ns": {
+            "count": 11036,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_ticket_publish_and_signal_wall_ns": {
+            "count": 11036,
+            "mean": 715.7,
+            "p50": 689.0,
+            "p90": 839.0,
+            "p99": 1037.6,
+            "min": 428.0,
+            "max": 11596.0
+          },
+          "admit_ticket_publish_and_signal_cpu_ns": {
+            "count": 11036,
+            "mean": 682.11,
+            "p50": 657.0,
+            "p90": 801.0,
+            "p99": 1001.0,
+            "min": 426.0,
+            "max": 10494.0
+          },
+          "admit_state_drop_wall_ns": {
+            "count": 11036,
+            "mean": 658.55,
+            "p50": 526.0,
+            "p90": 650.0,
+            "p99": 3090.25,
+            "min": 339.0,
+            "max": 15674.0
+          },
+          "admit_state_drop_cpu_ns": {
+            "count": 11036,
+            "mean": 659.74,
+            "p50": 528.0,
+            "p90": 657.0,
+            "p99": 3099.6,
+            "min": 336.0,
+            "max": 13740.0
+          },
+          "admit_ticket_resources_wall_ns": {
+            "count": 11036,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_ticket_resources_cpu_ns": {
+            "count": 11036,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_frame_job_construct_wall_ns": {
+            "count": 11036,
+            "mean": 467.42,
+            "p50": 461.0,
+            "p90": 516.0,
+            "p99": 587.0,
+            "min": 304.0,
+            "max": 8635.0
+          },
+          "admit_frame_job_construct_cpu_ns": {
+            "count": 11036,
+            "mean": 485.42,
+            "p50": 480.0,
+            "p90": 536.0,
+            "p99": 607.0,
+            "min": 307.0,
+            "max": 9731.0
+          },
+          "admit_wal_finish_wall_ns": {
+            "count": 11036,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_wal_finish_cpu_ns": {
+            "count": 11036,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "frame_finish_wall_ns": {
+            "count": 11036,
+            "mean": 4755.91,
+            "p50": 4286.0,
+            "p90": 6278.0,
+            "p99": 11350.5,
+            "min": 2956.0,
+            "max": 62721.0
+          },
+          "frame_finish_cpu_ns": {
+            "count": 11036,
+            "mean": 4747.33,
+            "p50": 4320.0,
+            "p90": 6303.0,
+            "p99": 10375.75,
+            "min": 2980.0,
+            "max": 22740.0
+          },
+          "v8_logical_encode_wall_ns": {
+            "count": 11036,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_logical_encode_cpu_ns": {
+            "count": 11036,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_digest_ready_wall_ns": {
+            "count": 11036,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_digest_ready_cpu_ns": {
+            "count": 11036,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_frame_encode_wall_ns": {
+            "count": 11036,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_frame_encode_cpu_ns": {
+            "count": 11036,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_frames_ready_submit_wall_ns": {
+            "count": 11036,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_frames_ready_submit_cpu_ns": {
+            "count": 11036,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "producer_total_wall_ns": {
+            "count": 11036,
+            "mean": 21905.26,
+            "p50": 20614.0,
+            "p90": 25460.5,
+            "p99": 46119.7,
+            "min": 13166.0,
+            "max": 117519.0
+          },
+          "producer_total_cpu_ns": {
+            "count": 11036,
+            "mean": 21153.33,
+            "p50": 20417.0,
+            "p90": 24645.0,
+            "p99": 31978.2,
+            "min": 13108.0,
+            "max": 43943.0
+          }
+        },
+        "residuals_ns": {
+          "sequencer_hold_unattributed_wall_ns": {
+            "count": 11036,
+            "mean": 1389.14,
+            "p50": 1369.0,
+            "p90": 1462.0,
+            "p99": 1588.65,
+            "min": 988.0,
+            "max": 11773.0
+          },
+          "sequencer_hold_unattributed_cpu_ns": {
+            "count": 11036,
+            "mean": 1360.73,
+            "p50": 1344.0,
+            "p90": 1433.0,
+            "p99": 1568.65,
+            "min": 973.0,
+            "max": 11618.0
+          },
+          "commit_setup_unattributed_wall_ns": {
+            "count": 11036,
+            "mean": 1601.8,
+            "p50": 1587.0,
+            "p90": 1697.0,
+            "p99": 1828.0,
+            "min": 1145.0,
+            "max": 14635.0
+          },
+          "commit_setup_unattributed_cpu_ns": {
+            "count": 11036,
+            "mean": 1556.94,
+            "p50": 1545.0,
+            "p90": 1644.0,
+            "p99": 1777.3,
+            "min": 1121.0,
+            "max": 11585.0
+          },
+          "admission_unattributed_wall_ns": {
+            "count": 11036,
+            "mean": 3840.05,
+            "p50": 3745.0,
+            "p90": 4071.5,
+            "p99": 8871.95,
+            "min": 2418.0,
+            "max": 23236.0
+          },
+          "admission_unattributed_cpu_ns": {
+            "count": 11036,
+            "mean": 3828.59,
+            "p50": 3739.0,
+            "p90": 4064.5,
+            "p99": 7728.55,
+            "min": 2431.0,
+            "max": 19472.0
+          }
+        }
+      }
+    },
+    "c1024_B_outer_only": {
+      "cell": "c1024",
+      "arm": "B",
+      "mode": "outer_only",
+      "runs": 4,
+      "tps_mean": 360953.38,
+      "tps_min": 359638.96,
+      "tps_max": 363925.15,
+      "p50_ms_mean": 2.782,
+      "p99_ms_mean": 4.74,
+      "p999_ms_mean": 5.501,
+      "process_cpu_us_per_op_mean": 32.188,
+      "wal_io_worker_cpu_pct_mean": 167.34,
+      "tokio_worker_cpu_sum_pct_mean": 970.56,
+      "peak_rss_mib_mean": 912.13,
+      "nvme_write_mib_s_mean": 1157.34,
+      "nvme_write_iops_mean": 65353.1,
+      "nvme_write_await_ms_mean": 0.023,
+      "nvme_util_pct_mean": 78.45,
+      "attribution": {
+        "operations_seen_total": 2894900,
+        "selected_samples_total": 11306,
+        "recorded_samples_total": 11306,
+        "dropped_producer_samples_total": 0,
+        "dropped_thread_samples_total": 0,
+        "incomplete_samples_total": 0,
+        "combiner_delegate_samples_total": 0,
+        "fields_ns": {
+          "sequencer_wait_wall_ns": {
+            "count": 11306,
+            "mean": 1632.37,
+            "p50": 602.0,
+            "p90": 2364.5,
+            "p99": 21471.65,
+            "min": 331.0,
+            "max": 724448.0
+          },
+          "sequencer_wait_cpu_ns": {
+            "count": 11306,
+            "mean": 1159.17,
+            "p50": 613.0,
+            "p90": 2371.5,
+            "p99": 7025.9,
+            "min": 343.0,
+            "max": 14676.0
+          },
+          "sequencer_hold_wall_ns": {
+            "count": 11306,
+            "mean": 1679.18,
+            "p50": 1514.0,
+            "p90": 1903.0,
+            "p99": 4986.4,
+            "min": 849.0,
+            "max": 41423.0
+          },
+          "sequencer_hold_cpu_ns": {
+            "count": 11306,
+            "mean": 1669.51,
+            "p50": 1544.0,
+            "p90": 1932.0,
+            "p99": 4995.6,
+            "min": 856.0,
+            "max": 15188.0
+          },
+          "commit_setup_wall_ns": {
+            "count": 11306,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "commit_setup_cpu_ns": {
+            "count": 11306,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "commit_setup_check_routable_wall_ns": {
+            "count": 11306,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "commit_setup_check_routable_cpu_ns": {
+            "count": 11306,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "commit_setup_recorded_at_wall_ns": {
+            "count": 11306,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "commit_setup_recorded_at_cpu_ns": {
+            "count": 11306,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "commit_setup_reserve_ts_wall_ns": {
+            "count": 11306,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "commit_setup_reserve_ts_cpu_ns": {
+            "count": 11306,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admission_wall_ns": {
+            "count": 11306,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admission_cpu_ns": {
+            "count": 11306,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_reserve_resources_wall_ns": {
+            "count": 11306,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_reserve_resources_cpu_ns": {
+            "count": 11306,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_data_buffer_acquire_wall_ns": {
+            "count": 11306,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_data_buffer_acquire_cpu_ns": {
+            "count": 11306,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_coordinator_enter_and_alloc_lock_wall_ns": {
+            "count": 11306,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_coordinator_enter_and_alloc_lock_cpu_ns": {
+            "count": 11306,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_deferred_alloc_wall_ns": {
+            "count": 11306,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_deferred_alloc_cpu_ns": {
+            "count": 11306,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_register_callback_wall_ns": {
+            "count": 11306,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_register_callback_cpu_ns": {
+            "count": 11306,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_ticket_publish_and_signal_wall_ns": {
+            "count": 11306,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_ticket_publish_and_signal_cpu_ns": {
+            "count": 11306,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_state_drop_wall_ns": {
+            "count": 11306,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_state_drop_cpu_ns": {
+            "count": 11306,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_ticket_resources_wall_ns": {
+            "count": 11306,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_ticket_resources_cpu_ns": {
+            "count": 11306,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_frame_job_construct_wall_ns": {
+            "count": 11306,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_frame_job_construct_cpu_ns": {
+            "count": 11306,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_wal_finish_wall_ns": {
+            "count": 11306,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_wal_finish_cpu_ns": {
+            "count": 11306,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "frame_finish_wall_ns": {
+            "count": 11306,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "frame_finish_cpu_ns": {
+            "count": 11306,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_logical_encode_wall_ns": {
+            "count": 11306,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_logical_encode_cpu_ns": {
+            "count": 11306,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_digest_ready_wall_ns": {
+            "count": 11306,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_digest_ready_cpu_ns": {
+            "count": 11306,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_frame_encode_wall_ns": {
+            "count": 11306,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_frame_encode_cpu_ns": {
+            "count": 11306,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_frames_ready_submit_wall_ns": {
+            "count": 11306,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_frames_ready_submit_cpu_ns": {
+            "count": 11306,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "producer_total_wall_ns": {
+            "count": 11306,
+            "mean": 9596.19,
+            "p50": 8271.0,
+            "p90": 11657.0,
+            "p99": 33802.1,
+            "min": 5057.0,
+            "max": 744983.0
+          },
+          "producer_total_cpu_ns": {
+            "count": 11306,
+            "mean": 8860.65,
+            "p50": 8133.5,
+            "p90": 11407.5,
+            "p99": 18732.8,
+            "min": 5020.0,
+            "max": 51493.0
+          }
+        },
+        "residuals_ns": {
+          "sequencer_hold_unattributed_wall_ns": {
+            "count": 11306,
+            "mean": 1679.18,
+            "p50": 1514.0,
+            "p90": 1903.0,
+            "p99": 4986.4,
+            "min": 849.0,
+            "max": 41423.0
+          },
+          "sequencer_hold_unattributed_cpu_ns": {
+            "count": 11306,
+            "mean": 1669.51,
+            "p50": 1544.0,
+            "p90": 1932.0,
+            "p99": 4995.6,
+            "min": 856.0,
+            "max": 15188.0
+          },
+          "commit_setup_unattributed_wall_ns": {
+            "count": 11306,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "commit_setup_unattributed_cpu_ns": {
+            "count": 11306,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admission_unattributed_wall_ns": {
+            "count": 11306,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admission_unattributed_cpu_ns": {
+            "count": 11306,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          }
+        }
+      }
+    },
+    "c1024_B_release": {
+      "cell": "c1024",
+      "arm": "B",
+      "mode": "release",
+      "runs": 4,
+      "tps_mean": 377944.92,
+      "tps_min": 374695.24,
+      "tps_max": 380839.43,
+      "p50_ms_mean": 2.63,
+      "p99_ms_mean": 4.612,
+      "p999_ms_mean": 5.405,
+      "process_cpu_us_per_op_mean": 30.552,
+      "wal_io_worker_cpu_pct_mean": 160.34,
+      "tokio_worker_cpu_sum_pct_mean": 969.82,
+      "peak_rss_mib_mean": 948.75,
+      "nvme_write_mib_s_mean": 1240.93,
+      "nvme_write_iops_mean": 81240.2,
+      "nvme_write_await_ms_mean": 0.023,
+      "nvme_util_pct_mean": 80.82
+    },
+    "c1024_E_bench_off": {
+      "cell": "c1024",
+      "arm": "E",
+      "mode": "bench_off",
+      "runs": 4,
+      "tps_mean": 357113.39,
+      "tps_min": 353781.75,
+      "tps_max": 363779.38,
+      "p50_ms_mean": 2.776,
+      "p99_ms_mean": 4.662,
+      "p999_ms_mean": 5.444,
+      "process_cpu_us_per_op_mean": 34.361,
+      "wal_io_worker_cpu_pct_mean": 271.25,
+      "tokio_worker_cpu_sum_pct_mean": 919.52,
+      "peak_rss_mib_mean": 902.48,
+      "nvme_write_mib_s_mean": 1457.58,
+      "nvme_write_iops_mean": 140813.6,
+      "nvme_write_await_ms_mean": 0.022,
+      "nvme_util_pct_mean": 94.47
+    },
+    "c1024_E_full_attr": {
+      "cell": "c1024",
+      "arm": "E",
+      "mode": "full_attr",
+      "runs": 4,
+      "tps_mean": 353438.56,
+      "tps_min": 351442.53,
+      "tps_max": 356153.41,
+      "p50_ms_mean": 2.805,
+      "p99_ms_mean": 4.457,
+      "p999_ms_mean": 5.241,
+      "process_cpu_us_per_op_mean": 34.556,
+      "wal_io_worker_cpu_pct_mean": 269.58,
+      "tokio_worker_cpu_sum_pct_mean": 914.99,
+      "peak_rss_mib_mean": 895.52,
+      "nvme_write_mib_s_mean": 1442.5,
+      "nvme_write_iops_mean": 139571.8,
+      "nvme_write_await_ms_mean": 0.022,
+      "nvme_util_pct_mean": 94.36,
+      "attribution": {
+        "operations_seen_total": 2834396,
+        "selected_samples_total": 11071,
+        "recorded_samples_total": 11071,
+        "dropped_producer_samples_total": 0,
+        "dropped_thread_samples_total": 0,
+        "incomplete_samples_total": 0,
+        "combiner_delegate_samples_total": 0,
+        "fields_ns": {
+          "sequencer_wait_wall_ns": {
+            "count": 11071,
+            "mean": 4275.42,
+            "p50": 820.0,
+            "p90": 11360.0,
+            "p99": 50072.8,
+            "min": 357.0,
+            "max": 332941.0
+          },
+          "sequencer_wait_cpu_ns": {
+            "count": 11071,
+            "mean": 1888.72,
+            "p50": 833.0,
+            "p90": 4299.0,
+            "p99": 10580.9,
+            "min": 358.0,
+            "max": 26068.0
+          },
+          "sequencer_hold_wall_ns": {
+            "count": 11071,
+            "mean": 12076.49,
+            "p50": 11280.0,
+            "p90": 13405.0,
+            "p99": 27808.7,
+            "min": 7854.0,
+            "max": 118379.0
+          },
+          "sequencer_hold_cpu_ns": {
+            "count": 11071,
+            "mean": 11824.75,
+            "p50": 11276.0,
+            "p90": 13400.0,
+            "p99": 21527.0,
+            "min": 7852.0,
+            "max": 40828.0
+          },
+          "commit_setup_wall_ns": {
+            "count": 11071,
+            "mean": 3344.87,
+            "p50": 3179.0,
+            "p90": 3424.0,
+            "p99": 9060.1,
+            "min": 2251.0,
+            "max": 43452.0
+          },
+          "commit_setup_cpu_ns": {
+            "count": 11071,
+            "mean": 3306.45,
+            "p50": 3186.0,
+            "p90": 3431.0,
+            "p99": 7528.6,
+            "min": 2260.0,
+            "max": 16431.0
+          },
+          "commit_setup_check_routable_wall_ns": {
+            "count": 11071,
+            "mean": 561.18,
+            "p50": 521.0,
+            "p90": 614.0,
+            "p99": 779.3,
+            "min": 339.0,
+            "max": 32819.0
+          },
+          "commit_setup_check_routable_cpu_ns": {
+            "count": 11071,
+            "mean": 583.96,
+            "p50": 554.0,
+            "p90": 650.0,
+            "p99": 833.0,
+            "min": 345.0,
+            "max": 12762.0
+          },
+          "commit_setup_recorded_at_wall_ns": {
+            "count": 11071,
+            "mean": 581.51,
+            "p50": 550.0,
+            "p90": 632.0,
+            "p99": 761.3,
+            "min": 342.0,
+            "max": 11817.0
+          },
+          "commit_setup_recorded_at_cpu_ns": {
+            "count": 11071,
+            "mean": 591.87,
+            "p50": 566.0,
+            "p90": 649.0,
+            "p99": 788.3,
+            "min": 350.0,
+            "max": 10952.0
+          },
+          "commit_setup_reserve_ts_wall_ns": {
+            "count": 11071,
+            "mean": 507.48,
+            "p50": 474.0,
+            "p90": 541.0,
+            "p99": 728.0,
+            "min": 339.0,
+            "max": 31186.0
+          },
+          "commit_setup_reserve_ts_cpu_ns": {
+            "count": 11071,
+            "mean": 513.92,
+            "p50": 488.0,
+            "p90": 556.0,
+            "p99": 755.3,
+            "min": 346.0,
+            "max": 12937.0
+          },
+          "admission_wall_ns": {
+            "count": 11071,
+            "mean": 7272.39,
+            "p50": 6677.0,
+            "p90": 7840.0,
+            "p99": 20424.8,
+            "min": 4523.0,
+            "max": 92752.0
+          },
+          "admission_cpu_ns": {
+            "count": 11071,
+            "mean": 7094.41,
+            "p50": 6697.0,
+            "p90": 7854.0,
+            "p99": 15196.5,
+            "min": 4526.0,
+            "max": 31613.0
+          },
+          "admit_reserve_resources_wall_ns": {
+            "count": 11071,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_reserve_resources_cpu_ns": {
+            "count": 11071,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_data_buffer_acquire_wall_ns": {
+            "count": 11071,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_data_buffer_acquire_cpu_ns": {
+            "count": 11071,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_coordinator_enter_and_alloc_lock_wall_ns": {
+            "count": 11071,
+            "mean": 810.79,
+            "p50": 597.0,
+            "p90": 718.0,
+            "p99": 5888.3,
+            "min": 404.0,
+            "max": 86135.0
+          },
+          "admit_coordinator_enter_and_alloc_lock_cpu_ns": {
+            "count": 11071,
+            "mean": 720.37,
+            "p50": 616.0,
+            "p90": 738.0,
+            "p99": 4032.8,
+            "min": 413.0,
+            "max": 19047.0
+          },
+          "admit_deferred_alloc_wall_ns": {
+            "count": 11071,
+            "mean": 519.2,
+            "p50": 491.0,
+            "p90": 549.0,
+            "p99": 669.3,
+            "min": 316.0,
+            "max": 29730.0
+          },
+          "admit_deferred_alloc_cpu_ns": {
+            "count": 11071,
+            "mean": 521.48,
+            "p50": 500.0,
+            "p90": 560.0,
+            "p99": 678.3,
+            "min": 314.0,
+            "max": 11832.0
+          },
+          "admit_register_callback_wall_ns": {
+            "count": 11071,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_register_callback_cpu_ns": {
+            "count": 11071,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_ticket_publish_and_signal_wall_ns": {
+            "count": 11071,
+            "mean": 713.52,
+            "p50": 673.0,
+            "p90": 797.0,
+            "p99": 1006.0,
+            "min": 464.0,
+            "max": 17350.0
+          },
+          "admit_ticket_publish_and_signal_cpu_ns": {
+            "count": 11071,
+            "mean": 677.65,
+            "p50": 643.0,
+            "p90": 758.0,
+            "p99": 984.0,
+            "min": 437.0,
+            "max": 15468.0
+          },
+          "admit_state_drop_wall_ns": {
+            "count": 11071,
+            "mean": 677.73,
+            "p50": 551.0,
+            "p90": 676.0,
+            "p99": 3165.7,
+            "min": 335.0,
+            "max": 39925.0
+          },
+          "admit_state_drop_cpu_ns": {
+            "count": 11071,
+            "mean": 670.58,
+            "p50": 557.0,
+            "p90": 684.0,
+            "p99": 3176.7,
+            "min": 348.0,
+            "max": 16558.0
+          },
+          "admit_ticket_resources_wall_ns": {
+            "count": 11071,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_ticket_resources_cpu_ns": {
+            "count": 11071,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_frame_job_construct_wall_ns": {
+            "count": 11071,
+            "mean": 492.32,
+            "p50": 466.0,
+            "p90": 518.0,
+            "p99": 605.3,
+            "min": 317.0,
+            "max": 23460.0
+          },
+          "admit_frame_job_construct_cpu_ns": {
+            "count": 11071,
+            "mean": 501.87,
+            "p50": 483.0,
+            "p90": 535.0,
+            "p99": 620.0,
+            "min": 317.0,
+            "max": 10784.0
+          },
+          "admit_wal_finish_wall_ns": {
+            "count": 11071,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_wal_finish_cpu_ns": {
+            "count": 11071,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "frame_finish_wall_ns": {
+            "count": 11071,
+            "mean": 5195.17,
+            "p50": 4514.0,
+            "p90": 6993.0,
+            "p99": 14898.3,
+            "min": 2817.0,
+            "max": 90172.0
+          },
+          "frame_finish_cpu_ns": {
+            "count": 11071,
+            "mean": 5103.81,
+            "p50": 4555.0,
+            "p90": 7004.0,
+            "p99": 12206.3,
+            "min": 2851.0,
+            "max": 20797.0
+          },
+          "v8_logical_encode_wall_ns": {
+            "count": 11071,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_logical_encode_cpu_ns": {
+            "count": 11071,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_digest_ready_wall_ns": {
+            "count": 11071,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_digest_ready_cpu_ns": {
+            "count": 11071,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_frame_encode_wall_ns": {
+            "count": 11071,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_frame_encode_cpu_ns": {
+            "count": 11071,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_frames_ready_submit_wall_ns": {
+            "count": 11071,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_frames_ready_submit_cpu_ns": {
+            "count": 11071,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "producer_total_wall_ns": {
+            "count": 11071,
+            "mean": 26238.66,
+            "p50": 21960.0,
+            "p90": 37870.0,
+            "p99": 77714.2,
+            "min": 14946.0,
+            "max": 435127.0
+          },
+          "producer_total_cpu_ns": {
+            "count": 11071,
+            "mean": 23070.67,
+            "p50": 21703.0,
+            "p90": 28805.0,
+            "p99": 38081.4,
+            "min": 14690.0,
+            "max": 57436.0
+          }
+        },
+        "residuals_ns": {
+          "sequencer_hold_unattributed_wall_ns": {
+            "count": 11071,
+            "mean": 1459.23,
+            "p50": 1398.0,
+            "p90": 1498.0,
+            "p99": 3076.8,
+            "min": 976.0,
+            "max": 36932.0
+          },
+          "sequencer_hold_unattributed_cpu_ns": {
+            "count": 11071,
+            "mean": 1423.9,
+            "p50": 1373.0,
+            "p90": 1465.0,
+            "p99": 3702.9,
+            "min": 980.0,
+            "max": 17413.0
+          },
+          "commit_setup_unattributed_wall_ns": {
+            "count": 11071,
+            "mean": 1694.69,
+            "p50": 1616.0,
+            "p90": 1735.0,
+            "p99": 5241.6,
+            "min": 1163.0,
+            "max": 41703.0
+          },
+          "commit_setup_unattributed_cpu_ns": {
+            "count": 11071,
+            "mean": 1616.69,
+            "p50": 1564.0,
+            "p90": 1673.0,
+            "p99": 4030.1,
+            "min": 1143.0,
+            "max": 14531.0
+          },
+          "admission_unattributed_wall_ns": {
+            "count": 11071,
+            "mean": 4058.83,
+            "p50": 3851.0,
+            "p90": 4181.0,
+            "p99": 10171.5,
+            "min": 2574.0,
+            "max": 47401.0
+          },
+          "admission_unattributed_cpu_ns": {
+            "count": 11071,
+            "mean": 4002.46,
+            "p50": 3849.0,
+            "p90": 4186.0,
+            "p99": 8461.6,
+            "min": 2588.0,
+            "max": 27849.0
+          }
+        }
+      }
+    },
+    "c1024_E_outer_only": {
+      "cell": "c1024",
+      "arm": "E",
+      "mode": "outer_only",
+      "runs": 4,
+      "tps_mean": 361980.34,
+      "tps_min": 360295.06,
+      "tps_max": 364008.64,
+      "p50_ms_mean": 2.736,
+      "p99_ms_mean": 4.511,
+      "p999_ms_mean": 5.357,
+      "process_cpu_us_per_op_mean": 33.912,
+      "wal_io_worker_cpu_pct_mean": 269.2,
+      "tokio_worker_cpu_sum_pct_mean": 922.53,
+      "peak_rss_mib_mean": 917.88,
+      "nvme_write_mib_s_mean": 1457.79,
+      "nvme_write_iops_mean": 138742.8,
+      "nvme_write_await_ms_mean": 0.023,
+      "nvme_util_pct_mean": 94.62,
+      "attribution": {
+        "operations_seen_total": 2902910,
+        "selected_samples_total": 11337,
+        "recorded_samples_total": 11337,
+        "dropped_producer_samples_total": 0,
+        "dropped_thread_samples_total": 0,
+        "incomplete_samples_total": 0,
+        "combiner_delegate_samples_total": 0,
+        "fields_ns": {
+          "sequencer_wait_wall_ns": {
+            "count": 11337,
+            "mean": 4347.73,
+            "p50": 793.0,
+            "p90": 11822.6,
+            "p99": 50608.8,
+            "min": 368.0,
+            "max": 217621.0
+          },
+          "sequencer_wait_cpu_ns": {
+            "count": 11337,
+            "mean": 1872.67,
+            "p50": 806.0,
+            "p90": 4365.8,
+            "p99": 10495.64,
+            "min": 374.0,
+            "max": 26321.0
+          },
+          "sequencer_hold_wall_ns": {
+            "count": 11337,
+            "mean": 1875.0,
+            "p50": 1577.0,
+            "p90": 1983.4,
+            "p99": 10327.84,
+            "min": 836.0,
+            "max": 77831.0
+          },
+          "sequencer_hold_cpu_ns": {
+            "count": 11337,
+            "mean": 1792.13,
+            "p50": 1609.0,
+            "p90": 2018.4,
+            "p99": 7099.52,
+            "min": 847.0,
+            "max": 19695.0
+          },
+          "commit_setup_wall_ns": {
+            "count": 11337,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "commit_setup_cpu_ns": {
+            "count": 11337,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "commit_setup_check_routable_wall_ns": {
+            "count": 11337,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "commit_setup_check_routable_cpu_ns": {
+            "count": 11337,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "commit_setup_recorded_at_wall_ns": {
+            "count": 11337,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "commit_setup_recorded_at_cpu_ns": {
+            "count": 11337,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "commit_setup_reserve_ts_wall_ns": {
+            "count": 11337,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "commit_setup_reserve_ts_cpu_ns": {
+            "count": 11337,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admission_wall_ns": {
+            "count": 11337,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admission_cpu_ns": {
+            "count": 11337,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_reserve_resources_wall_ns": {
+            "count": 11337,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_reserve_resources_cpu_ns": {
+            "count": 11337,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_data_buffer_acquire_wall_ns": {
+            "count": 11337,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_data_buffer_acquire_cpu_ns": {
+            "count": 11337,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_coordinator_enter_and_alloc_lock_wall_ns": {
+            "count": 11337,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_coordinator_enter_and_alloc_lock_cpu_ns": {
+            "count": 11337,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_deferred_alloc_wall_ns": {
+            "count": 11337,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_deferred_alloc_cpu_ns": {
+            "count": 11337,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_register_callback_wall_ns": {
+            "count": 11337,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_register_callback_cpu_ns": {
+            "count": 11337,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_ticket_publish_and_signal_wall_ns": {
+            "count": 11337,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_ticket_publish_and_signal_cpu_ns": {
+            "count": 11337,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_state_drop_wall_ns": {
+            "count": 11337,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_state_drop_cpu_ns": {
+            "count": 11337,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_ticket_resources_wall_ns": {
+            "count": 11337,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_ticket_resources_cpu_ns": {
+            "count": 11337,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_frame_job_construct_wall_ns": {
+            "count": 11337,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_frame_job_construct_cpu_ns": {
+            "count": 11337,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_wal_finish_wall_ns": {
+            "count": 11337,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_wal_finish_cpu_ns": {
+            "count": 11337,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "frame_finish_wall_ns": {
+            "count": 11337,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "frame_finish_cpu_ns": {
+            "count": 11337,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_logical_encode_wall_ns": {
+            "count": 11337,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_logical_encode_cpu_ns": {
+            "count": 11337,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_digest_ready_wall_ns": {
+            "count": 11337,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_digest_ready_cpu_ns": {
+            "count": 11337,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_frame_encode_wall_ns": {
+            "count": 11337,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_frame_encode_cpu_ns": {
+            "count": 11337,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_frames_ready_submit_wall_ns": {
+            "count": 11337,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_frames_ready_submit_cpu_ns": {
+            "count": 11337,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "producer_total_wall_ns": {
+            "count": 11337,
+            "mean": 13615.83,
+            "p50": 9331.0,
+            "p90": 24493.2,
+            "p99": 69109.36,
+            "min": 5649.0,
+            "max": 230044.0
+          },
+          "producer_total_cpu_ns": {
+            "count": 11337,
+            "mean": 10503.33,
+            "p50": 9149.0,
+            "p90": 15896.6,
+            "p99": 24419.76,
+            "min": 5469.0,
+            "max": 40248.0
+          }
+        },
+        "residuals_ns": {
+          "sequencer_hold_unattributed_wall_ns": {
+            "count": 11337,
+            "mean": 1875.0,
+            "p50": 1577.0,
+            "p90": 1983.4,
+            "p99": 10327.84,
+            "min": 836.0,
+            "max": 77831.0
+          },
+          "sequencer_hold_unattributed_cpu_ns": {
+            "count": 11337,
+            "mean": 1792.13,
+            "p50": 1609.0,
+            "p90": 2018.4,
+            "p99": 7099.52,
+            "min": 847.0,
+            "max": 19695.0
+          },
+          "commit_setup_unattributed_wall_ns": {
+            "count": 11337,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "commit_setup_unattributed_cpu_ns": {
+            "count": 11337,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admission_unattributed_wall_ns": {
+            "count": 11337,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admission_unattributed_cpu_ns": {
+            "count": 11337,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          }
+        }
+      }
+    },
+    "c1024_E_release": {
+      "cell": "c1024",
+      "arm": "E",
+      "mode": "release",
+      "runs": 4,
+      "tps_mean": 372365.64,
+      "tps_min": 366416.76,
+      "tps_max": 382575.73,
+      "p50_ms_mean": 2.661,
+      "p99_ms_mean": 4.738,
+      "p999_ms_mean": 5.495,
+      "process_cpu_us_per_op_mean": 32.38,
+      "wal_io_worker_cpu_pct_mean": 257.45,
+      "tokio_worker_cpu_sum_pct_mean": 909.09,
+      "peak_rss_mib_mean": 937.79,
+      "nvme_write_mib_s_mean": 1560.9,
+      "nvme_write_iops_mean": 157054.6,
+      "nvme_write_await_ms_mean": 0.022,
+      "nvme_util_pct_mean": 95.32
+    },
+    "c2048_B_bench_off": {
+      "cell": "c2048",
+      "arm": "B",
+      "mode": "bench_off",
+      "runs": 2,
+      "tps_mean": 353909.27,
+      "tps_min": 353077.59,
+      "tps_max": 354740.94,
+      "p50_ms_mean": 5.722,
+      "p99_ms_mean": 10.397,
+      "p999_ms_mean": 11.293,
+      "process_cpu_us_per_op_mean": 32.633,
+      "wal_io_worker_cpu_pct_mean": 164.42,
+      "tokio_worker_cpu_sum_pct_mean": 965.66,
+      "peak_rss_mib_mean": 901.5,
+      "nvme_write_mib_s_mean": 1131.74,
+      "nvme_write_iops_mean": 63523.4,
+      "nvme_write_await_ms_mean": 0.024,
+      "nvme_util_pct_mean": 76.61
+    },
+    "c2048_B_full_attr": {
+      "cell": "c2048",
+      "arm": "B",
+      "mode": "full_attr",
+      "runs": 2,
+      "tps_mean": 351526.92,
+      "tps_min": 350351.69,
+      "tps_max": 352702.14,
+      "p50_ms_mean": 5.749,
+      "p99_ms_mean": 10.391,
+      "p999_ms_mean": 11.265,
+      "process_cpu_us_per_op_mean": 32.692,
+      "wal_io_worker_cpu_pct_mean": 165.34,
+      "tokio_worker_cpu_sum_pct_mean": 961.8,
+      "peak_rss_mib_mean": 897.58,
+      "nvme_write_mib_s_mean": 1126.43,
+      "nvme_write_iops_mean": 62919.6,
+      "nvme_write_await_ms_mean": 0.024,
+      "nvme_util_pct_mean": 77.27,
+      "attribution": {
+        "operations_seen_total": 1412451,
+        "selected_samples_total": 5517,
+        "recorded_samples_total": 5517,
+        "dropped_producer_samples_total": 0,
+        "dropped_thread_samples_total": 0,
+        "incomplete_samples_total": 0,
+        "combiner_delegate_samples_total": 0,
+        "fields_ns": {
+          "sequencer_wait_wall_ns": {
+            "count": 5517,
+            "mean": 1625.11,
+            "p50": 612.0,
+            "p90": 2446.0,
+            "p99": 22680.08,
+            "min": 337.0,
+            "max": 92742.0
+          },
+          "sequencer_wait_cpu_ns": {
+            "count": 5517,
+            "mean": 1187.9,
+            "p50": 618.0,
+            "p90": 2475.4,
+            "p99": 7154.4,
+            "min": 340.0,
+            "max": 14888.0
+          },
+          "sequencer_hold_wall_ns": {
+            "count": 5517,
+            "mean": 11270.3,
+            "p50": 10957.0,
+            "p90": 12156.2,
+            "p99": 19619.56,
+            "min": 7503.0,
+            "max": 43315.0
+          },
+          "sequencer_hold_cpu_ns": {
+            "count": 5517,
+            "mean": 11214.35,
+            "p50": 10956.0,
+            "p90": 12153.4,
+            "p99": 18563.52,
+            "min": 7508.0,
+            "max": 30791.0
+          },
+          "commit_setup_wall_ns": {
+            "count": 5517,
+            "mean": 3101.77,
+            "p50": 3063.0,
+            "p90": 3271.0,
+            "p99": 3749.48,
+            "min": 2192.0,
+            "max": 15927.0
+          },
+          "commit_setup_cpu_ns": {
+            "count": 5517,
+            "mean": 3101.81,
+            "p50": 3070.0,
+            "p90": 3278.4,
+            "p99": 3747.52,
+            "min": 2198.0,
+            "max": 15975.0
+          },
+          "commit_setup_check_routable_wall_ns": {
+            "count": 5517,
+            "mean": 475.59,
+            "p50": 466.0,
+            "p90": 532.0,
+            "p99": 622.84,
+            "min": 313.0,
+            "max": 8452.0
+          },
+          "commit_setup_check_routable_cpu_ns": {
+            "count": 5517,
+            "mean": 501.9,
+            "p50": 493.0,
+            "p90": 565.0,
+            "p99": 654.0,
+            "min": 316.0,
+            "max": 9541.0
+          },
+          "commit_setup_recorded_at_wall_ns": {
+            "count": 5517,
+            "mean": 544.35,
+            "p50": 535.0,
+            "p90": 611.0,
+            "p99": 703.0,
+            "min": 349.0,
+            "max": 8969.0
+          },
+          "commit_setup_recorded_at_cpu_ns": {
+            "count": 5517,
+            "mean": 561.79,
+            "p50": 550.0,
+            "p90": 631.0,
+            "p99": 726.84,
+            "min": 355.0,
+            "max": 9090.0
+          },
+          "commit_setup_reserve_ts_wall_ns": {
+            "count": 5517,
+            "mean": 472.95,
+            "p50": 455.0,
+            "p90": 530.0,
+            "p99": 676.0,
+            "min": 295.0,
+            "max": 11845.0
+          },
+          "commit_setup_reserve_ts_cpu_ns": {
+            "count": 5517,
+            "mean": 484.03,
+            "p50": 469.0,
+            "p90": 544.0,
+            "p99": 694.36,
+            "min": 303.0,
+            "max": 11905.0
+          },
+          "admission_wall_ns": {
+            "count": 5517,
+            "mean": 6792.74,
+            "p50": 6514.0,
+            "p90": 7354.0,
+            "p99": 14282.6,
+            "min": 4266.0,
+            "max": 38883.0
+          },
+          "admission_cpu_ns": {
+            "count": 5517,
+            "mean": 6759.96,
+            "p50": 6531.0,
+            "p90": 7365.4,
+            "p99": 13157.0,
+            "min": 4272.0,
+            "max": 25885.0
+          },
+          "admit_reserve_resources_wall_ns": {
+            "count": 5517,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_reserve_resources_cpu_ns": {
+            "count": 5517,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_data_buffer_acquire_wall_ns": {
+            "count": 5517,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_data_buffer_acquire_cpu_ns": {
+            "count": 5517,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_coordinator_enter_and_alloc_lock_wall_ns": {
+            "count": 5517,
+            "mean": 676.19,
+            "p50": 569.0,
+            "p90": 695.4,
+            "p99": 2599.36,
+            "min": 385.0,
+            "max": 31482.0
+          },
+          "admit_coordinator_enter_and_alloc_lock_cpu_ns": {
+            "count": 5517,
+            "mean": 659.98,
+            "p50": 585.0,
+            "p90": 712.4,
+            "p99": 2727.6,
+            "min": 391.0,
+            "max": 14449.0
+          },
+          "admit_deferred_alloc_wall_ns": {
+            "count": 5517,
+            "mean": 494.12,
+            "p50": 480.0,
+            "p90": 547.0,
+            "p99": 642.0,
+            "min": 302.0,
+            "max": 12854.0
+          },
+          "admit_deferred_alloc_cpu_ns": {
+            "count": 5517,
+            "mean": 504.08,
+            "p50": 489.0,
+            "p90": 562.0,
+            "p99": 665.0,
+            "min": 306.0,
+            "max": 12922.0
+          },
+          "admit_register_callback_wall_ns": {
+            "count": 5517,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_register_callback_cpu_ns": {
+            "count": 5517,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_ticket_publish_and_signal_wall_ns": {
+            "count": 5517,
+            "mean": 720.89,
+            "p50": 695.0,
+            "p90": 855.0,
+            "p99": 1059.68,
+            "min": 409.0,
+            "max": 8877.0
+          },
+          "admit_ticket_publish_and_signal_cpu_ns": {
+            "count": 5517,
+            "mean": 684.42,
+            "p50": 660.0,
+            "p90": 812.0,
+            "p99": 1020.84,
+            "min": 357.0,
+            "max": 8907.0
+          },
+          "admit_state_drop_wall_ns": {
+            "count": 5517,
+            "mean": 639.69,
+            "p50": 523.0,
+            "p90": 644.0,
+            "p99": 2984.92,
+            "min": 342.0,
+            "max": 8740.0
+          },
+          "admit_state_drop_cpu_ns": {
+            "count": 5517,
+            "mean": 642.71,
+            "p50": 526.0,
+            "p90": 649.0,
+            "p99": 3049.12,
+            "min": 339.0,
+            "max": 6805.0
+          },
+          "admit_ticket_resources_wall_ns": {
+            "count": 5517,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_ticket_resources_cpu_ns": {
+            "count": 5517,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_frame_job_construct_wall_ns": {
+            "count": 5517,
+            "mean": 468.87,
+            "p50": 459.0,
+            "p90": 511.0,
+            "p99": 572.84,
+            "min": 306.0,
+            "max": 12495.0
+          },
+          "admit_frame_job_construct_cpu_ns": {
+            "count": 5517,
+            "mean": 480.01,
+            "p50": 474.0,
+            "p90": 529.0,
+            "p99": 599.84,
+            "min": 314.0,
+            "max": 11015.0
+          },
+          "admit_wal_finish_wall_ns": {
+            "count": 5517,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_wal_finish_cpu_ns": {
+            "count": 5517,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "frame_finish_wall_ns": {
+            "count": 5517,
+            "mean": 4733.43,
+            "p50": 4291.0,
+            "p90": 6252.4,
+            "p99": 10631.0,
+            "min": 2770.0,
+            "max": 27083.0
+          },
+          "frame_finish_cpu_ns": {
+            "count": 5517,
+            "mean": 4747.24,
+            "p50": 4325.0,
+            "p90": 6285.4,
+            "p99": 10057.6,
+            "min": 2792.0,
+            "max": 27164.0
+          },
+          "v8_logical_encode_wall_ns": {
+            "count": 5517,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_logical_encode_cpu_ns": {
+            "count": 5517,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_digest_ready_wall_ns": {
+            "count": 5517,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_digest_ready_cpu_ns": {
+            "count": 5517,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_frame_encode_wall_ns": {
+            "count": 5517,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_frame_encode_cpu_ns": {
+            "count": 5517,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_frames_ready_submit_wall_ns": {
+            "count": 5517,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_frames_ready_submit_cpu_ns": {
+            "count": 5517,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "producer_total_wall_ns": {
+            "count": 5517,
+            "mean": 21833.32,
+            "p50": 20614.0,
+            "p90": 25147.6,
+            "p99": 46262.32,
+            "min": 13709.0,
+            "max": 120894.0
+          },
+          "producer_total_cpu_ns": {
+            "count": 5517,
+            "mean": 21104.28,
+            "p50": 20417.0,
+            "p90": 24607.0,
+            "p99": 32303.24,
+            "min": 13619.0,
+            "max": 48285.0
+          }
+        },
+        "residuals_ns": {
+          "sequencer_hold_unattributed_wall_ns": {
+            "count": 5517,
+            "mean": 1375.8,
+            "p50": 1366.0,
+            "p90": 1460.0,
+            "p99": 1590.84,
+            "min": 967.0,
+            "max": 11770.0
+          },
+          "sequencer_hold_unattributed_cpu_ns": {
+            "count": 5517,
+            "mean": 1352.58,
+            "p50": 1338.0,
+            "p90": 1425.0,
+            "p99": 1559.84,
+            "min": 961.0,
+            "max": 10008.0
+          },
+          "commit_setup_unattributed_wall_ns": {
+            "count": 5517,
+            "mean": 1608.88,
+            "p50": 1588.0,
+            "p90": 1701.0,
+            "p99": 1829.84,
+            "min": 1138.0,
+            "max": 14358.0
+          },
+          "commit_setup_unattributed_cpu_ns": {
+            "count": 5517,
+            "mean": 1554.1,
+            "p50": 1540.0,
+            "p90": 1639.0,
+            "p99": 1777.2,
+            "min": 1126.0,
+            "max": 14346.0
+          },
+          "admission_unattributed_wall_ns": {
+            "count": 5517,
+            "mean": 3792.98,
+            "p50": 3723.0,
+            "p90": 4038.4,
+            "p99": 7125.24,
+            "min": 2319.0,
+            "max": 17916.0
+          },
+          "admission_unattributed_cpu_ns": {
+            "count": 5517,
+            "mean": 3788.76,
+            "p50": 3734.0,
+            "p90": 4052.0,
+            "p99": 6765.36,
+            "min": 2334.0,
+            "max": 16699.0
+          }
+        }
+      }
+    },
+    "c2048_B_outer_only": {
+      "cell": "c2048",
+      "arm": "B",
+      "mode": "outer_only",
+      "runs": 2,
+      "tps_mean": 356786.65,
+      "tps_min": 355515.92,
+      "tps_max": 358057.37,
+      "p50_ms_mean": 5.69,
+      "p99_ms_mean": 10.432,
+      "p999_ms_mean": 11.453,
+      "process_cpu_us_per_op_mean": 32.422,
+      "wal_io_worker_cpu_pct_mean": 164.97,
+      "tokio_worker_cpu_sum_pct_mean": 968.97,
+      "peak_rss_mib_mean": 909.51,
+      "nvme_write_mib_s_mean": 1137.11,
+      "nvme_write_iops_mean": 62586.8,
+      "nvme_write_await_ms_mean": 0.024,
+      "nvme_util_pct_mean": 76.77,
+      "attribution": {
+        "operations_seen_total": 1432955,
+        "selected_samples_total": 5597,
+        "recorded_samples_total": 5597,
+        "dropped_producer_samples_total": 0,
+        "dropped_thread_samples_total": 0,
+        "incomplete_samples_total": 0,
+        "combiner_delegate_samples_total": 0,
+        "fields_ns": {
+          "sequencer_wait_wall_ns": {
+            "count": 5597,
+            "mean": 1547.2,
+            "p50": 611.0,
+            "p90": 2338.6,
+            "p99": 20985.8,
+            "min": 339.0,
+            "max": 51567.0
+          },
+          "sequencer_wait_cpu_ns": {
+            "count": 5597,
+            "mean": 1166.59,
+            "p50": 623.0,
+            "p90": 2358.4,
+            "p99": 6949.32,
+            "min": 349.0,
+            "max": 15378.0
+          },
+          "sequencer_hold_wall_ns": {
+            "count": 5597,
+            "mean": 1687.67,
+            "p50": 1528.0,
+            "p90": 1918.0,
+            "p99": 4256.08,
+            "min": 826.0,
+            "max": 29918.0
+          },
+          "sequencer_hold_cpu_ns": {
+            "count": 5597,
+            "mean": 1671.1,
+            "p50": 1563.0,
+            "p90": 1956.4,
+            "p99": 4335.32,
+            "min": 840.0,
+            "max": 14172.0
+          },
+          "commit_setup_wall_ns": {
+            "count": 5597,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "commit_setup_cpu_ns": {
+            "count": 5597,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "commit_setup_check_routable_wall_ns": {
+            "count": 5597,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "commit_setup_check_routable_cpu_ns": {
+            "count": 5597,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "commit_setup_recorded_at_wall_ns": {
+            "count": 5597,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "commit_setup_recorded_at_cpu_ns": {
+            "count": 5597,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "commit_setup_reserve_ts_wall_ns": {
+            "count": 5597,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "commit_setup_reserve_ts_cpu_ns": {
+            "count": 5597,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admission_wall_ns": {
+            "count": 5597,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admission_cpu_ns": {
+            "count": 5597,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_reserve_resources_wall_ns": {
+            "count": 5597,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_reserve_resources_cpu_ns": {
+            "count": 5597,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_data_buffer_acquire_wall_ns": {
+            "count": 5597,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_data_buffer_acquire_cpu_ns": {
+            "count": 5597,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_coordinator_enter_and_alloc_lock_wall_ns": {
+            "count": 5597,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_coordinator_enter_and_alloc_lock_cpu_ns": {
+            "count": 5597,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_deferred_alloc_wall_ns": {
+            "count": 5597,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_deferred_alloc_cpu_ns": {
+            "count": 5597,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_register_callback_wall_ns": {
+            "count": 5597,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_register_callback_cpu_ns": {
+            "count": 5597,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_ticket_publish_and_signal_wall_ns": {
+            "count": 5597,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_ticket_publish_and_signal_cpu_ns": {
+            "count": 5597,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_state_drop_wall_ns": {
+            "count": 5597,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_state_drop_cpu_ns": {
+            "count": 5597,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_ticket_resources_wall_ns": {
+            "count": 5597,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_ticket_resources_cpu_ns": {
+            "count": 5597,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_frame_job_construct_wall_ns": {
+            "count": 5597,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_frame_job_construct_cpu_ns": {
+            "count": 5597,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_wal_finish_wall_ns": {
+            "count": 5597,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_wal_finish_cpu_ns": {
+            "count": 5597,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "frame_finish_wall_ns": {
+            "count": 5597,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "frame_finish_cpu_ns": {
+            "count": 5597,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_logical_encode_wall_ns": {
+            "count": 5597,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_logical_encode_cpu_ns": {
+            "count": 5597,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_digest_ready_wall_ns": {
+            "count": 5597,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_digest_ready_cpu_ns": {
+            "count": 5597,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_frame_encode_wall_ns": {
+            "count": 5597,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_frame_encode_cpu_ns": {
+            "count": 5597,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_frames_ready_submit_wall_ns": {
+            "count": 5597,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_frames_ready_submit_cpu_ns": {
+            "count": 5597,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "producer_total_wall_ns": {
+            "count": 5597,
+            "mean": 9625.28,
+            "p50": 8367.0,
+            "p90": 11783.6,
+            "p99": 33582.68,
+            "min": 4973.0,
+            "max": 72090.0
+          },
+          "producer_total_cpu_ns": {
+            "count": 5597,
+            "mean": 8939.03,
+            "p50": 8221.0,
+            "p90": 11599.0,
+            "p99": 19136.04,
+            "min": 4763.0,
+            "max": 33696.0
+          }
+        },
+        "residuals_ns": {
+          "sequencer_hold_unattributed_wall_ns": {
+            "count": 5597,
+            "mean": 1687.67,
+            "p50": 1528.0,
+            "p90": 1918.0,
+            "p99": 4256.08,
+            "min": 826.0,
+            "max": 29918.0
+          },
+          "sequencer_hold_unattributed_cpu_ns": {
+            "count": 5597,
+            "mean": 1671.1,
+            "p50": 1563.0,
+            "p90": 1956.4,
+            "p99": 4335.32,
+            "min": 840.0,
+            "max": 14172.0
+          },
+          "commit_setup_unattributed_wall_ns": {
+            "count": 5597,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "commit_setup_unattributed_cpu_ns": {
+            "count": 5597,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admission_unattributed_wall_ns": {
+            "count": 5597,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admission_unattributed_cpu_ns": {
+            "count": 5597,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          }
+        }
+      }
+    },
+    "c2048_B_release": {
+      "cell": "c2048",
+      "arm": "B",
+      "mode": "release",
+      "runs": 2,
+      "tps_mean": 376129.88,
+      "tps_min": 372595.09,
+      "tps_max": 379664.67,
+      "p50_ms_mean": 5.426,
+      "p99_ms_mean": 9.945,
+      "p999_ms_mean": 11.092,
+      "process_cpu_us_per_op_mean": 30.505,
+      "wal_io_worker_cpu_pct_mean": 154.65,
+      "tokio_worker_cpu_sum_pct_mean": 968.61,
+      "peak_rss_mib_mean": 951.79,
+      "nvme_write_mib_s_mean": 1223.38,
+      "nvme_write_iops_mean": 76639.1,
+      "nvme_write_await_ms_mean": 0.024,
+      "nvme_util_pct_mean": 79.61
+    },
+    "c2048_E_bench_off": {
+      "cell": "c2048",
+      "arm": "E",
+      "mode": "bench_off",
+      "runs": 2,
+      "tps_mean": 361581.49,
+      "tps_min": 359032.14,
+      "tps_max": 364130.84,
+      "p50_ms_mean": 5.295,
+      "p99_ms_mean": 10.79,
+      "p999_ms_mean": 12.616,
+      "process_cpu_us_per_op_mean": 33.682,
+      "wal_io_worker_cpu_pct_mean": 255.53,
+      "tokio_worker_cpu_sum_pct_mean": 928.55,
+      "peak_rss_mib_mean": 921.52,
+      "nvme_write_mib_s_mean": 1389.3,
+      "nvme_write_iops_mean": 118683.2,
+      "nvme_write_await_ms_mean": 0.022,
+      "nvme_util_pct_mean": 90.99
+    },
+    "c2048_E_full_attr": {
+      "cell": "c2048",
+      "arm": "E",
+      "mode": "full_attr",
+      "runs": 2,
+      "tps_mean": 355326.69,
+      "tps_min": 353026.56,
+      "tps_max": 357626.82,
+      "p50_ms_mean": 5.131,
+      "p99_ms_mean": 11.777,
+      "p999_ms_mean": 13.195,
+      "process_cpu_us_per_op_mean": 33.828,
+      "wal_io_worker_cpu_pct_mean": 243.31,
+      "tokio_worker_cpu_sum_pct_mean": 925.96,
+      "peak_rss_mib_mean": 907.46,
+      "nvme_write_mib_s_mean": 1334.36,
+      "nvme_write_iops_mean": 107507.4,
+      "nvme_write_await_ms_mean": 0.022,
+      "nvme_util_pct_mean": 90.09,
+      "attribution": {
+        "operations_seen_total": 1426877,
+        "selected_samples_total": 5573,
+        "recorded_samples_total": 5573,
+        "dropped_producer_samples_total": 0,
+        "dropped_thread_samples_total": 0,
+        "incomplete_samples_total": 0,
+        "combiner_delegate_samples_total": 0,
+        "fields_ns": {
+          "sequencer_wait_wall_ns": {
+            "count": 5573,
+            "mean": 3775.75,
+            "p50": 887.0,
+            "p90": 10759.6,
+            "p99": 45988.96,
+            "min": 400.0,
+            "max": 149282.0
+          },
+          "sequencer_wait_cpu_ns": {
+            "count": 5573,
+            "mean": 1919.71,
+            "p50": 904.0,
+            "p90": 4390.4,
+            "p99": 11011.24,
+            "min": 413.0,
+            "max": 17432.0
+          },
+          "sequencer_hold_wall_ns": {
+            "count": 5573,
+            "mean": 11844.08,
+            "p50": 11273.0,
+            "p90": 12899.6,
+            "p99": 24048.24,
+            "min": 7840.0,
+            "max": 41720.0
+          },
+          "sequencer_hold_cpu_ns": {
+            "count": 5573,
+            "mean": 11712.78,
+            "p50": 11271.0,
+            "p90": 12863.0,
+            "p99": 20483.52,
+            "min": 7843.0,
+            "max": 29329.0
+          },
+          "commit_setup_wall_ns": {
+            "count": 5573,
+            "mean": 3273.45,
+            "p50": 3157.0,
+            "p90": 3399.8,
+            "p99": 8624.04,
+            "min": 2284.0,
+            "max": 23240.0
+          },
+          "commit_setup_cpu_ns": {
+            "count": 5573,
+            "mean": 3262.75,
+            "p50": 3163.0,
+            "p90": 3409.0,
+            "p99": 7475.24,
+            "min": 2294.0,
+            "max": 19175.0
+          },
+          "commit_setup_check_routable_wall_ns": {
+            "count": 5573,
+            "mean": 550.45,
+            "p50": 522.0,
+            "p90": 612.0,
+            "p99": 793.28,
+            "min": 343.0,
+            "max": 14038.0
+          },
+          "commit_setup_check_routable_cpu_ns": {
+            "count": 5573,
+            "mean": 577.17,
+            "p50": 551.0,
+            "p90": 644.0,
+            "p99": 823.28,
+            "min": 349.0,
+            "max": 12395.0
+          },
+          "commit_setup_recorded_at_wall_ns": {
+            "count": 5573,
+            "mean": 568.53,
+            "p50": 548.0,
+            "p90": 627.8,
+            "p99": 818.0,
+            "min": 363.0,
+            "max": 10872.0
+          },
+          "commit_setup_recorded_at_cpu_ns": {
+            "count": 5573,
+            "mean": 580.89,
+            "p50": 563.0,
+            "p90": 645.0,
+            "p99": 809.56,
+            "min": 369.0,
+            "max": 9284.0
+          },
+          "commit_setup_reserve_ts_wall_ns": {
+            "count": 5573,
+            "mean": 493.93,
+            "p50": 468.0,
+            "p90": 537.8,
+            "p99": 709.28,
+            "min": 305.0,
+            "max": 13419.0
+          },
+          "commit_setup_reserve_ts_cpu_ns": {
+            "count": 5573,
+            "mean": 504.09,
+            "p50": 481.0,
+            "p90": 551.0,
+            "p99": 744.0,
+            "min": 318.0,
+            "max": 9971.0
+          },
+          "admission_wall_ns": {
+            "count": 5573,
+            "mean": 7122.63,
+            "p50": 6705.0,
+            "p90": 7585.2,
+            "p99": 17289.16,
+            "min": 4522.0,
+            "max": 36777.0
+          },
+          "admission_cpu_ns": {
+            "count": 5573,
+            "mean": 7044.26,
+            "p50": 6726.0,
+            "p90": 7612.6,
+            "p99": 14994.0,
+            "min": 4536.0,
+            "max": 22731.0
+          },
+          "admit_reserve_resources_wall_ns": {
+            "count": 5573,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_reserve_resources_cpu_ns": {
+            "count": 5573,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_data_buffer_acquire_wall_ns": {
+            "count": 5573,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_data_buffer_acquire_cpu_ns": {
+            "count": 5573,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_coordinator_enter_and_alloc_lock_wall_ns": {
+            "count": 5573,
+            "mean": 753.37,
+            "p50": 611.0,
+            "p90": 727.0,
+            "p99": 3632.56,
+            "min": 392.0,
+            "max": 27516.0
+          },
+          "admit_coordinator_enter_and_alloc_lock_cpu_ns": {
+            "count": 5573,
+            "mean": 699.06,
+            "p50": 624.0,
+            "p90": 740.0,
+            "p99": 3425.44,
+            "min": 405.0,
+            "max": 9578.0
+          },
+          "admit_deferred_alloc_wall_ns": {
+            "count": 5573,
+            "mean": 520.76,
+            "p50": 498.0,
+            "p90": 557.0,
+            "p99": 668.28,
+            "min": 333.0,
+            "max": 11001.0
+          },
+          "admit_deferred_alloc_cpu_ns": {
+            "count": 5573,
+            "mean": 530.14,
+            "p50": 510.0,
+            "p90": 573.0,
+            "p99": 694.56,
+            "min": 336.0,
+            "max": 11046.0
+          },
+          "admit_register_callback_wall_ns": {
+            "count": 5573,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_register_callback_cpu_ns": {
+            "count": 5573,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_ticket_publish_and_signal_wall_ns": {
+            "count": 5573,
+            "mean": 715.67,
+            "p50": 688.0,
+            "p90": 821.0,
+            "p99": 1005.28,
+            "min": 470.0,
+            "max": 10654.0
+          },
+          "admit_ticket_publish_and_signal_cpu_ns": {
+            "count": 5573,
+            "mean": 682.59,
+            "p50": 657.0,
+            "p90": 781.8,
+            "p99": 971.84,
+            "min": 443.0,
+            "max": 10620.0
+          },
+          "admit_state_drop_wall_ns": {
+            "count": 5573,
+            "mean": 647.53,
+            "p50": 551.0,
+            "p90": 666.0,
+            "p99": 3057.8,
+            "min": 364.0,
+            "max": 9356.0
+          },
+          "admit_state_drop_cpu_ns": {
+            "count": 5573,
+            "mean": 650.34,
+            "p50": 557.0,
+            "p90": 677.0,
+            "p99": 3060.96,
+            "min": 360.0,
+            "max": 9284.0
+          },
+          "admit_ticket_resources_wall_ns": {
+            "count": 5573,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_ticket_resources_cpu_ns": {
+            "count": 5573,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_frame_job_construct_wall_ns": {
+            "count": 5573,
+            "mean": 486.55,
+            "p50": 464.0,
+            "p90": 511.0,
+            "p99": 592.0,
+            "min": 305.0,
+            "max": 13914.0
+          },
+          "admit_frame_job_construct_cpu_ns": {
+            "count": 5573,
+            "mean": 503.88,
+            "p50": 482.0,
+            "p90": 531.0,
+            "p99": 608.28,
+            "min": 308.0,
+            "max": 10677.0
+          },
+          "admit_wal_finish_wall_ns": {
+            "count": 5573,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_wal_finish_cpu_ns": {
+            "count": 5573,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "frame_finish_wall_ns": {
+            "count": 5573,
+            "mean": 5016.2,
+            "p50": 4366.0,
+            "p90": 6843.6,
+            "p99": 14063.64,
+            "min": 3082.0,
+            "max": 71265.0
+          },
+          "frame_finish_cpu_ns": {
+            "count": 5573,
+            "mean": 4968.48,
+            "p50": 4391.0,
+            "p90": 6868.8,
+            "p99": 12509.8,
+            "min": 3091.0,
+            "max": 25478.0
+          },
+          "v8_logical_encode_wall_ns": {
+            "count": 5573,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_logical_encode_cpu_ns": {
+            "count": 5573,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_digest_ready_wall_ns": {
+            "count": 5573,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_digest_ready_cpu_ns": {
+            "count": 5573,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_frame_encode_wall_ns": {
+            "count": 5573,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_frame_encode_cpu_ns": {
+            "count": 5573,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_frames_ready_submit_wall_ns": {
+            "count": 5573,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_frames_ready_submit_cpu_ns": {
+            "count": 5573,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "producer_total_wall_ns": {
+            "count": 5573,
+            "mean": 25231.5,
+            "p50": 21720.0,
+            "p90": 34484.8,
+            "p99": 72482.76,
+            "min": 14861.0,
+            "max": 172337.0
+          },
+          "producer_total_cpu_ns": {
+            "count": 5573,
+            "mean": 22799.22,
+            "p50": 21487.0,
+            "p90": 28327.0,
+            "p99": 37393.76,
+            "min": 14689.0,
+            "max": 66247.0
+          }
+        },
+        "residuals_ns": {
+          "sequencer_hold_unattributed_wall_ns": {
+            "count": 5573,
+            "mean": 1448.0,
+            "p50": 1392.0,
+            "p90": 1487.8,
+            "p99": 2001.48,
+            "min": 962.0,
+            "max": 22959.0
+          },
+          "sequencer_hold_unattributed_cpu_ns": {
+            "count": 5573,
+            "mean": 1405.77,
+            "p50": 1365.0,
+            "p90": 1456.0,
+            "p99": 1954.28,
+            "min": 946.0,
+            "max": 16057.0
+          },
+          "commit_setup_unattributed_wall_ns": {
+            "count": 5573,
+            "mean": 1660.54,
+            "p50": 1605.0,
+            "p90": 1722.0,
+            "p99": 2934.44,
+            "min": 1132.0,
+            "max": 21247.0
+          },
+          "commit_setup_unattributed_cpu_ns": {
+            "count": 5573,
+            "mean": 1600.61,
+            "p50": 1557.0,
+            "p90": 1663.0,
+            "p99": 2485.32,
+            "min": 1118.0,
+            "max": 17175.0
+          },
+          "admission_unattributed_wall_ns": {
+            "count": 5573,
+            "mean": 3998.74,
+            "p50": 3843.0,
+            "p90": 4155.8,
+            "p99": 9885.36,
+            "min": 2492.0,
+            "max": 20207.0
+          },
+          "admission_unattributed_cpu_ns": {
+            "count": 5573,
+            "mean": 3978.25,
+            "p50": 3841.0,
+            "p90": 4160.0,
+            "p99": 8382.92,
+            "min": 2471.0,
+            "max": 14382.0
+          }
+        }
+      }
+    },
+    "c2048_E_outer_only": {
+      "cell": "c2048",
+      "arm": "E",
+      "mode": "outer_only",
+      "runs": 2,
+      "tps_mean": 364319.37,
+      "tps_min": 362404.5,
+      "tps_max": 366234.24,
+      "p50_ms_mean": 5.243,
+      "p99_ms_mean": 10.712,
+      "p999_ms_mean": 12.587,
+      "process_cpu_us_per_op_mean": 33.323,
+      "wal_io_worker_cpu_pct_mean": 249.84,
+      "tokio_worker_cpu_sum_pct_mean": 929.36,
+      "peak_rss_mib_mean": 929.39,
+      "nvme_write_mib_s_mean": 1383.99,
+      "nvme_write_iops_mean": 115864.6,
+      "nvme_write_await_ms_mean": 0.022,
+      "nvme_util_pct_mean": 91.15,
+      "attribution": {
+        "operations_seen_total": 1462342,
+        "selected_samples_total": 5712,
+        "recorded_samples_total": 5712,
+        "dropped_producer_samples_total": 0,
+        "dropped_thread_samples_total": 0,
+        "incomplete_samples_total": 0,
+        "combiner_delegate_samples_total": 0,
+        "fields_ns": {
+          "sequencer_wait_wall_ns": {
+            "count": 5712,
+            "mean": 4236.2,
+            "p50": 869.5,
+            "p90": 11697.0,
+            "p99": 49199.07,
+            "min": 387.0,
+            "max": 129891.0
+          },
+          "sequencer_wait_cpu_ns": {
+            "count": 5712,
+            "mean": 1938.57,
+            "p50": 894.0,
+            "p90": 4434.9,
+            "p99": 10771.68,
+            "min": 361.0,
+            "max": 21584.0
+          },
+          "sequencer_hold_wall_ns": {
+            "count": 5712,
+            "mean": 1823.86,
+            "p50": 1595.0,
+            "p90": 2031.9,
+            "p99": 8040.1,
+            "min": 907.0,
+            "max": 32148.0
+          },
+          "sequencer_hold_cpu_ns": {
+            "count": 5712,
+            "mean": 1792.66,
+            "p50": 1630.5,
+            "p90": 2065.0,
+            "p99": 5827.12,
+            "min": 914.0,
+            "max": 20997.0
+          },
+          "commit_setup_wall_ns": {
+            "count": 5712,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "commit_setup_cpu_ns": {
+            "count": 5712,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "commit_setup_check_routable_wall_ns": {
+            "count": 5712,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "commit_setup_check_routable_cpu_ns": {
+            "count": 5712,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "commit_setup_recorded_at_wall_ns": {
+            "count": 5712,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "commit_setup_recorded_at_cpu_ns": {
+            "count": 5712,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "commit_setup_reserve_ts_wall_ns": {
+            "count": 5712,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "commit_setup_reserve_ts_cpu_ns": {
+            "count": 5712,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admission_wall_ns": {
+            "count": 5712,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admission_cpu_ns": {
+            "count": 5712,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_reserve_resources_wall_ns": {
+            "count": 5712,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_reserve_resources_cpu_ns": {
+            "count": 5712,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_data_buffer_acquire_wall_ns": {
+            "count": 5712,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_data_buffer_acquire_cpu_ns": {
+            "count": 5712,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_coordinator_enter_and_alloc_lock_wall_ns": {
+            "count": 5712,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_coordinator_enter_and_alloc_lock_cpu_ns": {
+            "count": 5712,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_deferred_alloc_wall_ns": {
+            "count": 5712,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_deferred_alloc_cpu_ns": {
+            "count": 5712,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_register_callback_wall_ns": {
+            "count": 5712,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_register_callback_cpu_ns": {
+            "count": 5712,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_ticket_publish_and_signal_wall_ns": {
+            "count": 5712,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_ticket_publish_and_signal_cpu_ns": {
+            "count": 5712,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_state_drop_wall_ns": {
+            "count": 5712,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_state_drop_cpu_ns": {
+            "count": 5712,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_ticket_resources_wall_ns": {
+            "count": 5712,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_ticket_resources_cpu_ns": {
+            "count": 5712,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_frame_job_construct_wall_ns": {
+            "count": 5712,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_frame_job_construct_cpu_ns": {
+            "count": 5712,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_wal_finish_wall_ns": {
+            "count": 5712,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admit_wal_finish_cpu_ns": {
+            "count": 5712,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "frame_finish_wall_ns": {
+            "count": 5712,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "frame_finish_cpu_ns": {
+            "count": 5712,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_logical_encode_wall_ns": {
+            "count": 5712,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_logical_encode_cpu_ns": {
+            "count": 5712,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_digest_ready_wall_ns": {
+            "count": 5712,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_digest_ready_cpu_ns": {
+            "count": 5712,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_frame_encode_wall_ns": {
+            "count": 5712,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_frame_encode_cpu_ns": {
+            "count": 5712,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_frames_ready_submit_wall_ns": {
+            "count": 5712,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "v8_frames_ready_submit_cpu_ns": {
+            "count": 5712,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "producer_total_wall_ns": {
+            "count": 5712,
+            "mean": 13503.31,
+            "p50": 9467.0,
+            "p90": 24636.5,
+            "p99": 65002.13,
+            "min": 5868.0,
+            "max": 145975.0
+          },
+          "producer_total_cpu_ns": {
+            "count": 5712,
+            "mean": 10615.85,
+            "p50": 9248.5,
+            "p90": 15963.9,
+            "p99": 24792.92,
+            "min": 5701.0,
+            "max": 35820.0
+          }
+        },
+        "residuals_ns": {
+          "sequencer_hold_unattributed_wall_ns": {
+            "count": 5712,
+            "mean": 1823.86,
+            "p50": 1595.0,
+            "p90": 2031.9,
+            "p99": 8040.1,
+            "min": 907.0,
+            "max": 32148.0
+          },
+          "sequencer_hold_unattributed_cpu_ns": {
+            "count": 5712,
+            "mean": 1792.66,
+            "p50": 1630.5,
+            "p90": 2065.0,
+            "p99": 5827.12,
+            "min": 914.0,
+            "max": 20997.0
+          },
+          "commit_setup_unattributed_wall_ns": {
+            "count": 5712,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "commit_setup_unattributed_cpu_ns": {
+            "count": 5712,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admission_unattributed_wall_ns": {
+            "count": 5712,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          },
+          "admission_unattributed_cpu_ns": {
+            "count": 5712,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p99": 0.0,
+            "min": 0.0,
+            "max": 0.0
+          }
+        }
+      }
+    },
+    "c2048_E_release": {
+      "cell": "c2048",
+      "arm": "E",
+      "mode": "release",
+      "runs": 2,
+      "tps_mean": 381755.1,
+      "tps_min": 375294.67,
+      "tps_max": 388215.54,
+      "p50_ms_mean": 5.123,
+      "p99_ms_mean": 9.68,
+      "p999_ms_mean": 11.522,
+      "process_cpu_us_per_op_mean": 31.55,
+      "wal_io_worker_cpu_pct_mean": 245.5,
+      "tokio_worker_cpu_sum_pct_mean": 918.87,
+      "peak_rss_mib_mean": 967.35,
+      "nvme_write_mib_s_mean": 1516.09,
+      "nvme_write_iops_mean": 138574.8,
+      "nvme_write_await_ms_mean": 0.022,
+      "nvme_util_pct_mean": 92.97
+    }
+  }
+}

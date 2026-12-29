@@ -30,4 +30,6 @@ extend-exclude = [
     # Verbatim archived benchmark runner (thr_str identifier).
     "docs/wal/benchmarks/rfc-039-issue767-gcp-20261218/run_issue767.py",
     "docs/wal/benchmarks/rfc-039-issue767-followup-gcp-20261218/run_followup.py",
+    # Verbatim archived benchmark runner (aspec identifier).
+    "docs/wal/benchmarks/z3-v8-rfc041-sequencer-attribution-20261229/run_seq_attr_z3.py",
 ]
