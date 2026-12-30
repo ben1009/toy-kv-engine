@@ -17036,10 +17036,11 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                             self.durability_counters
                                 .placement_batch_release_inflight_dropped
                                 .fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            self.durability_counters
+                                .placement_batch_reject_inflight_below_min
+                                .fetch_add(1, Ordering::Relaxed);
                         }
-                        self.durability_counters
-                            .placement_batch_reject_inflight_below_min
-                            .fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 if self
@@ -54105,17 +54106,27 @@ mod tests {
             Ok(())
         };
 
-        // 1) Start adaptive hold on t0 at `now` with fixed deadline d0 = now + 100us.
-        let now = Instant::now();
+        // 0) Admit and place t0 while lane_inflight=1 (< 4) so retiring t0 in step 2 preserves the
+        //    `durable_ticket_end <= placed_ticket_end` invariant.
+        let t0_now = Instant::now();
+        admit(0, &mut guards)?;
+        push(0)?;
+        let (t0_groups, _) = handler.poll_deferred_data_groups(8, t0_now)?;
+        assert!(!t0_groups.is_empty());
+        assert_eq!(coordinator.placed_ticket_end(), 1);
+        assert!(handler.deferred_placement_hold_deadline.is_none());
+
+        // 1) Start adaptive hold on t1 at `now` with fixed deadline d0 = now + 100us.
+        let now = t0_now + Duration::from_micros(10);
         let d0 = now + Duration::from_micros(100);
-        for ticket in 0..4 {
+        for ticket in 1..4 {
             admit(ticket, &mut guards)?;
         }
-        push(0)?;
+        push(1)?;
         let (groups, has_more) = handler.poll_deferred_data_groups(8, now)?;
         assert!(groups.is_empty());
         assert!(!has_more);
-        assert_eq!(handler.deferred_placement_hold_deadline, Some((0, d0)));
+        assert_eq!(handler.deferred_placement_hold_deadline, Some((1, d0)));
         assert_eq!(handler.next_durability_deadline(), Some(d0));
         assert_eq!(
             handler
@@ -54124,9 +54135,9 @@ mod tests {
             1
         );
 
-        // 2) At now + 80us, advance durable_ticket_end so lane_inflight drops 4 -> 3 (< 4) and
-        //    hold_eligible flips false while allocator is busy; d0 must remain anchored.
-        push(1)?;
+        // 2) At now + 80us, retire already-placed t0 so durable_ticket_end=1 <= placed=1 and
+        //    lane_inflight drops 4 -> 3 (< 4), flipping hold_eligible false while allocator is
+        //    busy; d0 must remain anchored.
         push(2)?;
         push(3)?;
         handler
@@ -54139,9 +54150,27 @@ mod tests {
             handler.poll_deferred_data_groups(8, now + Duration::from_micros(80))?;
         assert!(busy_groups.is_empty());
         assert!(!busy_more);
-        assert_eq!(coordinator.placed_ticket_end(), 0);
-        assert_eq!(handler.deferred_placement_hold_deadline, Some((0, d0)));
+        assert_eq!(coordinator.placed_ticket_end(), 1);
+        assert_eq!(handler.deferred_placement_hold_deadline, Some((1, d0)));
         drop(alloc_guard);
+        #[cfg(feature = "bench")]
+        {
+            assert_eq!(
+                handler
+                    .durability_counters
+                    .placement_batch_release_inflight_dropped
+                    .load(Ordering::Relaxed),
+                1
+            );
+            assert_eq!(
+                handler
+                    .durability_counters
+                    .placement_batch_reject_inflight_below_min
+                    .load(Ordering::Relaxed),
+                1,
+                "release_inflight_dropped must not double-count reject_inflight_below_min"
+            );
+        }
 
         // 3) At now + 85us, admitting t4 raises lane_inflight 3 -> 4 (>= 4) and flips hold_eligible
         //    back to true. The hold must reuse original d0, not restart at now + 185us.
@@ -54150,20 +54179,17 @@ mod tests {
             handler.poll_deferred_data_groups(8, now + Duration::from_micros(85))?;
         assert!(reheld_groups.is_empty());
         assert!(!reheld_more);
-        assert_eq!(coordinator.placed_ticket_end(), 0);
-        assert_eq!(handler.deferred_placement_hold_deadline, Some((0, d0)));
+        assert_eq!(coordinator.placed_ticket_end(), 1);
+        assert_eq!(handler.deferred_placement_hold_deadline, Some((1, d0)));
         assert_eq!(handler.next_durability_deadline(), Some(d0));
 
-        // 4) At d0, t0..=t2 pack into the first 4 KiB frame and release without re-holding t0; t3
-        //    remains tail-held for the second frame while t4 is still admitted-not-pushed.
+        // 4) At d0, t1..=t3 pack into the next 4 KiB frame and release without re-holding t1; t4 is
+        //    not pushed yet so no tail hold applies.
         let (released_groups, _) = handler.poll_deferred_data_groups(8, d0)?;
         assert!(!released_groups.is_empty());
-        assert_eq!(coordinator.placed_ticket_end(), 3);
+        assert_eq!(coordinator.placed_ticket_end(), 4);
         assert!(handler.deferred_placement_hold_deadline.is_none());
-        assert_eq!(
-            handler.deferred_tail_hold_deadline,
-            Some((3, d0 + Duration::from_micros(DEFAULT_WAL_V8_TAIL_HOLD_US)))
-        );
+        assert!(handler.deferred_tail_hold_deadline.is_none());
         drop(guards);
         Ok(())
     }
