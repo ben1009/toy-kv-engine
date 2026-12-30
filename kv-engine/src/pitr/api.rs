@@ -472,6 +472,14 @@ pub struct PitrV8MigrationCapacityStatus {
     pub terminal_manifest_headroom_bytes: u64,
 }
 
+/// Per-lane archive watermark status reported for multi-lane V8 PITR epochs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LaneArchiveWatermarkStatus {
+    pub lane_id: u8,
+    pub archived_max_commit_ts: Option<u64>,
+    pub archived_resolved_ts: Option<u64>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PitrStatus {
     pub state: PitrArchiveState,
@@ -490,6 +498,8 @@ pub struct PitrStatus {
     pub v8_migration_capacity: Option<PitrV8MigrationCapacityStatus>,
     pub latest_durable_commit_ts: Option<u64>,
     pub latest_archived_commit_ts: Option<u64>,
+    /// Per-lane archive watermarks for multi-lane V8 PITR epochs (`empty` for single-lane).
+    pub lane_archive_watermarks: Vec<LaneArchiveWatermarkStatus>,
     pub recoverable_intervals: Vec<RecoveryInterval>,
     pub active_wal_bytes: u64,
     pub sealed_unarchived_wal_bytes: u64,
@@ -1027,21 +1037,40 @@ impl PitrStatus {
                 PitrArchiveState::ReconciliationRequired
             }
         };
-        // An abandoned obligation is a recorded coverage gap, not coverage:
-        // `SegmentSealed` already advanced `last_commit_anchor` past a commit the
-        // repository never received, so reporting it here would claim the gap.
-        let latest_archived_commit_ts = state
-            .obligations
-            .values()
-            .all(|obligation| {
-                matches!(
-                    obligation.state,
-                    crate::pitr::manifest::ObligationState::Archived
-                        | crate::pitr::manifest::ObligationState::Reclaimable
-                )
-            })
-            .then(|| state.last_commit_anchor.map(|anchor| anchor.commit_ts))
-            .flatten();
+        let (latest_archived_commit_ts, lane_archive_watermarks) = if state.wal_lane_count > 1 {
+            let watermarks = (0..state.wal_lane_count)
+                .map(|lane_id| {
+                    let wm = state
+                        .lane_archive_watermarks
+                        .get(&lane_id)
+                        .copied()
+                        .unwrap_or_default();
+                    LaneArchiveWatermarkStatus {
+                        lane_id,
+                        archived_max_commit_ts: wm.archived_max_commit_ts,
+                        archived_resolved_ts: wm.archived_resolved_ts,
+                    }
+                })
+                .collect();
+            (state.multi_lane_safe_archived_commit_ts(), watermarks)
+        } else {
+            // An abandoned obligation is a recorded coverage gap, not coverage:
+            // `SegmentSealed` already advanced `last_commit_anchor` past a commit the
+            // repository never received, so reporting it here would claim the gap.
+            let latest = state
+                .obligations
+                .values()
+                .all(|obligation| {
+                    matches!(
+                        obligation.state,
+                        crate::pitr::manifest::ObligationState::Archived
+                            | crate::pitr::manifest::ObligationState::Reclaimable
+                    )
+                })
+                .then(|| state.last_commit_anchor.map(|anchor| anchor.commit_ts))
+                .flatten();
+            (latest, Vec::new())
+        };
 
         Self {
             state: archive_state,
@@ -1052,6 +1081,7 @@ impl PitrStatus {
             v8_migration_capacity: None,
             latest_durable_commit_ts: state.last_commit_anchor.map(|anchor| anchor.commit_ts),
             latest_archived_commit_ts,
+            lane_archive_watermarks,
             recoverable_intervals: Vec::new(),
             active_wal_bytes: 0,
             sealed_unarchived_wal_bytes: 0,

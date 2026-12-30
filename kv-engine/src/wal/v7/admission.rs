@@ -2480,7 +2480,19 @@ impl WalV7RetainedResources {
     }
 
     pub(crate) fn release_obligation_logical(&self, segment_id: u64) {
-        drop(self.state.lock().obligation_logical.remove(&segment_id));
+        let mut state = self.state.lock();
+        drop(state.obligation_logical.remove(&segment_id));
+        let mut empty = false;
+        if let Some(reservations) = state.by_segment.get_mut(&segment_id) {
+            for reservation in reservations.iter_mut() {
+                let _ = self.ledger.release_logical_wal_bytes(reservation);
+            }
+            reservations.retain(|reservation| !reservation.charge.is_empty());
+            empty = reservations.is_empty();
+        }
+        if empty {
+            state.by_segment.remove(&segment_id);
+        }
     }
 
     pub(crate) fn reserve_unattributed(
@@ -4929,6 +4941,64 @@ mod tests {
         // Releasing the segment clears remaining persistent charges back to zero.
         retained.release_segment(7);
         assert!(!retained.has_segment_reservation(7));
+        assert_eq!(ledger.snapshot(), WalV7ResourceCharge::default());
+    }
+
+    #[test]
+    fn release_obligation_logical_releases_transferred_logical_wal_bytes_only() {
+        let ledger = WalV7ResourceLedger::new(WalV7ResourceLimits {
+            max_logical_wal_bytes: 16 * 1024 * 1024,
+            max_source_spool_bytes: 16 * 1024 * 1024,
+            max_recovery_workspace_bytes: 16 * 1024 * 1024,
+            max_buffer_memory_bytes: 16 * 1024 * 1024,
+            max_seal_index_bytes: 16 * 1024 * 1024,
+        })
+        .unwrap();
+        let retained = WalV7RetainedResources::new(ledger.clone());
+        let reservation = ledger
+            .reserve(WalV7ResourceCharge {
+                logical_wal_bytes: 8192,
+                source_spool_bytes: 16384,
+                seal_index_bytes: 64,
+                ..WalV7ResourceCharge::default()
+            })
+            .unwrap();
+        let res_id = reservation.id;
+        let mut reservations = AHashMap::new();
+        reservations.insert(res_id, reservation);
+        let owner = Arc::new(WalV7ReservationOwner {
+            ledger: ledger.clone(),
+            retained_resources: Some(Arc::clone(&retained)),
+            installed_dev: 0,
+            installed_ino: 0,
+            state: Mutex::new(WalV7ReservationOwnerState {
+                retired: false,
+                active_batch_operations: 0,
+                active_source_spool_preparations: 0,
+                durable_retained_id: Some(res_id),
+                reservations,
+            }),
+        });
+
+        let seal_index_tokens = retained
+            .transfer_sealed_image_reservations(9, &owner)
+            .unwrap();
+        drop(owner);
+        drop(seal_index_tokens);
+
+        let before = ledger.snapshot();
+        assert_eq!(before.logical_wal_bytes, 8192);
+        assert_eq!(before.source_spool_bytes, 16384);
+
+        // Archival releases logical_wal_bytes while keeping source_spool_bytes until reclaim.
+        retained.release_obligation_logical(9);
+        let after_logical = ledger.snapshot();
+        assert_eq!(after_logical.logical_wal_bytes, 0);
+        assert_eq!(after_logical.source_spool_bytes, 16384);
+        assert!(retained.has_segment_reservation(9));
+
+        retained.release_segment(9);
+        assert!(!retained.has_segment_reservation(9));
         assert_eq!(ledger.snapshot(), WalV7ResourceCharge::default());
     }
 }
