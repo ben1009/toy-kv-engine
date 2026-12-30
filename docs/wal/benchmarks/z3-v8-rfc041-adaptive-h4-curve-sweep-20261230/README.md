@@ -86,10 +86,12 @@ Same-host symmetric dual-SSD curve sweep across **6 arms × 7 concurrency levels
 | `c1` (C=1) | `-3,159.4` | N/A (`B <= A`) | N/A (`B <= A`) | N/A (`B <= A`) | N/A (`B <= A`) |
 | `c16` (C=16) | `-23,461.3` | N/A (`B <= A`) | N/A (`B <= A`) | N/A (`B <= A`) | N/A (`B <= A`) |
 | `c32` (C=32) | `-18,987.5` | N/A (`B <= A`) | N/A (`B <= A`) | N/A (`B <= A`) | N/A (`B <= A`) |
-| `c64` (C=64) | `+10,011.9` | `81.7%` | `144.5%` | `165.5%` | `156.5%` |
+| `c64` (C=64) | `+10,011.9` | N/A (r2: `-26,876.1` TPS; use TPS delta above) | N/A (r2: `-26,876.1` TPS; use TPS delta above) | N/A (r2: `-26,876.1` TPS; use TPS delta above) | N/A (r2: `-26,876.1` TPS; use TPS delta above) |
 | `c128` (C=128) | `+55,146.5` | `26.0%` | `55.2%` | `41.4%` | `70.1%` |
 | `c512` (C=512) | `+58,226.3` | `52.3%` | `79.7%` | `67.2%` | `89.4%` |
 | `c1024` (C=1024) | `+55,748.8` | `63.4%` | `79.3%` | `73.5%` | `94.3%` |
+
+> **`c64` retention denominator note:** Because r2: `-26,876.1` TPS had a negative denominator (`B < A`), `c64` retention % is omitted to avoid misreading. For example, for `F` (`p4_c8`), excluding the negative-denominator round yields `156.5%` (3-round positive-denominator median), whereas computing the median across all 4 rounds yields `49.9%`. Judge `c64` by the direct TPS delta tables above.
 
 ## Single-Variable Threshold Isolation
 
@@ -268,13 +270,13 @@ On the asymmetric PR #966 host (`ssd0` ~2.7× slower), static `B` beat `A` at `C
 
 ## Key Findings & Takeaways
 
-1. **Exact concurrency inflection point:** Static H4 (`B`) hurts low/moderate concurrency (`C1`: `-52.74%`, `C16`: `-35.88%`, `C32`: `-20.47%`), crosses positive at `C64` (`+8.41%`), and delivers `+35.84%` to `+39.69%` across `C128`–`C1024`.
+1. **Concurrency inflection band (`C32`–`C64`):** Static H4 (`B`) hurts low/moderate concurrency (`C1`: `-52.74%`, `C16`: `-35.88%`, `C32`: `-20.47%`), is positive at `C64` (`+8.41%`, though round 2 had `B < A`), and delivers `+35.84%` to `+39.69%` across `C128`–`C1024`. Intermediate concurrencies between `C32` and `C64` were not measured.
 2. **Symmetric resolution of PR #966's `C=16` anomaly:** On symmetric dual SSDs (`bw_diff=1.84%`, `fsync_diff=0.18%`), `C=16` is not IOPS-bound (`B` drops `-35.88%`), and `C` (`p16_c16`, only `19` diagnostic holds) achieves `+2.04%` (3/4) — no regression. Regressions at `C=16` for `E` (`-6.78%`), `D` (`-12.19%`), and `F` (`-23.68%`) track directly with their rising hold starts (`6,787` / `5,025` / `18,451`) and/or lower Coalesce threshold (`8` vs `16`).
 3. **Threshold trade-off (`C` vs `E` vs `D` vs `F`):**
-   - `E` (`p8_c16`) keeps Coalesce at `16`, avoiding `D`'s `C=32` regression (`+4.47%` 4/4 vs `-8.43%` 0/4; `D vs E = -12.47%` 0/4) and nearly halving `D`'s `C=16` drop (`-6.78%` vs `-12.19%`), while retaining `73.5%` of `B - A` at `C=1024` (`+28.15%`).
-   - `C` (`p16_c16`) is the only arm with zero meaningful throughput regression across all 7 concurrency levels (`C1: -1.62%`, `C16: +2.04%`, `C32: +2.21%`, `C64..C1024: +7.28%..+23.68%`), retaining `63.4%` at `C=1024`.
-   - `F` (`p4_c8`) reaches `94.3%` retention at `C=1024` (`+34.54%`) and `89.4%` at `C=512`, at the cost of `-23.68%` at `C=16` and `-12.88%` at `C=32`.
-4. **Default recommendation:** Keep production defaults unchanged while choosing between zero-regression low-concurrency behavior (`C` / `E`), maximum high-concurrency retention (`D` / `F`), or a future workload-aware refinement.
+   - `E` (`p8_c16`) keeps Coalesce at `16`, avoiding `D`'s `C=32` regression (`+4.47%` 4/4 vs `-8.43%` 0/4; `D vs E = -12.47%` 0/4) and nearly halving `D`'s `C=16` drop (`-6.78%` vs `-12.19%`, still `0/4` at `C=16`), while retaining `73.5%` of `B - A` at `C=1024` (`+28.15%`).
+   - `C` (`p16_c16`) is the only arm that avoided low-concurrency throughput regression across all 7 concurrency levels (`C1: -1.62%`, `C16: +2.04%`, `C32: +2.21%`, `C64..C1024: +7.28%..+23.68%`), retaining `63.4%` at `C=1024`.
+   - `F` (`p4_c8`) reaches `94.3%` retention at `C=1024` (`+34.54%`) and `89.4%` at `C=512`, at the cost of `-23.68%` at `C=16` and `-12.88%` at `C=32` (and showed a `-49.7%` round-3 outlier at `C=64`).
+4. **Default recommendation:** Keep production defaults unchanged. Only `C` (`p16_c16`) avoided low-concurrency regression (`E` regressed `-6.78%` `0/4` at `C=16`); next step is a per-lane dual-threshold hysteresis experiment (e.g., enter `High` at `inflight >= 16`, exit `Low` at `inflight <= 4`).
 
 ## Notes
 
