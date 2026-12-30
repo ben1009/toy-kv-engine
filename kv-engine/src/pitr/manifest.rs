@@ -655,6 +655,13 @@ impl PitrState {
                             "single-lane PITR lane_boundaries does not match active_boundary"
                         );
                     }
+                    if boundary.wal_format == PitrWalFormat::V8
+                        && boundary.ticket_end == 0
+                        && let Some(anchor @ PersistedChainAnchor::Segment { .. }) =
+                            self.predecessor_anchor
+                    {
+                        validate_v8_empty_successor_prefix_binding(boundary, anchor, "v8 active")?;
+                    }
                 } else {
                     ensure!(
                         self.lane_boundaries.is_empty(),
@@ -742,6 +749,13 @@ impl PitrState {
                                         && obligation.successor_segment_id == boundary.segment_id,
                                     "multi-lane PITR lane {lane_id} predecessor anchor disagrees with obligation"
                                 );
+                            }
+                            if boundary.ticket_end == 0 {
+                                validate_v8_empty_successor_prefix_binding(
+                                    boundary,
+                                    anchor,
+                                    "multi-lane active",
+                                )?;
                             }
                         }
                     }
@@ -936,6 +950,7 @@ impl PitrState {
         let mut successors = HashSet::new();
         let mut previous_immutable_commit_ts = None;
         let mut previous_immutable_commit_ts_by_lane: BTreeMap<u8, u64> = BTreeMap::new();
+        let mut seen_immutable_commit_ts = HashSet::new();
 
         for (&segment, obligation) in &self.obligations {
             ensure!(
@@ -1098,6 +1113,10 @@ impl PitrState {
                 } else {
                     if immutable.active.ticket_end != 0 {
                         if self.wal_lane_count > 1 {
+                            ensure!(
+                                seen_immutable_commit_ts.insert(immutable.active.last_commit_ts),
+                                "multi-lane immutable WAL commit boundaries share duplicate last_commit_ts"
+                            );
                             let previous = previous_immutable_commit_ts_by_lane
                                 .get(&obligation.lane_id)
                                 .copied();
@@ -1948,34 +1967,11 @@ fn replay_pitr_records_inner(
                 if let Some(boundary) = successor_active_boundary
                     && boundary.wal_format == PitrWalFormat::V8
                 {
-                    let PersistedChainAnchor::Segment {
-                        segment_id: predecessor_segment_id,
-                        wal_digest,
-                        seal_digest,
-                    } = segment_anchor
-                    else {
-                        anyhow::bail!("v8 successor predecessor is not a sealed segment anchor");
-                    };
-                    let header = crate::wal::v8::codec::WalV8Header {
-                        timeline_id: crate::pitr::TimelineId(boundary.timeline_id),
-                        archive_epoch_id: crate::pitr::ArchiveEpochId(boundary.archive_epoch_id),
-                        segment_id: crate::pitr::SegmentId(boundary.segment_id),
-                        predecessor: crate::pitr::ChainAnchor::Segment(
-                            crate::pitr::SegmentAnchor {
-                                segment_id: crate::pitr::SegmentId(predecessor_segment_id),
-                                wal_digest,
-                                seal_digest,
-                            },
-                        ),
-                        incarnation: boundary.incarnation,
-                        flags: boundary.wal_header_flags,
-                        lane_id: boundary.lane_id,
-                        lane_count: boundary.lane_count,
-                    };
-                    ensure!(
-                        header.initial_prefix_digest()? == boundary.prefix_digest,
-                        "v8 successor boundary prefix does not bind its sealed predecessor"
-                    );
+                    validate_v8_empty_successor_prefix_binding(
+                        boundary,
+                        segment_anchor,
+                        "v8 successor",
+                    )?;
                 }
                 state.active_segment_id = Some(successor);
                 state.active_boundary = successor_active_boundary;
@@ -2674,6 +2670,20 @@ fn apply_multi_lane_segment_sealed(
     );
 
     let mut seen_commit_ts = HashSet::with_capacity(lanes.len());
+    for (&segment, obligation) in &state.obligations {
+        let is_active_abandoned = obligation.state == ObligationState::Abandoned
+            && state
+                .lane_boundaries
+                .get(&obligation.lane_id)
+                .is_some_and(|boundary| boundary.segment_id == segment);
+        if obligation.state != ObligationState::Sealing
+            && !is_active_abandoned
+            && let Some(immutable) = obligation.immutable_boundary
+            && immutable.active.ticket_end != 0
+        {
+            seen_commit_ts.insert(immutable.active.last_commit_ts);
+        }
+    }
     let mut max_sealed_commit: Option<(u64, u64)> = None;
     for lane_id in 0..state.wal_lane_count {
         let entry = *lanes
@@ -2707,7 +2717,7 @@ fn apply_multi_lane_segment_sealed(
         let PersistedChainAnchor::Segment {
             segment_id: anchor_segment_id,
             wal_digest,
-            seal_digest,
+            ..
         } = entry.segment_anchor
         else {
             anyhow::bail!("multi-lane sealed anchor is not a segment anchor");
@@ -2733,24 +2743,11 @@ fn apply_multi_lane_segment_sealed(
                 && successor.last_commit_ts == 0,
             "multi-lane sealed successor boundary is not the empty Active prefix"
         );
-        let header = crate::wal::v8::codec::WalV8Header {
-            timeline_id: crate::pitr::TimelineId(successor.timeline_id),
-            archive_epoch_id: crate::pitr::ArchiveEpochId(successor.archive_epoch_id),
-            segment_id: crate::pitr::SegmentId(successor.segment_id),
-            predecessor: crate::pitr::ChainAnchor::Segment(crate::pitr::SegmentAnchor {
-                segment_id: crate::pitr::SegmentId(anchor_segment_id),
-                wal_digest,
-                seal_digest,
-            }),
-            incarnation: successor.incarnation,
-            flags: successor.wal_header_flags,
-            lane_id: successor.lane_id,
-            lane_count: successor.lane_count,
-        };
-        ensure!(
-            header.initial_prefix_digest()? == successor.prefix_digest,
-            "multi-lane successor boundary prefix does not bind its sealed predecessor"
-        );
+        validate_v8_empty_successor_prefix_binding(
+            successor,
+            entry.segment_anchor,
+            "multi-lane successor",
+        )?;
         if immutable.active.ticket_end != 0 {
             let commit_ts = immutable.active.last_commit_ts;
             ensure!(
@@ -2828,6 +2825,40 @@ fn validate_active_boundary_advance(previous: ActiveBoundary, next: ActiveBounda
         );
     }
 
+    Ok(())
+}
+
+fn validate_v8_empty_successor_prefix_binding(
+    boundary: ActiveBoundary,
+    predecessor: PersistedChainAnchor,
+    subject: &str,
+) -> Result<()> {
+    let PersistedChainAnchor::Segment {
+        segment_id: predecessor_segment_id,
+        wal_digest,
+        seal_digest,
+    } = predecessor
+    else {
+        anyhow::bail!("{subject} predecessor is not a sealed segment anchor");
+    };
+    let header = crate::wal::v8::codec::WalV8Header {
+        timeline_id: crate::pitr::TimelineId(boundary.timeline_id),
+        archive_epoch_id: crate::pitr::ArchiveEpochId(boundary.archive_epoch_id),
+        segment_id: crate::pitr::SegmentId(boundary.segment_id),
+        predecessor: crate::pitr::ChainAnchor::Segment(crate::pitr::SegmentAnchor {
+            segment_id: crate::pitr::SegmentId(predecessor_segment_id),
+            wal_digest,
+            seal_digest,
+        }),
+        incarnation: boundary.incarnation,
+        flags: boundary.wal_header_flags,
+        lane_id: boundary.lane_id,
+        lane_count: boundary.lane_count,
+    };
+    ensure!(
+        header.initial_prefix_digest()? == boundary.prefix_digest,
+        "{subject} boundary prefix does not bind its sealed predecessor"
+    );
     Ok(())
 }
 
@@ -6811,6 +6842,162 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("not strictly increasing per lane")
+        );
+    }
+
+    fn enable_multi_lane_state(lane_count: u8) -> PitrState {
+        let lanes = multi_lane_empty_boundaries(lane_count);
+        replay_pitr_records([
+            PitrManifestRecord::EnableIntentMultiLane {
+                repository_id: [1; 16],
+                timeline_id: [2; 16],
+                archive_epoch_id: [3; 16],
+                config: config(),
+                wal_lane_count: lane_count,
+            },
+            PitrManifestRecord::EnableCompleteMultiLane {
+                lane_boundaries: lanes,
+            },
+        ])
+        .unwrap()
+    }
+
+    #[test]
+    fn snapshot_validates_v8_empty_successor_predecessor_binding() {
+        use crate::pitr::{ArchiveEpochId, ChainAnchor, SegmentAnchor, SegmentId, TimelineId};
+        use crate::wal::v8::codec::WalV8Header;
+
+        // Multi-lane snapshot: tamper lane 1's seal_digest while keeping successor prefix_digest.
+        let enabled = enable_multi_lane_state(2);
+        let (rot1, _, _) = build_multi_lane_rotation(&enabled, &[(0, 2, 10), (1, 2, 12)], 70, 1);
+        let mut tampered_multi = replay_pitr_records(
+            std::iter::once(PitrManifestRecord::Snapshot(Box::new(enabled))).chain(rot1),
+        )
+        .unwrap();
+        let lane1_anchor = tampered_multi.lane_predecessor_anchors.get_mut(&1).unwrap();
+        let PersistedChainAnchor::Segment { seal_digest, .. } = lane1_anchor else {
+            panic!("expected segment anchor for lane 1");
+        };
+        seal_digest[0] ^= 0xff;
+        let payload = serde_json::to_vec(&tampered_multi).unwrap();
+        assert!(
+            decode_pitr_snapshot(&snapshot_fixture(PITR_MANIFEST_FORMAT_VERSION, &payload))
+                .unwrap_err()
+                .to_string()
+                .contains("boundary prefix does not bind its sealed predecessor")
+        );
+
+        // Single-lane V8 snapshot: tamper predecessor seal_digest while keeping prefix_digest.
+        let source_boundary = ActiveBoundary {
+            wal_format: PitrWalFormat::V8,
+            ..empty_active_boundary_for_enabled_segment()
+        };
+        let immutable = immutable_boundary(source_boundary, 8192);
+        let predecessor = SegmentAnchor {
+            segment_id: SegmentId(1),
+            wal_digest: immutable.wal_digest,
+            seal_digest: [5; 32],
+        };
+        let mut successor_boundary = ActiveBoundary {
+            wal_format: PitrWalFormat::V8,
+            ..empty_successor_active_boundary(2)
+        };
+        let successor_header = WalV8Header {
+            timeline_id: TimelineId(successor_boundary.timeline_id),
+            archive_epoch_id: ArchiveEpochId(successor_boundary.archive_epoch_id),
+            segment_id: SegmentId(successor_boundary.segment_id),
+            predecessor: ChainAnchor::Segment(predecessor),
+            incarnation: successor_boundary.incarnation,
+            flags: 0,
+            lane_id: 0,
+            lane_count: 0,
+        };
+        successor_boundary.prefix_digest = successor_header.initial_prefix_digest().unwrap();
+        let mut records = enable();
+        records.extend([
+            PitrManifestRecord::ActiveBoundaryAdvanced {
+                boundary: source_boundary,
+            },
+            PitrManifestRecord::SealStarted {
+                segment_id: 1,
+                successor_segment_id: 2,
+                logical_length: 8192,
+                immutable_boundary: Some(immutable),
+            },
+            PitrManifestRecord::SegmentSealed {
+                segment_id: 1,
+                segment_anchor: PersistedChainAnchor::Segment {
+                    segment_id: 1,
+                    wal_digest: immutable.wal_digest,
+                    seal_digest: predecessor.seal_digest,
+                },
+                last_recorded_at: None,
+                last_commit_anchor: None,
+                successor_active_boundary: Some(successor_boundary),
+            },
+        ]);
+        let mut tampered_single = replay_pitr_records(records).unwrap();
+        let Some(PersistedChainAnchor::Segment { seal_digest, .. }) =
+            tampered_single.predecessor_anchor.as_mut()
+        else {
+            panic!("expected single-lane segment anchor");
+        };
+        seal_digest[0] ^= 0xff;
+        let single_payload = serde_json::to_vec(&tampered_single).unwrap();
+        assert!(
+            decode_pitr_snapshot(&snapshot_fixture(
+                PITR_MANIFEST_FORMAT_VERSION,
+                &single_payload,
+            ))
+            .unwrap_err()
+            .to_string()
+            .contains("boundary prefix does not bind its sealed predecessor")
+        );
+    }
+
+    #[test]
+    fn multi_lane_rejects_duplicate_commit_ts_in_snapshot_and_across_rotations() {
+        // 4-lane snapshot: duplicate commit_ts across retained sealed lanes (100, 100, 120, 130)
+        // with global anchor 130 must be rejected.
+        let enabled4 = enable_multi_lane_state(4);
+        let (rot4, _, _) = build_multi_lane_rotation(
+            &enabled4,
+            &[(0, 1, 90), (1, 1, 100), (2, 1, 120), (3, 1, 130)],
+            40,
+            1,
+        );
+        let mut dup_snap = replay_pitr_records(
+            std::iter::once(PitrManifestRecord::Snapshot(Box::new(enabled4))).chain(rot4),
+        )
+        .unwrap();
+        let lane0_obl = dup_snap.obligations.get_mut(&1).unwrap();
+        let mut imm = lane0_obl.immutable_boundary.unwrap();
+        imm.active.last_commit_ts = 100;
+        lane0_obl.immutable_boundary = Some(imm);
+        let payload = serde_json::to_vec(&dup_snap).unwrap();
+        assert!(
+            decode_pitr_snapshot(&snapshot_fixture(PITR_MANIFEST_FORMAT_VERSION, &payload))
+                .unwrap_err()
+                .to_string()
+                .contains("share duplicate last_commit_ts")
+        );
+
+        // Cross-rotation replay: lane 0 attempts to reuse lane 1's prior sealed commit_ts (12).
+        let enabled2 = enable_multi_lane_state(2);
+        let (rot1, _, _) = build_multi_lane_rotation(&enabled2, &[(0, 1, 10), (1, 1, 12)], 70, 1);
+        let rot1_done = replay_pitr_records(
+            std::iter::once(PitrManifestRecord::Snapshot(Box::new(enabled2))).chain(rot1),
+        )
+        .unwrap();
+        let (rot2_dup, _, _) =
+            build_multi_lane_rotation(&rot1_done, &[(0, 1, 12), (1, 1, 22)], 90, 2);
+        assert!(
+            replay_pitr_records(
+                std::iter::once(PitrManifestRecord::Snapshot(Box::new(rot1_done))).chain(rot2_dup)
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate last_commit_ts")
         );
     }
 }
