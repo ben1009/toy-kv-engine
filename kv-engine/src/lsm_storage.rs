@@ -13274,6 +13274,21 @@ impl KvEngine {
             .benchmark_wal_io_diagnostics()
     }
 
+    /// Adaptive placement hold gate diagnostics summed across active V8 WAL lanes.
+    #[cfg(feature = "bench")]
+    #[doc(hidden)]
+    pub fn benchmark_wal_placement_gate_diagnostics(
+        &self,
+    ) -> Option<crate::wal::WalV8PlacementGateDiagnostics> {
+        let _active_memtable = self.inner.active_memtable_lock.read();
+
+        self.inner
+            .state
+            .load()
+            .memtable
+            .benchmark_wal_placement_gate_diagnostics()
+    }
+
     /// Per-call durability progress captured during the last profiled workload.
     #[cfg(feature = "bench")]
     pub fn write_profile_sync_observations(&self) -> Vec<crate::mem_table::WalSyncObservation> {
@@ -58403,6 +58418,20 @@ mod tests {
             low_coalesce_hits, 0,
             "serial puts must bypass adaptive worker coalescing"
         );
+        #[cfg(feature = "bench")]
+        {
+            let gate = engine
+                .benchmark_wal_placement_gate_diagnostics()
+                .expect("multi-lane V8 WAL must expose placement gate diagnostics");
+            assert_eq!(
+                gate.hold_starts, 0,
+                "serial puts must not start adaptive placement hold"
+            );
+            assert!(
+                gate.reject_inflight_below_min > 0,
+                "serial puts must record reject_inflight_below_min"
+            );
+        }
 
         // High-concurrency burst: 64 concurrent async writers across 4 lanes (~16 inflight/lane,
         // well above adaptive threshold 2 and below PointOnly target 20).
@@ -58442,6 +58471,16 @@ mod tests {
             high_coalesce_hits > 0,
             "64 concurrent async writers across 4 lanes must trigger adaptive worker coalescing"
         );
+        #[cfg(feature = "bench")]
+        {
+            let gate = engine
+                .benchmark_wal_placement_gate_diagnostics()
+                .expect("multi-lane V8 WAL must expose placement gate diagnostics");
+            assert!(
+                gate.hold_starts > 0 && gate.hold_wait_ns > 0,
+                "64 concurrent async writers must record adaptive placement hold starts and wait time: {gate:?}"
+            );
+        }
 
         engine.put_async(b"ah4-async-k1", b"ah4-async-v1").await?;
         engine.put(b"ah4-del-k", b"gone")?;

@@ -1985,6 +1985,9 @@ struct WalPipelineRecord {
     #[cfg(feature = "bench")]
     #[serde(skip_serializing_if = "Option::is_none")]
     producer_stage_probe: Option<kv_engine_wrapper::mem_table::ProducerStageProbeSnapshot>,
+    #[cfg(feature = "bench")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    v8_placement_gate_diagnostics: Option<kv_engine::wal::WalV8PlacementGateDiagnostics>,
     #[serde(skip_serializing_if = "Option::is_none")]
     mvcc_publication_diagnostics: Option<MvccPublicationDiagnosticsRunRecord>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4223,6 +4226,8 @@ fn wal_pipeline_record(
         wal_cpu_attribution,
         #[cfg(feature = "bench")]
         producer_stage_probe: engine.producer_stage_probe_snapshot(),
+        #[cfg(feature = "bench")]
+        v8_placement_gate_diagnostics: engine.benchmark_wal_placement_gate_diagnostics(),
         mvcc_publication_diagnostics,
         commit_order_trace,
         v8_data_submit_hol_episodes: profile.wal_v8_data_submit_hol_episodes,

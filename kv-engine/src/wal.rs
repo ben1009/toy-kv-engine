@@ -154,6 +154,55 @@ impl WalIoHandleMetadata {
 #[cfg(feature = "bench")]
 pub use v8::arrival::{ArrivalDiagnostics, ArrivalRow};
 
+/// Per-lane adaptive placement hold gate diagnostics captured for benchmark runs.
+#[cfg(feature = "bench")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[doc(hidden)]
+pub struct WalV8PlacementGateDiagnostics {
+    pub hold_starts: u64,
+    pub hold_polls: u64,
+    pub hold_starts_without_more_admitted: u64,
+    pub hold_wait_ns: u64,
+    pub release_threshold_met: u64,
+    pub release_deadline_expired: u64,
+    pub release_inflight_dropped: u64,
+    pub release_outer_blocked: u64,
+    pub reject_inflight_below_min: u64,
+    pub reject_ready_met: u64,
+    pub reject_outer_blocked: u64,
+}
+
+#[cfg(feature = "bench")]
+impl WalV8PlacementGateDiagnostics {
+    pub(crate) fn saturating_add_assign(&mut self, other: Self) {
+        self.hold_starts = self.hold_starts.saturating_add(other.hold_starts);
+        self.hold_polls = self.hold_polls.saturating_add(other.hold_polls);
+        self.hold_starts_without_more_admitted = self
+            .hold_starts_without_more_admitted
+            .saturating_add(other.hold_starts_without_more_admitted);
+        self.hold_wait_ns = self.hold_wait_ns.saturating_add(other.hold_wait_ns);
+        self.release_threshold_met = self
+            .release_threshold_met
+            .saturating_add(other.release_threshold_met);
+        self.release_deadline_expired = self
+            .release_deadline_expired
+            .saturating_add(other.release_deadline_expired);
+        self.release_inflight_dropped = self
+            .release_inflight_dropped
+            .saturating_add(other.release_inflight_dropped);
+        self.release_outer_blocked = self
+            .release_outer_blocked
+            .saturating_add(other.release_outer_blocked);
+        self.reject_inflight_below_min = self
+            .reject_inflight_below_min
+            .saturating_add(other.reject_inflight_below_min);
+        self.reject_ready_met = self.reject_ready_met.saturating_add(other.reject_ready_met);
+        self.reject_outer_blocked = self
+            .reject_outer_blocked
+            .saturating_add(other.reject_outer_blocked);
+    }
+}
+
 /// V8 WAL handle metadata captured for benchmark diagnostics.
 #[cfg(feature = "bench")]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2959,6 +3008,18 @@ impl Wal {
                     .as_ref()
                     .map(|writer| writer.io_diagnostics())
             })
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn benchmark_placement_gate_diagnostics(
+        &self,
+    ) -> Option<WalV8PlacementGateDiagnostics> {
+        if let Some(multi) = &self.v8_multi_lane {
+            return Some(multi.placement_gate_diagnostics());
+        }
+        self.v8_parallel
+            .as_ref()
+            .map(|writer| writer.placement_gate_diagnostics())
     }
 
     #[cfg(feature = "bench")]
