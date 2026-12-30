@@ -5,6 +5,7 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cmp::max;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::mvcc::LsmMvccInner;
 use crate::pitr::backpressure::CapturedBaseBoundary;
@@ -58,6 +59,12 @@ pub(crate) enum PitrBaseTimeAnchor {
     },
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct PitrBaseLaneBoundary {
+    pub(crate) boundary_segment_id: u64,
+    pub(crate) boundary_anchor: PersistedChainAnchor,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct PitrBaseMetadata {
     pub(crate) repository_id: [u8; 16],
@@ -66,6 +73,11 @@ pub(crate) struct PitrBaseMetadata {
     pub(crate) included_commit_ts: Option<u64>,
     pub(crate) boundary_segment_id: u64,
     pub(crate) boundary_anchor: PersistedChainAnchor,
+    /// Per-lane base boundaries for multi-lane V8 PITR (`L >= 2`). Empty for
+    /// single-lane bases so existing `BACKUP_METADATA` JSON stays
+    /// byte-for-byte identical and legacy bases decode to lane 0.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) lane_boundaries: BTreeMap<u8, PitrBaseLaneBoundary>,
     pub(crate) base_recorded_at: PersistedRecordedAt,
     pub(crate) time_anchor: PitrBaseTimeAnchor,
     pub(crate) wal_replay_version: u16,
@@ -73,6 +85,39 @@ pub(crate) struct PitrBaseMetadata {
 }
 
 impl PitrBaseMetadata {
+    pub(crate) fn lane_count(&self) -> u8 {
+        if self.lane_boundaries.is_empty() {
+            1
+        } else {
+            u8::try_from(self.lane_boundaries.len()).unwrap_or(u8::MAX)
+        }
+    }
+
+    pub(crate) fn resolved_lane_boundaries(&self) -> BTreeMap<u8, PitrBaseLaneBoundary> {
+        if self.lane_boundaries.is_empty() {
+            BTreeMap::from([(
+                0,
+                PitrBaseLaneBoundary {
+                    boundary_segment_id: self.boundary_segment_id,
+                    boundary_anchor: self.boundary_anchor,
+                },
+            )])
+        } else {
+            self.lane_boundaries.clone()
+        }
+    }
+
+    pub(crate) fn lane_boundary(&self, lane_id: u8) -> Option<PitrBaseLaneBoundary> {
+        if self.lane_boundaries.is_empty() {
+            (lane_id == 0).then_some(PitrBaseLaneBoundary {
+                boundary_segment_id: self.boundary_segment_id,
+                boundary_anchor: self.boundary_anchor,
+            })
+        } else {
+            self.lane_boundaries.get(&lane_id).copied()
+        }
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         ensure!(
             self.repository_id != [0; 16],
@@ -103,18 +148,75 @@ impl PitrBaseMetadata {
             self.base_recorded_at.nanos < 1_000_000_000,
             "PITR base recorded time is invalid"
         );
+        if !self.lane_boundaries.is_empty() {
+            let max_lanes = usize::from(crate::wal::v8::multi_lane::MAX_WAL_V8_LANES);
+            ensure!(
+                self.lane_boundaries.len() >= 2 && self.lane_boundaries.len() <= max_lanes,
+                "multi-lane PITR base requires between 2 and {max_lanes} lane boundaries"
+            );
+            let lane_count = u8::try_from(self.lane_boundaries.len())
+                .map_err(|_| anyhow::anyhow!("multi-lane PITR base lane count overflow"))?;
+            let mut seen_boundary_segs = BTreeSet::new();
+            let mut seen_predecessor_segs = BTreeSet::new();
+            for lane_id in 0..lane_count {
+                let lb = self.lane_boundaries.get(&lane_id).copied().ok_or_else(|| {
+                    anyhow::anyhow!("multi-lane PITR base is missing lane {lane_id} boundary")
+                })?;
+                if lane_id == 0 {
+                    ensure!(
+                        lb.boundary_segment_id == self.boundary_segment_id
+                            && lb.boundary_anchor == self.boundary_anchor,
+                        "multi-lane PITR base lane 0 boundary disagrees with primary boundary fields"
+                    );
+                }
+                ensure!(
+                    seen_boundary_segs.insert(lb.boundary_segment_id),
+                    "multi-lane PITR base contains duplicate boundary_segment_id {}",
+                    lb.boundary_segment_id
+                );
+                match lb.boundary_anchor {
+                    PersistedChainAnchor::Genesis { archive_epoch_id } => {
+                        ensure!(
+                            archive_epoch_id == self.archive_epoch_id,
+                            "PITR base genesis anchor has the wrong epoch"
+                        );
+                    }
+                    PersistedChainAnchor::Segment { segment_id, .. } => {
+                        ensure!(
+                            segment_id < lb.boundary_segment_id,
+                            "PITR base predecessor anchor is not before the boundary"
+                        );
+                        ensure!(
+                            seen_predecessor_segs.insert(segment_id),
+                            "multi-lane PITR base contains duplicate predecessor segment_id {segment_id}"
+                        );
+                    }
+                }
+            }
+        }
         match self.time_anchor {
             PitrBaseTimeAnchor::Indexed {
                 segment_id,
                 commit_ts,
                 recorded_at,
                 ..
-            } => ensure!(
-                segment_id < self.boundary_segment_id
-                    && commit_ts != 0
-                    && recorded_at == self.base_recorded_at,
-                "PITR indexed time anchor is invalid"
-            ),
+            } => {
+                let segment_before_base = if self.lane_boundaries.is_empty() {
+                    segment_id < self.boundary_segment_id
+                } else {
+                    self.lane_boundaries
+                        .values()
+                        .any(|lb| segment_id < lb.boundary_segment_id)
+                        && !self
+                            .lane_boundaries
+                            .values()
+                            .any(|lb| lb.boundary_segment_id == segment_id)
+                };
+                ensure!(
+                    segment_before_base && commit_ts != 0 && recorded_at == self.base_recorded_at,
+                    "PITR indexed time anchor is invalid"
+                );
+            }
             PitrBaseTimeAnchor::Observed {
                 commit_ts,
                 observed_at,
@@ -348,6 +450,30 @@ impl PitrBaseCaptureCoordinator {
                 manifest_state.predecessor_anchor == Some(metadata.boundary_anchor),
                 "PITR base anchor does not match the manifest predecessor"
             );
+            ensure!(
+                manifest_state.wal_lane_count == metadata.lane_count(),
+                "PITR base lane count does not match the manifest"
+            );
+            if manifest_state.wal_lane_count >= 2 {
+                for lane_id in 0..manifest_state.wal_lane_count {
+                    let expected_seg = manifest_state
+                        .lane_boundaries
+                        .get(&lane_id)
+                        .map(|b| b.segment_id);
+                    let expected_anchor = manifest_state
+                        .lane_predecessor_anchors
+                        .get(&lane_id)
+                        .copied();
+                    let actual = metadata.lane_boundaries.get(&lane_id).copied();
+                    ensure!(
+                        actual.is_some_and(|lb| {
+                            Some(lb.boundary_segment_id) == expected_seg
+                                && Some(lb.boundary_anchor) == expected_anchor
+                        }),
+                        "PITR base lane {lane_id} boundary does not match the manifest"
+                    );
+                }
+            }
             match metadata.time_anchor {
                 PitrBaseTimeAnchor::Indexed { .. } => {
                     ensure!(
@@ -437,6 +563,35 @@ impl PitrBaseCaptureCoordinator {
         let boundary_segment_id = self
             .boundary_segment_id
             .ok_or_else(|| anyhow::anyhow!("PITR base boundary is missing"))?;
+        let lane_boundaries = if state.wal_lane_count >= 2 {
+            let mut map = BTreeMap::new();
+            for lane_id in 0..state.wal_lane_count {
+                let seg_id = state
+                    .lane_boundaries
+                    .get(&lane_id)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("PITR base manifest is missing lane {lane_id} boundary")
+                    })?
+                    .segment_id;
+                let anchor = state
+                    .lane_predecessor_anchors
+                    .get(&lane_id)
+                    .copied()
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("PITR base manifest is missing lane {lane_id} predecessor")
+                    })?;
+                map.insert(
+                    lane_id,
+                    PitrBaseLaneBoundary {
+                        boundary_segment_id: seg_id,
+                        boundary_anchor: anchor,
+                    },
+                );
+            }
+            map
+        } else {
+            BTreeMap::new()
+        };
         let metadata = PitrBaseMetadata {
             repository_id: state
                 .repository_id
@@ -450,6 +605,7 @@ impl PitrBaseCaptureCoordinator {
             included_commit_ts,
             boundary_segment_id,
             boundary_anchor,
+            lane_boundaries,
             base_recorded_at,
             time_anchor,
             wal_replay_version: PITR_BASE_WAL_REPLAY_VERSION,
@@ -618,6 +774,7 @@ mod tests {
                 wal_digest: [4; 32],
                 seal_digest: [5; 32],
             },
+            lane_boundaries: BTreeMap::new(),
             base_recorded_at: PersistedRecordedAt {
                 secs: 10,
                 nanos: 11,
@@ -1064,5 +1221,128 @@ mod tests {
             with_vlog, expected,
             "the value-separation branch must include VLOG_FORMAT_VERSION"
         );
+    }
+
+    #[test]
+    fn multi_lane_base_metadata_validation_and_legacy_lane0_decode() {
+        let single = metadata();
+        let single_json = serde_json::to_value(&single).unwrap();
+        assert!(
+            single_json.get("lane_boundaries").is_none(),
+            "single-lane PitrBaseMetadata must omit lane_boundaries for wire compatibility"
+        );
+        let decoded_legacy: PitrBaseMetadata = serde_json::from_value(single_json).unwrap();
+        assert_eq!(decoded_legacy.lane_count(), 1);
+        assert!(decoded_legacy.lane_boundaries.is_empty());
+        assert_eq!(
+            decoded_legacy.lane_boundary(0),
+            Some(PitrBaseLaneBoundary {
+                boundary_segment_id: single.boundary_segment_id,
+                boundary_anchor: single.boundary_anchor,
+            })
+        );
+        assert_eq!(decoded_legacy.lane_boundary(1), None);
+
+        // Multi-lane base where sibling lane 1 has a lower boundary_segment_id than lane 0
+        // and the indexed time anchor comes from a sibling lane segment < lane 0 boundary.
+        let mut multi = PitrBaseMetadata {
+            repository_id: [1; 16],
+            timeline_id: [2; 16],
+            archive_epoch_id: [3; 16],
+            included_commit_ts: Some(15),
+            boundary_segment_id: 10,
+            boundary_anchor: PersistedChainAnchor::Segment {
+                segment_id: 8,
+                wal_digest: [4; 32],
+                seal_digest: [5; 32],
+            },
+            lane_boundaries: BTreeMap::from([
+                (
+                    0,
+                    PitrBaseLaneBoundary {
+                        boundary_segment_id: 10,
+                        boundary_anchor: PersistedChainAnchor::Segment {
+                            segment_id: 8,
+                            wal_digest: [4; 32],
+                            seal_digest: [5; 32],
+                        },
+                    },
+                ),
+                (
+                    1,
+                    PitrBaseLaneBoundary {
+                        boundary_segment_id: 7,
+                        boundary_anchor: PersistedChainAnchor::Segment {
+                            segment_id: 5,
+                            wal_digest: [6; 32],
+                            seal_digest: [7; 32],
+                        },
+                    },
+                ),
+            ]),
+            base_recorded_at: PersistedRecordedAt { secs: 10, nanos: 0 },
+            time_anchor: PitrBaseTimeAnchor::Indexed {
+                segment_id: 5,
+                commit_ts: 15,
+                recorded_at: PersistedRecordedAt { secs: 10, nanos: 0 },
+                entry_digest: [8; 32],
+            },
+            wal_replay_version: PITR_BASE_WAL_REPLAY_VERSION,
+            compatibility_digest: [9; 32],
+        };
+        multi.validate().unwrap();
+        assert_eq!(multi.lane_count(), 2);
+        let roundtrip: PitrBaseMetadata =
+            serde_json::from_slice(&serde_json::to_vec(&multi).unwrap()).unwrap();
+        assert_eq!(roundtrip, multi);
+
+        // Negative: single-entry lane_boundaries map is invalid.
+        let mut one_lane = multi.clone();
+        one_lane.lane_boundaries.remove(&1);
+        assert!(one_lane.validate().is_err());
+
+        // Negative: gap in lane IDs.
+        let mut gapped = multi.clone();
+        let lane1 = gapped.lane_boundaries.remove(&1).unwrap();
+        gapped.lane_boundaries.insert(2, lane1);
+        assert!(gapped.validate().is_err());
+
+        // Negative: lane 0 mismatch with primary boundary fields.
+        let mut mismatch = multi.clone();
+        mismatch
+            .lane_boundaries
+            .get_mut(&0)
+            .unwrap()
+            .boundary_segment_id = 11;
+        assert!(mismatch.validate().is_err());
+
+        // Negative: duplicate boundary_segment_id across lanes.
+        let mut dup_seg = multi.clone();
+        dup_seg
+            .lane_boundaries
+            .get_mut(&1)
+            .unwrap()
+            .boundary_segment_id = 10;
+        assert!(dup_seg.validate().is_err());
+
+        // Negative: duplicate predecessor segment_id across lanes.
+        let mut dup_pred = multi.clone();
+        dup_pred
+            .lane_boundaries
+            .get_mut(&1)
+            .unwrap()
+            .boundary_anchor = PersistedChainAnchor::Segment {
+            segment_id: 8,
+            wal_digest: [6; 32],
+            seal_digest: [7; 32],
+        };
+        assert!(dup_pred.validate().is_err());
+
+        // Negative: wrong epoch on genesis anchor.
+        multi.lane_boundaries.get_mut(&1).unwrap().boundary_anchor =
+            PersistedChainAnchor::Genesis {
+                archive_epoch_id: [99; 16],
+            };
+        assert!(multi.validate().is_err());
     }
 }

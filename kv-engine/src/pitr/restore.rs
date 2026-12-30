@@ -951,6 +951,11 @@ impl ExactRestoreExecutor {
         limits: crate::pitr::WalV5Limits,
     ) -> Result<PitrRecoveryInfo> {
         let mut batches = Vec::new();
+        let is_multi_lane = self
+            .plan
+            .segment_metadata
+            .iter()
+            .any(|metadata| metadata.lane_count() >= 2);
         for metadata in &self.plan.segment_metadata {
             let wal = source_objects
                 .iter()
@@ -969,7 +974,25 @@ impl ExactRestoreExecutor {
                 .map(|(_, bytes)| bytes.as_slice())
                 .ok_or_else(|| anyhow::anyhow!("PITR restore canonical seal object is missing"))?;
             let segment_batches = decode_restore_segment_batches(wal, seal, metadata, limits)?;
+            let mut prev_ts: Option<u64> = None;
+            for batch in &segment_batches {
+                ensure!(
+                    prev_ts.is_none_or(|prev| batch.commit_ts > prev),
+                    "PITR restore segment batches are not strictly ordered"
+                );
+                prev_ts = Some(batch.commit_ts);
+            }
             batches.extend(segment_batches);
+        }
+        if is_multi_lane {
+            batches.sort_by_key(|batch| batch.commit_ts);
+            for pair in batches.windows(2) {
+                ensure!(
+                    pair[0].commit_ts < pair[1].commit_ts,
+                    "PITR restore detected duplicate commit_ts {} across lanes",
+                    pair[0].commit_ts
+                );
+            }
         }
         self.validate_proof_wals(source_objects, limits)?;
         self.proofs_verified = true;
@@ -1056,6 +1079,106 @@ fn apply_batch_entries(model: &mut BTreeMap<Vec<u8>, Vec<u8>>, batch: &WalBatch)
     }
 }
 
+pub(crate) fn partition_post_base_lane_segments(
+    base: &PitrBaseMetadata,
+    segments: &[SegmentMetadata],
+) -> Result<BTreeMap<u8, Vec<SegmentMetadata>>> {
+    base.validate()?;
+    let lane_count = base.lane_count();
+    let lane_boundaries = base.resolved_lane_boundaries();
+    let mut lane_chains: BTreeMap<u8, Vec<SegmentMetadata>> = (0..lane_count)
+        .map(|lane_id| (lane_id, Vec::new()))
+        .collect();
+    for segment in segments {
+        ensure!(
+            segment.key.repository_id == base.repository_id
+                && segment.key.timeline_id.0 == base.timeline_id
+                && segment.key.archive_epoch_id.0 == base.archive_epoch_id,
+            "PITR restore segment identity does not match the base"
+        );
+        let lane_id = segment.lane_id();
+        if lane_count == 1 {
+            ensure!(
+                segment.lane_count() <= 1 && lane_id == 0,
+                "single-lane PITR base cannot accept multi-lane segment {}",
+                segment.key.segment_id.0
+            );
+        } else {
+            ensure!(
+                segment.lane_count() == lane_count && lane_id < lane_count,
+                "multi-lane PITR segment {} has lane ({}/{}) incompatible with base lane count {lane_count}",
+                segment.key.segment_id.0,
+                lane_id,
+                segment.lane_count()
+            );
+        }
+        lane_chains
+            .get_mut(&lane_id)
+            .ok_or_else(|| anyhow::anyhow!("missing lane chain bucket for lane {lane_id}"))?
+            .push(segment.clone());
+    }
+    for lane_id in 0..lane_count {
+        let lb = lane_boundaries[&lane_id];
+        let chain = lane_chains
+            .get_mut(&lane_id)
+            .ok_or_else(|| anyhow::anyhow!("missing lane chain bucket for lane {lane_id}"))?;
+        chain.sort_by_key(|segment| segment.key.segment_id);
+        let boundary_index =
+            chain.partition_point(|segment| segment.key.segment_id.0 < lb.boundary_segment_id);
+        chain.drain(..boundary_index);
+        if let Some(first) = chain.first() {
+            ensure!(
+                first.key.segment_id.0 == lb.boundary_segment_id
+                    && first.predecessor == persisted_to_chain_anchor(lb.boundary_anchor),
+                "PITR restore chain for lane {lane_id} does not start at the base boundary"
+            );
+            let mut expected = ChainAnchor::Segment(first.anchor);
+            for segment in chain.iter().skip(1) {
+                ensure!(
+                    segment.predecessor == expected,
+                    "PITR restore chain for lane {lane_id} is discontinuous at segment {}",
+                    segment.key.segment_id.0
+                );
+                expected = ChainAnchor::Segment(segment.anchor);
+            }
+        }
+    }
+
+    Ok(lane_chains)
+}
+
+pub(crate) fn multi_lane_safe_covered_commit_ts(
+    base: &PitrBaseMetadata,
+    lane_chains: &BTreeMap<u8, Vec<SegmentMetadata>>,
+) -> Option<u64> {
+    if base.lane_count() == 1 {
+        return lane_chains
+            .get(&0)
+            .and_then(|chain| chain.iter().filter_map(|m| m.last_commit_ts).max())
+            .or(base.included_commit_ts);
+    }
+    let min_complete_gen = lane_chains.values().map(Vec::len).min().unwrap_or(0);
+    if min_complete_gen == 0 {
+        return base.included_commit_ts;
+    }
+    let complete_max = lane_chains
+        .values()
+        .flat_map(|chain| chain.iter().take(min_complete_gen))
+        .filter_map(|m| m.last_commit_ts)
+        .max();
+    let min_lane_max = lane_chains
+        .values()
+        .map(|chain| chain.iter().filter_map(|m| m.last_commit_ts).max())
+        .collect::<Option<Vec<_>>>()
+        .and_then(|maxes| maxes.into_iter().min());
+
+    complete_max
+        .into_iter()
+        .chain(min_lane_max)
+        .max()
+        .or(base.included_commit_ts)
+}
+
 pub(crate) fn plan_exact_restore(
     base: &PitrBaseMetadata,
     segments: Vec<SegmentMetadata>,
@@ -1093,6 +1216,107 @@ pub(crate) fn plan_exact_restore(
             _ => None,
         })
         .collect::<Vec<_>>();
+
+    if base.lane_count() >= 2 {
+        let lane_chains = partition_post_base_lane_segments(base, &retained)?;
+        let (segments, segment_metadata, proof_segments, proof_metadata) = match target {
+            PitrRestoreTarget::Base => (Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+            PitrRestoreTarget::CommitTs(target_ts)
+                if base.included_commit_ts == Some(target_ts) =>
+            {
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+            }
+            PitrRestoreTarget::CommitTs(target_ts) => {
+                let g_star = lane_chains
+                    .values()
+                    .flat_map(|chain| {
+                        chain.iter().enumerate().filter_map(|(idx, seg)| {
+                            let covers = seg.first_commit_ts.is_some_and(|f| f <= target_ts)
+                                && seg.last_commit_ts.is_some_and(|l| l >= target_ts);
+                            let proves_past = seg.first_commit_ts.is_some_and(|f| f > target_ts);
+                            (covers || proves_past).then_some(idx)
+                        })
+                    })
+                    .min();
+                let target_proven_anywhere = g_star.is_some();
+                ensure!(
+                    target_proven_anywhere,
+                    "PITR restore target is not covered by the archived chain"
+                );
+                let g_star_idx = g_star.expect("checked Some");
+                for lane_id in 0..base.lane_count() {
+                    let chain = &lane_chains[&lane_id];
+                    let ts_proven = chain.iter().any(|seg| {
+                        seg.last_commit_ts.is_some_and(|last| last >= target_ts)
+                            || seg.first_commit_ts.is_some_and(|first| first > target_ts)
+                    });
+                    let gen_proven = chain.len() > g_star_idx;
+                    ensure!(
+                        ts_proven || gen_proven,
+                        "PITR restore target is not covered by all archived lanes (missing lane {lane_id})"
+                    );
+                }
+                let mut selected_meta = Vec::new();
+                let mut proof_meta = Vec::new();
+                for lane_id in 0..base.lane_count() {
+                    let chain = &lane_chains[&lane_id];
+                    let mut last_required_idx: Option<usize> = None;
+                    let lane_covers = chain.iter().any(|seg| {
+                        seg.first_commit_ts.is_some_and(|first| first <= target_ts)
+                            && seg.last_commit_ts.is_some_and(|last| last >= target_ts)
+                    });
+                    let mut lane_selected_ids = std::collections::BTreeSet::new();
+                    let mut lane_proof_ids = std::collections::BTreeSet::new();
+                    for (idx, seg) in chain.iter().enumerate() {
+                        if seg.first_commit_ts.is_some_and(|first| first <= target_ts) {
+                            lane_selected_ids.insert(seg.key.segment_id);
+                            selected_meta.push(seg.clone());
+                            last_required_idx = Some(last_required_idx.map_or(idx, |m| m.max(idx)));
+                        }
+                    }
+                    if !lane_covers
+                        && let Some((idx, successor)) = chain.iter().enumerate().find(|(_, seg)| {
+                            seg.first_commit_ts.is_some_and(|first| first > target_ts)
+                        })
+                    {
+                        lane_proof_ids.insert(successor.key.segment_id);
+                        proof_meta.push(successor.clone());
+                        last_required_idx = Some(last_required_idx.map_or(idx, |m| m.max(idx)));
+                    }
+                    let verify_through = match last_required_idx {
+                        Some(idx) => idx.max(g_star_idx.min(chain.len().saturating_sub(1))),
+                        None if chain.len() > g_star_idx => g_star_idx,
+                        None => continue,
+                    };
+                    for seg in chain.iter().take(verify_through + 1) {
+                        if seg.batch_count == 0
+                            && !lane_selected_ids.contains(&seg.key.segment_id)
+                            && !lane_proof_ids.contains(&seg.key.segment_id)
+                        {
+                            proof_meta.push(seg.clone());
+                        }
+                    }
+                }
+                selected_meta.sort_by_key(|segment| segment.key.segment_id);
+                proof_meta.sort_by_key(|segment| segment.key.segment_id);
+                let selected_ids = selected_meta.iter().map(|s| s.key.segment_id).collect();
+                let proof_ids = proof_meta.iter().map(|s| s.key.segment_id).collect();
+                (selected_ids, selected_meta, proof_ids, proof_meta)
+            }
+        };
+        return Ok(PitrRestorePlan {
+            repository_id: base.repository_id,
+            timeline_id: base.timeline_id,
+            archive_epoch_id: base.archive_epoch_id,
+            target,
+            base_included_commit_ts: base.included_commit_ts,
+            segments,
+            segment_metadata,
+            proof_segments,
+            proof_metadata,
+        });
+    }
+
     retained.sort_by_key(|segment| segment.key.segment_id);
 
     let base_boundary_index =
@@ -1205,6 +1429,7 @@ mod tests {
             boundary_anchor: PersistedChainAnchor::Genesis {
                 archive_epoch_id: [3; 16],
             },
+            lane_boundaries: BTreeMap::new(),
             base_recorded_at: PersistedRecordedAt { secs: 1, nanos: 0 },
             time_anchor: PitrBaseTimeAnchor::Indexed {
                 segment_id: 0,
@@ -1975,5 +2200,252 @@ mod tests {
         executor.materialize_base(|| Ok(())).unwrap();
         executor.mark_sources_verified_for_test();
         executor.begin_apply().unwrap();
+    }
+
+    #[test]
+    fn multi_lane_plan_exact_restore_handles_lower_sibling_segment_id_idle_lane_and_lagging_lane() {
+        use crate::pitr::base::PitrBaseLaneBoundary;
+        use crate::pitr::manifest::{ActiveBoundary, ImmutableBoundary, PitrWalFormat};
+        use crate::wal::v8::codec::{WAL_V8_HEADER_FLAG_MULTI_LANE, WalV8Header};
+
+        let repo_id = [1; 16];
+        let timeline = TimelineId([2; 16]);
+        let epoch = ArchiveEpochId([3; 16]);
+        let make_ml_seg = |seg_id: u64,
+                           lane_id: u8,
+                           lane_count: u8,
+                           pred: ChainAnchor,
+                           range: Option<(u64, u64)>| {
+            let flags = WAL_V8_HEADER_FLAG_MULTI_LANE;
+            let header = WalV8Header {
+                timeline_id: timeline,
+                archive_epoch_id: epoch,
+                segment_id: SegmentId(seg_id),
+                predecessor: pred,
+                incarnation: [seg_id as u8 + 1; 16],
+                flags,
+                lane_id,
+                lane_count,
+            };
+            let (first_commit_ts, last_commit_ts, batch_count, durable_end, prefix_digest) =
+                match range {
+                    None => (
+                        None,
+                        None,
+                        0,
+                        4096_u64,
+                        header.initial_prefix_digest().unwrap(),
+                    ),
+                    Some((first, last)) => (
+                        Some(first),
+                        Some(last),
+                        if first == last { 1 } else { 2 },
+                        4 * 4096_u64,
+                        [30 + seg_id as u8; 32],
+                    ),
+                };
+            let sealed_end = durable_end + 4096;
+            let wal_digest = [40 + seg_id as u8; 32];
+            let seal_digest = [50 + seg_id as u8; 32];
+            SegmentMetadata {
+                key: SegmentKey {
+                    repository_id: repo_id,
+                    timeline_id: timeline,
+                    archive_epoch_id: epoch,
+                    segment_id: SegmentId(seg_id),
+                },
+                wal_format_version: crate::wal::format::WAL_FORMAT_VERSION_V8,
+                seal_format_version: 3,
+                immutable_boundary: Some(Box::new(ImmutableBoundary {
+                    active: ActiveBoundary {
+                        timeline_id: timeline.0,
+                        archive_epoch_id: epoch.0,
+                        segment_id: seg_id,
+                        incarnation: header.incarnation,
+                        wal_format: PitrWalFormat::V8,
+                        wal_header_flags: flags,
+                        lane_id,
+                        lane_count,
+                        ticket_end: batch_count,
+                        durable_end,
+                        last_commit_ts: last_commit_ts.unwrap_or(0),
+                        prefix_digest,
+                    },
+                    sealed_end,
+                    terminal_frontier_digest: [60 + seg_id as u8; 32],
+                    wal_digest,
+                })),
+                anchor: SegmentAnchor {
+                    segment_id: SegmentId(seg_id),
+                    wal_digest,
+                    seal_digest,
+                },
+                predecessor: pred,
+                first_commit_ts,
+                last_commit_ts,
+                batch_count,
+                logical_bytes: sealed_end,
+                wal_bytes: sealed_end,
+                wal_digest,
+                seal_digest,
+                source_identity: [70 + seg_id as u8; 32],
+            }
+        };
+
+        let genesis = ChainAnchor::Genesis {
+            archive_epoch_id: epoch,
+        };
+        // L=2 where sibling lane 1 starts at segment 7 < lane 0 boundary 10.
+        let l0_pre = make_ml_seg(8, 0, 2, genesis, Some((1, 5)));
+        let l0_g0 = make_ml_seg(
+            10,
+            0,
+            2,
+            ChainAnchor::Segment(l0_pre.anchor),
+            Some((11, 15)),
+        );
+        let l0_g1 = make_ml_seg(11, 0, 2, ChainAnchor::Segment(l0_g0.anchor), Some((16, 20)));
+        let l1_g0 = make_ml_seg(7, 1, 2, genesis, Some((12, 14)));
+        let l1_g1_idle = make_ml_seg(12, 1, 2, ChainAnchor::Segment(l1_g0.anchor), None);
+
+        let base_2l = PitrBaseMetadata {
+            repository_id: repo_id,
+            timeline_id: timeline.0,
+            archive_epoch_id: epoch.0,
+            included_commit_ts: Some(10),
+            boundary_segment_id: 10,
+            boundary_anchor: PersistedChainAnchor::Segment {
+                segment_id: l0_pre.key.segment_id.0,
+                wal_digest: l0_pre.wal_digest,
+                seal_digest: l0_pre.seal_digest,
+            },
+            lane_boundaries: BTreeMap::from([
+                (
+                    0,
+                    PitrBaseLaneBoundary {
+                        boundary_segment_id: 10,
+                        boundary_anchor: PersistedChainAnchor::Segment {
+                            segment_id: l0_pre.key.segment_id.0,
+                            wal_digest: l0_pre.wal_digest,
+                            seal_digest: l0_pre.seal_digest,
+                        },
+                    },
+                ),
+                (
+                    1,
+                    PitrBaseLaneBoundary {
+                        boundary_segment_id: 7,
+                        boundary_anchor: PersistedChainAnchor::Genesis {
+                            archive_epoch_id: epoch.0,
+                        },
+                    },
+                ),
+            ]),
+            base_recorded_at: PersistedRecordedAt { secs: 10, nanos: 0 },
+            time_anchor: PitrBaseTimeAnchor::Observed {
+                commit_ts: Some(10),
+                observed_at: PersistedRecordedAt { secs: 10, nanos: 0 },
+            },
+            wal_replay_version: PITR_BASE_WAL_REPLAY_VERSION,
+            compatibility_digest: [9; 32],
+        };
+        let all = vec![
+            l0_pre.clone(),
+            l0_g0.clone(),
+            l0_g1.clone(),
+            l1_g0.clone(),
+            l1_g1_idle.clone(),
+        ];
+        let plan =
+            plan_exact_restore(&base_2l, all.clone(), PitrRestoreTarget::CommitTs(18)).unwrap();
+        assert_eq!(
+            plan.segments,
+            vec![SegmentId(7), SegmentId(10), SegmentId(11)],
+            "sibling lane segment 7 (< lane 0 boundary 10) must be included while pre-base 8 is excluded"
+        );
+        assert_eq!(
+            plan.proof_segments,
+            vec![SegmentId(12)],
+            "idle lane segment 12 must be included in proof_segments for coordinated generation verification"
+        );
+
+        // Without lane 1's gen 1 segment, safe_covered_commit_ts stays bounded at gen 0 (15),
+        // and planning target 18 fails closed.
+        let partial = vec![l0_pre, l0_g0.clone(), l0_g1.clone(), l1_g0.clone()];
+        let partial_chains = partition_post_base_lane_segments(&base_2l, &partial).unwrap();
+        assert_eq!(
+            multi_lane_safe_covered_commit_ts(&base_2l, &partial_chains),
+            Some(15)
+        );
+        let err = plan_exact_restore(&base_2l, partial, PitrRestoreTarget::CommitTs(18))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("not covered by all archived lanes"),
+            "unexpected error: {err}"
+        );
+
+        // With all lanes archived, safe_covered_commit_ts advances to 20.
+        let full_chains = partition_post_base_lane_segments(&base_2l, &all).unwrap();
+        assert_eq!(
+            multi_lane_safe_covered_commit_ts(&base_2l, &full_chains),
+            Some(20)
+        );
+
+        // Verify L=4 lagging lane rejection.
+        let segs_4l: Vec<_> = (0..4_u8)
+            .map(|l| {
+                make_ml_seg(
+                    u64::from(l),
+                    l,
+                    4,
+                    genesis,
+                    Some((10 + u64::from(l), 20 + u64::from(l))),
+                )
+            })
+            .collect();
+        let l0_g1_4l = make_ml_seg(
+            4,
+            0,
+            4,
+            ChainAnchor::Segment(segs_4l[0].anchor),
+            Some((30, 35)),
+        );
+        let base_4l = PitrBaseMetadata {
+            repository_id: repo_id,
+            timeline_id: timeline.0,
+            archive_epoch_id: epoch.0,
+            included_commit_ts: None,
+            boundary_segment_id: 0,
+            boundary_anchor: PersistedChainAnchor::Genesis {
+                archive_epoch_id: epoch.0,
+            },
+            lane_boundaries: (0..4_u8)
+                .map(|l| {
+                    (
+                        l,
+                        PitrBaseLaneBoundary {
+                            boundary_segment_id: u64::from(l),
+                            boundary_anchor: PersistedChainAnchor::Genesis {
+                                archive_epoch_id: epoch.0,
+                            },
+                        },
+                    )
+                })
+                .collect(),
+            base_recorded_at: PersistedRecordedAt { secs: 1, nanos: 0 },
+            time_anchor: PitrBaseTimeAnchor::Observed {
+                commit_ts: None,
+                observed_at: PersistedRecordedAt { secs: 1, nanos: 0 },
+            },
+            wal_replay_version: PITR_BASE_WAL_REPLAY_VERSION,
+            compatibility_digest: [9; 32],
+        };
+        let mut partial_4l = segs_4l;
+        partial_4l.push(l0_g1_4l);
+        assert!(
+            plan_exact_restore(&base_4l, partial_4l, PitrRestoreTarget::CommitTs(32)).is_err(),
+            "L=4 target in incomplete generation must fail closed"
+        );
     }
 }

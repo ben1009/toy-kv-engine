@@ -639,10 +639,25 @@ impl LsmStorageInner {
             );
             let state = self.pitr_state.lock();
             ensure!(
+                state.wal_lane_count == base.lane_count(),
+                "PITR base capture lane count does not match the active engine state"
+            );
+            ensure!(
                 state.active_segment_id == Some(base.boundary_segment_id)
                     && state.predecessor_anchor == Some(base.boundary_anchor),
                 "PITR base capture boundary does not match the active segment"
             );
+            if !base.lane_boundaries.is_empty() {
+                for (&lane_id, &lb) in &base.lane_boundaries {
+                    ensure!(
+                        state.lane_boundaries.get(&lane_id).map(|b| b.segment_id)
+                            == Some(lb.boundary_segment_id)
+                            && state.lane_predecessor_anchors.get(&lane_id).copied()
+                                == Some(lb.boundary_anchor),
+                        "PITR base capture lane {lane_id} boundary does not match the active segment"
+                    );
+                }
+            }
             let commit_ts = self
                 .mvcc
                 .as_ref()

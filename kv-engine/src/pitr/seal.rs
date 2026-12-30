@@ -5861,6 +5861,7 @@ mod tests {
                 boundary_anchor: crate::pitr::manifest::PersistedChainAnchor::Genesis {
                     archive_epoch_id: header.archive_epoch_id.0,
                 },
+                lane_boundaries: std::collections::BTreeMap::new(),
                 base_recorded_at: base_time,
                 time_anchor: crate::pitr::base::PitrBaseTimeAnchor::Observed {
                     commit_ts: None,
