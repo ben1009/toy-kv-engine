@@ -2353,6 +2353,36 @@ mod v8_compatibility_guard_tests {
             "\"last_commit_anchor\":{\"segment_id\":1,\"commit_ts\":99",
             1,
         );
+        let inc_marker = "\"incarnation\":[";
+        let inc_pos = sealed_text.find(inc_marker).unwrap() + inc_marker.len();
+        let inc_end = sealed_text[inc_pos..].find(']').unwrap() + inc_pos;
+        let zero_inc_closed = {
+            let mut s = sealed_text[..inc_end].to_string();
+            s.replace_range(inc_pos..inc_end, "0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0");
+            s.push(']');
+            s
+        };
+        let zero_inc_incomplete = {
+            let mut s = sealed_text[..inc_end].to_string();
+            s.replace_range(inc_pos..inc_end, "0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,");
+            s
+        };
+        let flags_marker = "\"wal_header_flags\":";
+        let flags_pos = sealed_text.find(flags_marker).unwrap() + flags_marker.len();
+        let flags_prefix = &sealed_text[..flags_pos];
+        let flags_invalid_4 = format!("{flags_prefix}4");
+        let flags_invalid_1 = format!("{flags_prefix}1");
+        let flags_invalid_0 = format!("{flags_prefix}0");
+        let flags_valid_2 = format!("{flags_prefix}2");
+        let flags_valid_3 = format!("{flags_prefix}3");
+        let anchor_secs_marker =
+            "\"last_commit_anchor\":{\"segment_id\":1,\"commit_ts\":21,\"recorded_at\":{\"secs\":";
+        let anchor_secs_pos =
+            sealed_text.find(anchor_secs_marker).unwrap() + anchor_secs_marker.len();
+        let anchor_secs_prefix = &sealed_text[..anchor_secs_pos];
+        let wrong_anchor_secs_full = format!("{anchor_secs_prefix}201,\"nanos\":0");
+        let wrong_anchor_secs_digit = format!("{anchor_secs_prefix}9");
+        let wrong_anchor_nanos = format!("{anchor_secs_prefix}200,\"nanos\":1");
         let tampered_lane0_prefix = {
             let lane0_marker = "\"prefix_digest\":[";
             let pos = sealed_text.find(lane0_marker).unwrap() + lane0_marker.len();
@@ -2369,12 +2399,35 @@ mod v8_compatibility_guard_tests {
         let wrong_anchor_seg_len = wrong_anchor_seg.len() - 4;
         let wrong_anchor_ts_len = wrong_anchor_ts.len() - 4;
         let tampered_prefix_len = tampered_lane0_prefix.len() - 4;
+        assert!(
+            Manifest::is_recoverable_multi_lane_segment_sealed_tail(
+                &sealing_records,
+                zero_inc_incomplete.as_bytes(),
+            ),
+            "incomplete all-zero incarnation prefix must remain recoverable"
+        );
+        for valid_flag_prefix in [&flags_valid_2, &flags_valid_3] {
+            assert!(
+                Manifest::is_recoverable_multi_lane_segment_sealed_tail(
+                    &sealing_records,
+                    valid_flag_prefix.as_bytes(),
+                ),
+                "valid multi-lane flag prefix must remain recoverable: {valid_flag_prefix}"
+            );
+        }
         for bad_tail in [
             b"{\"Pitr\":{\"MultiLaneSegmentSealed\":{\"bogus\":".as_slice(),
             b"{\"Pitr\":{\"MultiLaneSegmentSealed\":{\"lanes\":{\"1\":".as_slice(),
             b"{\"Pitr\":{\"MultiLaneSegmentSealed\":{\"lanes\":{\"0\":{\"segment_id\":99,"
                 .as_slice(),
             b"{\"Pitr\":{\"MultiLaneSegmentSealed\":{\"lanes\":{garbage".as_slice(),
+            zero_inc_closed.as_bytes(),
+            flags_invalid_4.as_bytes(),
+            flags_invalid_1.as_bytes(),
+            flags_invalid_0.as_bytes(),
+            wrong_anchor_secs_full.as_bytes(),
+            wrong_anchor_secs_digit.as_bytes(),
+            wrong_anchor_nanos.as_bytes(),
             &wrong_wal_digest.as_bytes()[..wrong_wal_len],
             &wrong_succ_seg.as_bytes()[..wrong_succ_len],
             &wrong_anchor_seg.as_bytes()[..wrong_anchor_seg_len],
@@ -3768,21 +3821,35 @@ impl Manifest {
                 "}}}},\"successor_active_boundary\":{{\"timeline_id\":{timeline_json},\"archive_epoch_id\":{epoch_json},\"segment_id\":{succ_id},\"incarnation\":"
             );
             step_or_return!(match_literal(&mut rest, succ_prefix.as_bytes()));
+            let incarnation_start = rest;
             step_or_return!(match_u8_array(&mut rest, 16));
+            let incarnation_bytes = &incarnation_start[..incarnation_start.len() - rest.len()];
+            let std::result::Result::Ok(incarnation) =
+                serde_json::from_slice::<[u8; 16]>(incarnation_bytes)
+            else {
+                return false;
+            };
+            if incarnation == [0; 16] {
+                return false;
+            }
 
             step_or_return!(match_literal(
                 &mut rest,
                 b",\"wal_format\":\"V8\",\"wal_header_flags\":"
             ));
+            let flags_start = rest;
             let (flags_step, flags_val) = match_u64_decimal(&mut rest, false);
             match flags_step {
                 PrefixStep::Truncated => {
-                    if let Some(v) = flags_val
-                        && (v < 0 || v > i128::from(u16::MAX))
-                    {
+                    let std::result::Result::Ok(prefix_str) = std::str::from_utf8(flags_start)
+                    else {
                         return false;
-                    }
-                    return true;
+                    };
+                    return (0..=WAL_V8_HEADER_KNOWN_FLAGS).any(|f| {
+                        f & WAL_V8_HEADER_FLAG_MULTI_LANE != 0
+                            && f & !WAL_V8_HEADER_KNOWN_FLAGS == 0
+                            && f.to_string().starts_with(prefix_str)
+                    });
                 }
                 PrefixStep::Mismatch => return false,
                 PrefixStep::Matched => {
@@ -3857,7 +3924,7 @@ impl Manifest {
             Some((max_seg_id, max_ts)) => {
                 step_or_return!(match_literal(&mut rest, b"{\"secs\":"));
                 let (secs_step, secs_val) = match_u64_decimal(&mut rest, true);
-                match secs_step {
+                let high_water_secs = match secs_step {
                     PrefixStep::Truncated => {
                         if let Some(v) = secs_val
                             && i64::try_from(v).is_err()
@@ -3868,14 +3935,15 @@ impl Manifest {
                     }
                     PrefixStep::Mismatch => return false,
                     PrefixStep::Matched => {
-                        if secs_val.and_then(|v| i64::try_from(v).ok()).is_none() {
+                        let Some(v) = secs_val.and_then(|v| i64::try_from(v).ok()) else {
                             return false;
-                        }
+                        };
+                        v
                     }
-                }
+                };
                 step_or_return!(match_literal(&mut rest, b",\"nanos\":"));
                 let (nanos_step, nanos_val) = match_u64_decimal(&mut rest, false);
-                match nanos_step {
+                let high_water_nanos = match nanos_step {
                     PrefixStep::Truncated => {
                         if let Some(v) = nanos_val
                             && !(0..1_000_000_000).contains(&v)
@@ -3886,51 +3954,16 @@ impl Manifest {
                     }
                     PrefixStep::Mismatch => return false,
                     PrefixStep::Matched => {
-                        if nanos_val.is_none_or(|v| !(0..1_000_000_000).contains(&v)) {
+                        let Some(v) = nanos_val.filter(|v| (0..1_000_000_000).contains(v)) else {
                             return false;
-                        }
+                        };
+                        v
                     }
-                }
+                };
                 let anchor_prefix = format!(
-                    "}},\"last_commit_anchor\":{{\"segment_id\":{max_seg_id},\"commit_ts\":{max_ts},\"recorded_at\":{{\"secs\":"
+                    "}},\"last_commit_anchor\":{{\"segment_id\":{max_seg_id},\"commit_ts\":{max_ts},\"recorded_at\":{{\"secs\":{high_water_secs},\"nanos\":{high_water_nanos}}},\"entry_digest\":"
                 );
                 step_or_return!(match_literal(&mut rest, anchor_prefix.as_bytes()));
-                let (a_secs_step, a_secs_val) = match_u64_decimal(&mut rest, true);
-                match a_secs_step {
-                    PrefixStep::Truncated => {
-                        if let Some(v) = a_secs_val
-                            && i64::try_from(v).is_err()
-                        {
-                            return false;
-                        }
-                        return true;
-                    }
-                    PrefixStep::Mismatch => return false,
-                    PrefixStep::Matched => {
-                        if a_secs_val.and_then(|v| i64::try_from(v).ok()).is_none() {
-                            return false;
-                        }
-                    }
-                }
-                step_or_return!(match_literal(&mut rest, b",\"nanos\":"));
-                let (a_nanos_step, a_nanos_val) = match_u64_decimal(&mut rest, false);
-                match a_nanos_step {
-                    PrefixStep::Truncated => {
-                        if let Some(v) = a_nanos_val
-                            && !(0..1_000_000_000).contains(&v)
-                        {
-                            return false;
-                        }
-                        return true;
-                    }
-                    PrefixStep::Mismatch => return false,
-                    PrefixStep::Matched => {
-                        if a_nanos_val.is_none_or(|v| !(0..1_000_000_000).contains(&v)) {
-                            return false;
-                        }
-                    }
-                }
-                step_or_return!(match_literal(&mut rest, b"},\"entry_digest\":"));
                 step_or_return!(match_u8_array(&mut rest, 32));
                 step_or_return!(match_literal(&mut rest, b"}"));
             }

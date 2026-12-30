@@ -6173,6 +6173,10 @@ impl KvEngine {
         if state.mode == crate::pitr::manifest::PitrMode::Enabling {
             if state.wal_lane_count > 1 {
                 ensure!(
+                    !self.pitr_publication_unknown.load(Ordering::Acquire),
+                    "multi-lane PITR resume cannot proceed while a manifest transition has an unknown outcome; reopen the database first"
+                );
+                ensure!(
                     self.inner.options.pitr_writer_format == crate::pitr::api::PitrWriterFormat::V8,
                     "multi-lane WAL requires PitrWriterFormat::V8"
                 );
@@ -6320,6 +6324,10 @@ impl KvEngine {
         }
         drop(archiver);
         if state.wal_lane_count > 1 {
+            ensure!(
+                !self.pitr_publication_unknown.load(Ordering::Acquire),
+                "multi-lane PITR resume cannot proceed while a manifest transition has an unknown outcome; reopen the database first"
+            );
             if state.mode == crate::pitr::manifest::PitrMode::PublicationUncertain {
                 return Ok(crate::pitr::api::PitrResumeOutcome::ReconciliationRequired(
                     crate::pitr::api::PitrArchiveError {
@@ -11063,6 +11071,10 @@ impl KvEngine {
             .mvcc
             .as_ref()
             .ok_or_else(|| anyhow!("multi-lane PITR resume requires MVCC"))?;
+        ensure!(
+            !self.pitr_publication_unknown.load(Ordering::Acquire),
+            "multi-lane PITR resume cannot proceed while a manifest transition has an unknown outcome; reopen the database first"
+        );
         sequencer.stop_commit_admission_and_capture()?;
 
         let state_lock = self.inner.state_lock.lock();
@@ -11414,6 +11426,10 @@ impl KvEngine {
             .mvcc
             .as_ref()
             .ok_or_else(|| anyhow!("multi-lane PITR successor install requires MVCC"))?;
+        ensure!(
+            !self.pitr_publication_unknown.load(Ordering::Acquire),
+            "multi-lane PITR resume cannot proceed while a manifest transition has an unknown outcome; reopen the database first"
+        );
         sequencer.stop_commit_admission_and_capture()?;
 
         let state_lock = self.inner.state_lock.lock();
@@ -62453,6 +62469,141 @@ mod tests {
             }
             reopened.close()?;
         }
+
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "chaos-testing"))]
+    #[test]
+    fn failpoint_multi_lane_resume_rejects_when_pitr_publication_unknown_is_set()
+    -> anyhow::Result<()> {
+        const CHILD_DIR_ENV: &str = "TOYKV_TEST_ML_RESUME_PUB_UNKNOWN_DIR";
+        const TEST_NAME: &str = "lsm_storage::tests::failpoint_multi_lane_resume_rejects_when_pitr_publication_unknown_is_set";
+
+        if let Some(child_dir) = std::env::var_os(CHILD_DIR_ENV) {
+            let child_dir = std::path::PathBuf::from(child_dir);
+            let db = child_dir.join("db");
+            let repo = child_dir.join("repo");
+            let skip_marker = child_dir.join("skip.marker");
+            let opts = LsmStorageOptions {
+                enable_wal: true,
+                pitr_repository: Some(repo.clone()),
+                pitr_writer_format: crate::PitrWriterFormat::V8,
+                wal_v8_lane_count: 2,
+                ..LsmStorageOptions::default_for_test()
+            };
+            let engine =
+                match KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel) {
+                    Ok(engine) => engine,
+                    Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                        std::fs::write(&skip_marker, format!("{error:#}"))?;
+                        std::process::exit(0);
+                    }
+                    Err(error) => return Err(error),
+                };
+            engine.enable_pitr(crate::pitr::api::PitrOptions {
+                repository: repo,
+                config: crate::pitr::api::PersistedPitrConfig {
+                    archive_interval: std::time::Duration::from_secs(3600),
+                    max_segment_bytes: 256 * 1024,
+                    max_unarchived_bytes: 4 * 1024 * 1024,
+                    max_source_spool_bytes: 8 * 1024 * 1024,
+                },
+                runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+            })?;
+            let _scenario = crate::chaos::failpoint::FailScenario::setup();
+            fail::cfg("pitr.multi_lane_after_seal_started", "return")
+                .map_err(anyhow::Error::msg)?;
+            let value = vec![b'u'; 8 * 1024];
+            let mut hit = false;
+            for i in 0..256_u32 {
+                if engine.put(format!("pu-{i:04}").as_bytes(), &value).is_err() {
+                    hit = true;
+                    break;
+                }
+            }
+            fail::remove("pitr.multi_lane_after_seal_started");
+            assert!(hit, "must hit pitr.multi_lane_after_seal_started");
+            std::mem::forget(engine);
+            std::process::exit(0);
+        }
+
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env(CHILD_DIR_ENV, dir.path())
+            .status()?;
+        assert!(status.success(), "child failed: {status}");
+        if dir.path().join("skip.marker").exists() {
+            eprintln!("skipping multi-lane publication-unknown resume test (io_uring unavailable)");
+            return Ok(());
+        }
+
+        let opts = LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo.clone()),
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            wal_v8_lane_count: 2,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let reopened = KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel)?;
+        assert!(
+            !reopened
+                .inner
+                .mvcc
+                .as_ref()
+                .expect("mvcc")
+                .commit_admission_is_open()
+        );
+        assert!(
+            reopened
+                .pitr_manifest_state
+                .lock()
+                .obligations
+                .values()
+                .all(|ob| ob.state == crate::pitr::manifest::ObligationState::Sealing),
+            "expected pending Sealing obligations after crash"
+        );
+        let manifest_path = db.join("MANIFEST");
+        let manifest_len_before = std::fs::metadata(&manifest_path)?.len();
+        reopened
+            .pitr_publication_unknown
+            .store(true, std::sync::atomic::Ordering::Release);
+
+        let err = reopened
+            .resume_pitr(&repo)
+            .expect_err("resume must reject when pitr_publication_unknown is set");
+        let err_msg = format!("{err:#}");
+        assert!(
+            err_msg.contains("unknown outcome") && err_msg.contains("reopen"),
+            "unexpected error message: {err_msg}"
+        );
+        assert_eq!(
+            std::fs::metadata(&manifest_path)?.len(),
+            manifest_len_before,
+            "refused resume must not append to MANIFEST"
+        );
+        assert!(
+            reopened
+                .pitr_manifest_state
+                .lock()
+                .obligations
+                .values()
+                .all(|ob| ob.state == crate::pitr::manifest::ObligationState::Sealing),
+            "Sealing obligations must remain intact after refused resume"
+        );
+        assert!(
+            !reopened
+                .inner
+                .mvcc
+                .as_ref()
+                .expect("mvcc")
+                .commit_admission_is_open(),
+            "commit admission must remain closed after refused resume"
+        );
+        reopened.close_storage()?;
 
         Ok(())
     }
