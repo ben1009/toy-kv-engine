@@ -1140,10 +1140,17 @@ impl ManifestRecoveryState<'_> {
                         state.validate_for_snapshot_recovery()?;
                     }
                 }
-                if let crate::pitr::manifest::PitrManifestRecord::SegmentReclaimed { segment_id } =
-                    &record
-                {
-                    self.reclaimed_pitr_segments.insert(*segment_id);
+                match &record {
+                    crate::pitr::manifest::PitrManifestRecord::SegmentReclaimed { segment_id } => {
+                        self.reclaimed_pitr_segments.insert(*segment_id);
+                    }
+                    crate::pitr::manifest::PitrManifestRecord::MultiLaneSegmentsReclaimed {
+                        segment_ids,
+                    } => {
+                        self.reclaimed_pitr_segments
+                            .extend(segment_ids.iter().copied());
+                    }
+                    _ => {}
                 }
                 self.pitr_records.push(record.clone());
                 let mut records = if is_snapshot {
@@ -29079,37 +29086,34 @@ impl LsmStorageInner {
                         "injected multi-lane failure after reclaim unlink before SegmentReclaimed"
                     ))
                 );
-                let reclaim_pitr_records: Vec<_> = gen_segments
-                    .iter()
-                    .map(|&(_, seg_id)| {
-                        crate::pitr::manifest::PitrManifestRecord::SegmentReclaimed {
-                            segment_id: seg_id,
-                        }
-                    })
-                    .collect();
-                let manifest_records: Vec<ManifestRecord> = reclaim_pitr_records
-                    .iter()
-                    .cloned()
-                    .map(ManifestRecord::Pitr)
-                    .collect();
+                let segment_ids: Vec<u64> =
+                    gen_segments.iter().map(|&(_, seg_id)| seg_id).collect();
+                let reclaim_record =
+                    crate::pitr::manifest::PitrManifestRecord::MultiLaneSegmentsReclaimed {
+                        segment_ids,
+                    };
+                let manifest_record = ManifestRecord::Pitr(reclaim_record.clone());
                 let source_identity = (pitr_state.timeline_id, pitr_state.archive_epoch_id);
-                let next_pitr_state = crate::pitr::manifest::replay_pitr_records(
-                    std::iter::once(crate::pitr::manifest::PitrManifestRecord::Snapshot(
-                        Box::new(pitr_state),
-                    ))
-                    .chain(reclaim_pitr_records.iter().cloned()),
-                )?;
+                let next_pitr_state = crate::pitr::manifest::replay_pitr_records([
+                    crate::pitr::manifest::PitrManifestRecord::Snapshot(Box::new(pitr_state)),
+                    reclaim_record,
+                ])?;
                 let manifest = self
                     .manifest
                     .as_ref()
                     .ok_or_else(|| anyhow!("manifest is not initialized"))?;
                 let length_before = manifest.current_length()?;
-                if let Err(error) = manifest.add_records(&state_lock, &manifest_records) {
-                    match manifest.revalidate_appended_records(&manifest_records, length_before) {
+                if let Err(error) =
+                    manifest.add_records(&state_lock, std::slice::from_ref(&manifest_record))
+                {
+                    match manifest.revalidate_appended_records(
+                        std::slice::from_ref(&manifest_record),
+                        length_before,
+                    ) {
                         Ok(true) => {
                             manifest.mark_durability_uncertain();
                             return Err(error.context(
-                                "manifest multi-lane SegmentReclaimed append is present but durability is uncertain; reopen required",
+                                "manifest MultiLaneSegmentsReclaimed append is present but durability is uncertain; reopen required",
                             ));
                         }
                         Ok(false) => {
@@ -29118,7 +29122,7 @@ impl LsmStorageInner {
                         Err(reval_error) => {
                             manifest.mark_durability_uncertain();
                             return Err(error.context(format!(
-                                "manifest multi-lane SegmentReclaimed revalidation failed: {reval_error:#}"
+                                "manifest MultiLaneSegmentsReclaimed revalidation failed: {reval_error:#}"
                             )));
                         }
                     }
@@ -59621,64 +59625,96 @@ mod tests {
     #[cfg(all(target_os = "linux", feature = "chaos-testing"))]
     #[test]
     fn failpoint_multi_lane_flush_before_manifest_preserves_data_on_reopen() -> anyhow::Result<()> {
-        let _scenario = crate::chaos::failpoint::FailScenario::setup();
+        const CHILD_DIR_ENV: &str = "TOYKV_TEST_ML_FLUSH_BEFORE_MANIFEST_CHILD_DIR";
+        const TEST_NAME: &str = "lsm_storage::tests::failpoint_multi_lane_flush_before_manifest_preserves_data_on_reopen";
+        if let Some(child_dir) = std::env::var_os(CHILD_DIR_ENV) {
+            let child_dir = std::path::PathBuf::from(child_dir);
+            let db = child_dir.join("db");
+            let repo = child_dir.join("repo");
+            let skip_marker = child_dir.join("skip.marker");
+            let _scenario = crate::chaos::failpoint::FailScenario::setup();
+            let opts = LsmStorageOptions {
+                enable_wal: true,
+                pitr_repository: Some(repo.clone()),
+                pitr_writer_format: crate::PitrWriterFormat::V8,
+                wal_v8_lane_count: 2,
+                ..LsmStorageOptions::default_for_test()
+            };
+            let engine =
+                match KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel) {
+                    Ok(engine) => engine,
+                    Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                        std::fs::write(&skip_marker, format!("{error:#}"))?;
+                        std::process::exit(0);
+                    }
+                    Err(error) => return Err(error),
+                };
+            engine.enable_pitr(crate::pitr::api::PitrOptions {
+                repository: repo,
+                config: crate::pitr::api::PersistedPitrConfig {
+                    archive_interval: std::time::Duration::from_secs(3600),
+                    max_segment_bytes: 256 * 1024,
+                    max_unarchived_bytes: 4 * 1024 * 1024,
+                    max_source_spool_bytes: 8 * 1024 * 1024,
+                },
+                runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+            })?;
+            while engine
+                .inner
+                .state
+                .load()
+                .imm_memtables
+                .last()
+                .is_some_and(|mt| mt.is_empty())
+            {
+                engine.inner.force_flush_next_imm_memtable()?;
+            }
+            for i in 0..16_u32 {
+                engine.put(format!("fp-f-{i:04}").as_bytes(), b"val")?;
+            }
+            engine.inner.prepare_forced_memtable_freeze(None, false)?;
+
+            fail::cfg("flush.after_sst_sync_before_manifest", "panic")
+                .map_err(anyhow::Error::msg)?;
+            let flush_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                engine.inner.force_flush_next_imm_memtable()
+            }));
+            fail::remove("flush.after_sst_sync_before_manifest");
+            assert!(flush_res.is_err(), "expected injected flush failure");
+            // Simulate abrupt process crash so the OS releases `.wal-v7-open.lock`
+            // and stops all background workers before the parent reopens.
+            std::mem::forget(engine);
+            std::process::exit(0);
+        }
+
         let dir = tempdir()?;
         let db = dir.path().join("db");
         let repo = dir.path().join("repo");
+        let skip_marker = dir.path().join("skip.marker");
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env(CHILD_DIR_ENV, dir.path())
+            .output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "child failed: stdout={}, stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if skip_marker.exists() {
+            eprintln!(
+                "skipping failpoint multi-lane flush-before-manifest test (io_uring unavailable)"
+            );
+            return Ok(());
+        }
+
         let opts = LsmStorageOptions {
             enable_wal: true,
-            pitr_repository: Some(repo.clone()),
+            pitr_repository: Some(repo),
             pitr_writer_format: crate::PitrWriterFormat::V8,
             wal_v8_lane_count: 2,
             ..LsmStorageOptions::default_for_test()
         };
-        let engine = match KvEngine::open_with_wal_io_mode(
-            &db,
-            opts.clone(),
-            crate::wal::WalIoMode::Parallel,
-        ) {
-            Ok(engine) => engine,
-            Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
-                eprintln!(
-                    "skipping failpoint multi-lane flush-before-manifest test (io_uring unavailable): {error:#}"
-                );
-                return Ok(());
-            }
-            Err(error) => return Err(error),
-        };
-        engine.enable_pitr(crate::pitr::api::PitrOptions {
-            repository: repo,
-            config: crate::pitr::api::PersistedPitrConfig {
-                archive_interval: std::time::Duration::from_secs(3600),
-                max_segment_bytes: 256 * 1024,
-                max_unarchived_bytes: 4 * 1024 * 1024,
-                max_source_spool_bytes: 8 * 1024 * 1024,
-            },
-            runtime: crate::pitr::api::PitrRuntimeOptions::default(),
-        })?;
-        while engine
-            .inner
-            .state
-            .load()
-            .imm_memtables
-            .last()
-            .is_some_and(|mt| mt.is_empty())
-        {
-            engine.inner.force_flush_next_imm_memtable()?;
-        }
-        for i in 0..16_u32 {
-            engine.put(format!("fp-f-{i:04}").as_bytes(), b"val")?;
-        }
-        engine.inner.prepare_forced_memtable_freeze(None, false)?;
-
-        fail::cfg("flush.after_sst_sync_before_manifest", "panic").map_err(anyhow::Error::msg)?;
-        let flush_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            engine.inner.force_flush_next_imm_memtable()
-        }));
-        fail::remove("flush.after_sst_sync_before_manifest");
-        assert!(flush_res.is_err(), "expected injected flush failure");
-        drop(engine);
-
         let reopened = KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel)?;
         assert_eq!(reopened.inner.state.load().l0_sstables.len(), 0);
         assert_eq!(reopened.inner.state.load().imm_memtables.len(), 1);
@@ -59698,100 +59734,136 @@ mod tests {
     #[test]
     fn failpoint_multi_lane_flush_reclaim_after_unlink_before_manifest_reopens_cleanly()
     -> anyhow::Result<()> {
-        let _scenario = crate::chaos::failpoint::FailScenario::setup();
+        const CHILD_DIR_ENV: &str = "TOYKV_TEST_ML_RECLAIM_BEFORE_MANIFEST_CHILD_DIR";
+        const TEST_NAME: &str = "lsm_storage::tests::failpoint_multi_lane_flush_reclaim_after_unlink_before_manifest_reopens_cleanly";
+        if let Some(child_dir) = std::env::var_os(CHILD_DIR_ENV) {
+            let child_dir = std::path::PathBuf::from(child_dir);
+            let db = child_dir.join("db");
+            let repo = child_dir.join("repo");
+            let skip_marker = child_dir.join("skip.marker");
+            let _scenario = crate::chaos::failpoint::FailScenario::setup();
+            let opts = LsmStorageOptions {
+                enable_wal: true,
+                pitr_repository: Some(repo.clone()),
+                pitr_writer_format: crate::PitrWriterFormat::V8,
+                wal_v8_lane_count: 2,
+                ..LsmStorageOptions::default_for_test()
+            };
+            let engine =
+                match KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel) {
+                    Ok(engine) => engine,
+                    Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                        std::fs::write(&skip_marker, format!("{error:#}"))?;
+                        std::process::exit(0);
+                    }
+                    Err(error) => return Err(error),
+                };
+            engine.enable_pitr(crate::pitr::api::PitrOptions {
+                repository: repo,
+                config: crate::pitr::api::PersistedPitrConfig {
+                    archive_interval: std::time::Duration::from_secs(3600),
+                    max_segment_bytes: 256 * 1024,
+                    max_unarchived_bytes: 4 * 1024 * 1024,
+                    max_source_spool_bytes: 8 * 1024 * 1024,
+                },
+                runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+            })?;
+            while engine
+                .inner
+                .state
+                .load()
+                .imm_memtables
+                .last()
+                .is_some_and(|mt| mt.is_empty())
+            {
+                engine.inner.force_flush_next_imm_memtable()?;
+            }
+            for i in 0..16_u32 {
+                engine.put(format!("fp-r-{i:04}").as_bytes(), b"reclaim-ok")?;
+            }
+            engine.inner.prepare_forced_memtable_freeze(None, false)?;
+
+            let mut state = engine.pitr_manifest_state.lock().clone();
+            let seg_ids: Vec<u64> = state.obligations.keys().copied().collect();
+            assert_eq!(seg_ids.len(), 2);
+            let mut records = Vec::new();
+            for &seg_id in &seg_ids {
+                records.push(crate::pitr::manifest::PitrManifestRecord::SegmentArchived {
+                    segment_id: seg_id,
+                });
+                records.push(
+                    crate::pitr::manifest::PitrManifestRecord::SegmentReclaimable {
+                        segment_id: seg_id,
+                    },
+                );
+            }
+            state = crate::pitr::manifest::replay_pitr_records(
+                std::iter::once(crate::pitr::manifest::PitrManifestRecord::Snapshot(
+                    Box::new(state),
+                ))
+                .chain(records.iter().cloned()),
+            )?;
+            engine.persist_pitr_lifecycle(&records, state)?;
+
+            fail::cfg(
+                "pitr.multi_lane_after_reclaim_unlink_before_manifest",
+                "return",
+            )
+            .map_err(anyhow::Error::msg)?;
+            let flush_res = engine.inner.force_flush_next_imm_memtable();
+            fail::remove("pitr.multi_lane_after_reclaim_unlink_before_manifest");
+            assert!(
+                flush_res.is_err(),
+                "expected injected failure after unlink before MultiLaneSegmentsReclaimed"
+            );
+            for &seg_id in &seg_ids {
+                let lane_id = engine.pitr_manifest_state.lock().obligations[&seg_id].lane_id;
+                assert!(
+                    !crate::wal::v8::multi_lane::lane_wal_path(&db, &[], lane_id, seg_id).exists()
+                );
+                assert!(
+                    !crate::wal::v8::multi_lane::lane_seal_path(&db, &[], lane_id, seg_id).exists()
+                );
+            }
+            std::mem::forget(engine);
+            std::process::exit(0);
+        }
+
         let dir = tempdir()?;
         let db = dir.path().join("db");
         let repo = dir.path().join("repo");
+        let skip_marker = dir.path().join("skip.marker");
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env(CHILD_DIR_ENV, dir.path())
+            .output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "child failed: stdout={}, stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if skip_marker.exists() {
+            eprintln!(
+                "skipping failpoint multi-lane reclaim-after-unlink test (io_uring unavailable)"
+            );
+            return Ok(());
+        }
+
         let opts = LsmStorageOptions {
             enable_wal: true,
-            pitr_repository: Some(repo.clone()),
+            pitr_repository: Some(repo),
             pitr_writer_format: crate::PitrWriterFormat::V8,
             wal_v8_lane_count: 2,
             ..LsmStorageOptions::default_for_test()
         };
-        let engine = match KvEngine::open_with_wal_io_mode(
-            &db,
-            opts.clone(),
-            crate::wal::WalIoMode::Parallel,
-        ) {
-            Ok(engine) => engine,
-            Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
-                eprintln!(
-                    "skipping failpoint multi-lane reclaim-after-unlink test (io_uring unavailable): {error:#}"
-                );
-                return Ok(());
-            }
-            Err(error) => return Err(error),
-        };
-        engine.enable_pitr(crate::pitr::api::PitrOptions {
-            repository: repo,
-            config: crate::pitr::api::PersistedPitrConfig {
-                archive_interval: std::time::Duration::from_secs(3600),
-                max_segment_bytes: 256 * 1024,
-                max_unarchived_bytes: 4 * 1024 * 1024,
-                max_source_spool_bytes: 8 * 1024 * 1024,
-            },
-            runtime: crate::pitr::api::PitrRuntimeOptions::default(),
-        })?;
-        while engine
-            .inner
-            .state
-            .load()
-            .imm_memtables
-            .last()
-            .is_some_and(|mt| mt.is_empty())
-        {
-            engine.inner.force_flush_next_imm_memtable()?;
-        }
-        for i in 0..16_u32 {
-            engine.put(format!("fp-r-{i:04}").as_bytes(), b"reclaim-ok")?;
-        }
-        engine.inner.prepare_forced_memtable_freeze(None, false)?;
-
-        let mut state = engine.pitr_manifest_state.lock().clone();
-        let seg_ids: Vec<u64> = state.obligations.keys().copied().collect();
-        assert_eq!(seg_ids.len(), 2);
-        let mut records = Vec::new();
-        for &seg_id in &seg_ids {
-            records.push(crate::pitr::manifest::PitrManifestRecord::SegmentArchived {
-                segment_id: seg_id,
-            });
-            records.push(
-                crate::pitr::manifest::PitrManifestRecord::SegmentReclaimable {
-                    segment_id: seg_id,
-                },
-            );
-        }
-        state = crate::pitr::manifest::replay_pitr_records(
-            std::iter::once(crate::pitr::manifest::PitrManifestRecord::Snapshot(
-                Box::new(state),
-            ))
-            .chain(records.iter().cloned()),
-        )?;
-        engine.persist_pitr_lifecycle(&records, state)?;
-
-        fail::cfg(
-            "pitr.multi_lane_after_reclaim_unlink_before_manifest",
-            "return",
-        )
-        .map_err(anyhow::Error::msg)?;
-        let flush_res = engine.inner.force_flush_next_imm_memtable();
-        fail::remove("pitr.multi_lane_after_reclaim_unlink_before_manifest");
-        assert!(
-            flush_res.is_err(),
-            "expected injected failure after unlink before SegmentReclaimed"
-        );
-        for &seg_id in &seg_ids {
-            let lane_id = engine.pitr_manifest_state.lock().obligations[&seg_id].lane_id;
-            assert!(!crate::wal::v8::multi_lane::lane_wal_path(&db, &[], lane_id, seg_id).exists());
-            assert!(
-                !crate::wal::v8::multi_lane::lane_seal_path(&db, &[], lane_id, seg_id).exists()
-            );
-        }
-        drop(engine);
-
         let reopened = KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel)?;
         assert_eq!(reopened.inner.state.load().l0_sstables.len(), 1);
+        assert_eq!(
+            reopened.pitr_manifest_state.lock().obligations.len(),
+            2,
+            "both lane obligations must remain uniformly Reclaimable at complete record boundary"
+        );
         for i in 0..16_u32 {
             assert_eq!(
                 reopened.get(format!("fp-r-{i:04}").as_bytes())?.as_deref(),
@@ -59799,6 +59871,185 @@ mod tests {
             );
         }
         reopened.close()?;
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "chaos-testing"))]
+    #[test]
+    fn failpoint_multi_lane_flush_reclaim_torn_manifest_tail_recovers_cleanly() -> anyhow::Result<()>
+    {
+        const CHILD_DIR_ENV: &str = "TOYKV_TEST_ML_RECLAIM_TORN_TAIL_CHILD_DIR";
+        const TEST_NAME: &str = "lsm_storage::tests::failpoint_multi_lane_flush_reclaim_torn_manifest_tail_recovers_cleanly";
+        if let Some(child_dir) = std::env::var_os(CHILD_DIR_ENV) {
+            let child_dir = std::path::PathBuf::from(child_dir);
+            let db = child_dir.join("db");
+            let repo = child_dir.join("repo");
+            let skip_marker = child_dir.join("skip.marker");
+            let opts = LsmStorageOptions {
+                enable_wal: true,
+                pitr_repository: Some(repo.clone()),
+                pitr_writer_format: crate::PitrWriterFormat::V8,
+                wal_v8_lane_count: 2,
+                ..LsmStorageOptions::default_for_test()
+            };
+            let engine =
+                match KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel) {
+                    Ok(engine) => engine,
+                    Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                        std::fs::write(&skip_marker, format!("{error:#}"))?;
+                        std::process::exit(0);
+                    }
+                    Err(error) => return Err(error),
+                };
+            engine.enable_pitr(crate::pitr::api::PitrOptions {
+                repository: repo,
+                config: crate::pitr::api::PersistedPitrConfig {
+                    archive_interval: std::time::Duration::from_secs(3600),
+                    max_segment_bytes: 256 * 1024,
+                    max_unarchived_bytes: 4 * 1024 * 1024,
+                    max_source_spool_bytes: 8 * 1024 * 1024,
+                },
+                runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+            })?;
+            while engine
+                .inner
+                .state
+                .load()
+                .imm_memtables
+                .last()
+                .is_some_and(|mt| mt.is_empty())
+            {
+                engine.inner.force_flush_next_imm_memtable()?;
+            }
+            for i in 0..16_u32 {
+                engine.put(format!("fp-t-{i:04}").as_bytes(), b"torn-ok")?;
+            }
+            engine.inner.prepare_forced_memtable_freeze(None, false)?;
+
+            let mut state = engine.pitr_manifest_state.lock().clone();
+            let seg_ids: Vec<u64> = state.obligations.keys().copied().collect();
+            assert_eq!(seg_ids.len(), 2);
+            let mut records = Vec::new();
+            for &seg_id in &seg_ids {
+                records.push(crate::pitr::manifest::PitrManifestRecord::SegmentArchived {
+                    segment_id: seg_id,
+                });
+                records.push(
+                    crate::pitr::manifest::PitrManifestRecord::SegmentReclaimable {
+                        segment_id: seg_id,
+                    },
+                );
+            }
+            state = crate::pitr::manifest::replay_pitr_records(
+                std::iter::once(crate::pitr::manifest::PitrManifestRecord::Snapshot(
+                    Box::new(state),
+                ))
+                .chain(records.iter().cloned()),
+            )?;
+            engine.persist_pitr_lifecycle(&records, state)?;
+            let _ = engine.inner.force_flush_next_imm_memtable();
+            return Ok(());
+        }
+
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let marker_path = dir.path().join("crash.marker");
+        let skip_marker = dir.path().join("skip.marker");
+
+        let mut child = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env(CHILD_DIR_ENV, dir.path())
+            .env(
+                crate::chaos::failpoint::PARALLEL_WAL_CRASH_POINT_ENV,
+                "pitr.manifest.after_multi_lane_reclaimed_partial_append",
+            )
+            .env(
+                crate::chaos::failpoint::PARALLEL_WAL_CRASH_MARKER_ENV,
+                &marker_path,
+            )
+            .spawn()?;
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            if marker_path.exists() {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+            if skip_marker.exists() {
+                let _ = child.wait();
+                eprintln!(
+                    "skipping failpoint multi-lane reclaim torn-tail test (io_uring unavailable)"
+                );
+                return Ok(());
+            }
+            if let Some(status) = child.try_wait()? {
+                anyhow::bail!("torn-tail child exited unexpectedly before marker: status={status}");
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                anyhow::bail!("timed out waiting for torn-tail crash marker");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let raw_manifest = std::fs::read(db.join("MANIFEST"))?;
+        let raw_text = String::from_utf8_lossy(&raw_manifest);
+        assert!(
+            raw_text.contains("{\"Pitr\":{\"MultiLaneSegmentsReclaimed\":"),
+            "expected truncated MultiLaneSegmentsReclaimed suffix in MANIFEST"
+        );
+        assert!(
+            !raw_text.ends_with("}}}"),
+            "MANIFEST tail must actually be truncated mid-record"
+        );
+
+        let opts = LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo),
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            wal_v8_lane_count: 2,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let reopened =
+            KvEngine::open_with_wal_io_mode(&db, opts.clone(), crate::wal::WalIoMode::Parallel)?;
+        assert_eq!(reopened.inner.state.load().l0_sstables.len(), 1);
+        let obligations = reopened.pitr_manifest_state.lock().obligations.clone();
+        assert_eq!(
+            obligations.len(),
+            2,
+            "both lanes must retain uniform Reclaimable obligations after torn-tail truncation"
+        );
+        for ob in obligations.values() {
+            assert_eq!(
+                ob.state,
+                crate::pitr::manifest::ObligationState::Reclaimable
+            );
+        }
+        for i in 0..16_u32 {
+            assert_eq!(
+                reopened.get(format!("fp-t-{i:04}").as_bytes())?.as_deref(),
+                Some(b"torn-ok".as_slice())
+            );
+        }
+        reopened.put(b"post-torn", b"still-good")?;
+        reopened.close()?;
+
+        let reopened2 =
+            KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel)?;
+        for i in 0..16_u32 {
+            assert_eq!(
+                reopened2.get(format!("fp-t-{i:04}").as_bytes())?.as_deref(),
+                Some(b"torn-ok".as_slice())
+            );
+        }
+        assert_eq!(
+            reopened2.get(b"post-torn")?.as_deref(),
+            Some(b"still-good".as_slice())
+        );
+        reopened2.close()?;
         Ok(())
     }
 
