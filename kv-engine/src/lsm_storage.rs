@@ -58667,10 +58667,15 @@ mod tests {
                 Ok::<_, anyhow::Error>(())
             }));
         }
-        for task in tasks {
-            task.await
-                .map_err(|e| anyhow::anyhow!("hysteresis burst task panicked: {e}"))??;
-        }
+        tokio::time::timeout(Duration::from_secs(30), async {
+            for task in tasks {
+                task.await
+                    .map_err(|e| anyhow::anyhow!("hysteresis burst task panicked: {e}"))??;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("adaptive H4 hysteresis burst timed out"))??;
         let (high_p, high_c) = engine
             .inner
             .state
@@ -58678,9 +58683,30 @@ mod tests {
             .memtable
             .v8_adaptive_h4_hit_counts_for_test()
             .expect("multi-lane V8 WAL must expose adaptive H4 hit counts");
-        // Phase 3 (Sudden load drop): poll briefly because `mark_durable` wakes callers
-        // just before `finish_publish` updates the worker-local hysteresis flag.
+        // Phase 3 (Sudden load drop): poll test and bench transition counters together because
+        // `mark_durable` wakes callers just before `finish_publish` updates them sequentially.
         let exit_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        #[cfg(feature = "bench")]
+        let (high_enter, high_exit, gate) = loop {
+            let (enter, exit) = engine
+                .inner
+                .state
+                .load()
+                .memtable
+                .v8_adaptive_hysteresis_transitions_for_test()
+                .expect("multi-lane V8 WAL must expose adaptive hysteresis transitions");
+            let gate = engine
+                .benchmark_wal_placement_gate_diagnostics()
+                .expect("multi-lane V8 WAL must expose placement gate diagnostics");
+            let test_closed = enter > 0 && exit >= enter;
+            let bench_closed = gate.hysteresis_enter_high > 0
+                && gate.hysteresis_exit_high >= gate.hysteresis_enter_high;
+            if (test_closed && bench_closed) || std::time::Instant::now() >= exit_deadline {
+                break (enter, exit, gate);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        #[cfg(not(feature = "bench"))]
         let (high_enter, high_exit) = loop {
             let (enter, exit) = engine
                 .inner
@@ -58689,10 +58715,7 @@ mod tests {
                 .memtable
                 .v8_adaptive_hysteresis_transitions_for_test()
                 .expect("multi-lane V8 WAL must expose adaptive hysteresis transitions");
-            if enter > 0 && exit >= enter {
-                break (enter, exit);
-            }
-            if std::time::Instant::now() >= exit_deadline {
+            if (enter > 0 && exit >= enter) || std::time::Instant::now() >= exit_deadline {
                 break (enter, exit);
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -58708,11 +58731,14 @@ mod tests {
         );
         #[cfg(feature = "bench")]
         {
-            let gate = engine
-                .benchmark_wal_placement_gate_diagnostics()
-                .expect("multi-lane V8 WAL must expose placement gate diagnostics");
-            assert!(gate.hysteresis_enter_high > 0);
-            assert!(gate.hysteresis_exit_high >= gate.hysteresis_enter_high);
+            assert!(
+                gate.hysteresis_enter_high > 0,
+                "bench gate must record hysteresis enter: {gate:?}"
+            );
+            assert!(
+                gate.hysteresis_exit_high >= gate.hysteresis_enter_high,
+                "bench gate must record hysteresis exit >= enter: {gate:?}"
+            );
         }
 
         for idx in 0..5_usize {
