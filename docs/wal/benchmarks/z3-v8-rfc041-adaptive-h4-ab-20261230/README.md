@@ -3,7 +3,7 @@
 Follow-up Z3 verification for #963 (`feat(wal): add per-lane adaptive gating for H4 micro-batching and coalescing`), decoupling adaptive L1/L2 placement holding (`C`) and adaptive L3 worker coalescing (`D`) against off (`A`), static H4 (`B`), and combined adaptive (`E`) on fixed `4L_2W`.
 
 **Verdict: Keep production defaults unchanged.**
-- **Low-concurrency protection PASSES** (target: `<= 3%` TPS regression vs `A`): `E` vs `A` is `-2.32%` at `C=1` and `+2.08%` at `C=16` (compared with static `B` at `-53.16%` and `-37.71%`).
+- **Low-concurrency throughput protection PASSES** (target: `<= 3%` TPS regression vs `A`): `E` vs `A` is `-2.32%` at `C=1` and `+2.08%` at `C=16` (compared with static `B` at `-53.16%` and `-37.71%`). Note that `E` at `C=1` had a `+29.77%` paired-median P99 increase (round 4 reached `0.802 ms`), so low-concurrency tail latency still requires re-verification in the next A/B.
 - **High-concurrency gain retention FAILS** (target: `>= 90%` of static `B`'s incremental TPS gain over `A`): `E` retains only `13.6% (per-round: 12.7%, 12.1%, 14.6%, 18.8%)` at `C=128` and `3.4% (per-round: 2.3%, 7.6%, 1.9%, 4.5%)` at `C=1024`.
 
 ## Build & Harness Provenance
@@ -112,15 +112,15 @@ Follow-up Z3 verification for #963 (`feat(wal): add per-lane adaptive gating for
 
 ## Low-Concurrency Protection vs `A`
 
-| Suite | `E` vs `A` TPS | Gate | Status |
-| --- | ---: | --- | --- |
-| `c1` | `-2.32%` | `>= -3.00%` | PASS |
-| `c16` | `+2.08%` | `>= -3.00%` | PASS |
+| Suite | `E` vs `A` TPS | TPS Gate | Status | `E` vs `A` P99 (paired median) |
+| --- | ---: | --- | --- | ---: |
+| `c1` | `-2.32%` | `>= -3.00%` | PASS (TPS) | `+29.77%` (round 4: `0.802 ms`; re-verify) |
+| `c16` | `+2.08%` | `>= -3.00%` | PASS (TPS) | `-16.41%` |
 
 ## Root-Cause Analysis
 
-1. **Verified code-level gate defect in `kv-engine/src/wal/v8/leader.rs` (`poll_deferred_data_groups`, lines 16891–16895):**
-   Adaptive Placement Hold checks `lane_inflight >= min_inflight && more_admitted_for_placement`, where `more_admitted_for_placement` requires `admitted_ticket_end > head_ticket + contiguous`. Because the gap between ticket admission and lock-free `SegQueue::push` is only a few microseconds, `more_admitted_for_placement` rapidly flips `false` whenever the currently admitted tickets have landed in the queue, releasing small fragmented frames immediately instead of holding up to `100 µs` for subsequent Tokio arrivals (unlike static `B`, which ignores `more_admitted_for_placement` and packs `B/op` down from `4,537` to `3,272` at `C=1024` and `5,125` to `3,612` at `C=128`).
+1. **High-confidence hypothesis from code inspection (`kv-engine/src/wal/v8/leader.rs`, `poll_deferred_data_groups`, lines 16891–16895):**
+   Adaptive Placement Hold checks `lane_inflight >= min_inflight && more_admitted_for_placement`, where `more_admitted_for_placement` requires `admitted_ticket_end > head_ticket + contiguous`. Because the gap between ticket admission and lock-free `SegQueue::push` is only a few microseconds, `more_admitted_for_placement` may rapidly flip `false` whenever the currently admitted tickets have landed in the queue, releasing small fragmented frames immediately instead of holding up to `100 µs` for subsequent Tokio arrivals (unlike static `B`, which ignores `more_admitted_for_placement` and packs `B/op` down from `4,537` to `3,272` at `C=1024` and `5,125` to `3,612` at `C=128`). Because this uninstrumented capture did not record per-condition rejection counts, how much of the loss came from `more_admitted_for_placement` versus `lane_inflight < 16` remains a hypothesis to verify in the next single-variable A/B with dedicated placement-gate diagnostics.
 2. **Decoupled L3 coalescing observation (`D`):**
    Without L1/L2 placement packing, adaptive L3 worker coalescing alone (`D`) improves `C=128` by `+5.05%` (where SSDs are ~68% utilized) and regresses slightly (`-0.65%`) at `C=1024` (where SSDs are ~93% utilized by fragmented `4,576 B/op` writes), consistent with #955/#956.
 3. **Hypothesis to test next:**
