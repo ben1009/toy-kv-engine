@@ -2443,6 +2443,43 @@ impl WalV7RetainedResources {
         Ok(())
     }
 
+    /// Transfer a sealed image owner's persistent reservations directly into
+    /// this retained resource map without storing an `Arc<WalV7ReservationOwner>`
+    /// (avoiding reference cycles under LeakSanitizer). The source owner is
+    /// retired once drained.
+    pub(crate) fn transfer_sealed_image_reservations(
+        &self,
+        segment_id: u64,
+        owner: &WalV7ReservationOwner,
+    ) -> Result<(), WalV7ReservationError> {
+        if !Arc::ptr_eq(&owner.ledger.inner, &self.ledger.inner) {
+            return Err(WalV7ReservationError::ForeignReservation);
+        }
+        let tokens: Vec<WalV7Reservation> = {
+            let (_owner_lock_timer, mut owner_state) =
+                mutex_diagnostics::lock(&owner.state, MutexLockKind::ReservationOwner);
+            if owner_state.active_batch_operations != 0 {
+                return Err(WalV7ReservationError::ActiveOperationsOutstanding);
+            }
+            owner_state.retired = true;
+            owner_state.durable_retained_id = None;
+            owner_state
+                .reservations
+                .drain()
+                .map(|(_, token)| token)
+                .collect()
+        };
+        let mut state = self.state.lock();
+        let entry = state.by_segment.entry(segment_id).or_default();
+        for token in tokens {
+            if !token.charge.is_empty() {
+                entry.push(token);
+            }
+        }
+
+        Ok(())
+    }
+
     /// Release a segment's reconstructed charges only after its source files
     /// and directory entry have been durably removed.
     pub(crate) fn release_segment(&self, segment_id: u64) {
@@ -4765,5 +4802,58 @@ mod tests {
         }
         assert!(scratch.is_empty());
         assert!(scratch.capacity() >= 40);
+    }
+
+    #[test]
+    fn transfer_sealed_image_reservations_retains_charges_after_owner_drop() {
+        let ledger = WalV7ResourceLedger::new(WalV7ResourceLimits {
+            max_logical_wal_bytes: 16 * 1024 * 1024,
+            max_source_spool_bytes: 16 * 1024 * 1024,
+            max_recovery_workspace_bytes: 16 * 1024 * 1024,
+            max_buffer_memory_bytes: 16 * 1024 * 1024,
+            max_seal_index_bytes: 16 * 1024 * 1024,
+        })
+        .unwrap();
+        let retained = WalV7RetainedResources::new(ledger.clone());
+        let reservation = ledger
+            .reserve(WalV7ResourceCharge {
+                logical_wal_bytes: 8192,
+                source_spool_bytes: 16384,
+                ..WalV7ResourceCharge::default()
+            })
+            .unwrap();
+        let res_id = reservation.id;
+        let mut reservations = AHashMap::new();
+        reservations.insert(res_id, reservation);
+        let owner = Arc::new(WalV7ReservationOwner {
+            ledger: ledger.clone(),
+            retained_resources: Some(Arc::clone(&retained)),
+            installed_dev: 0,
+            installed_ino: 0,
+            state: Mutex::new(WalV7ReservationOwnerState {
+                retired: false,
+                active_batch_operations: 0,
+                active_source_spool_preparations: 0,
+                durable_retained_id: Some(res_id),
+                reservations,
+            }),
+        });
+
+        retained
+            .transfer_sealed_image_reservations(7, &owner)
+            .unwrap();
+        assert!(retained.has_segment_reservation(7));
+        assert!(owner.state.lock().retired);
+        drop(owner);
+
+        // Charges stay alive after dropping the owner.
+        let snap = ledger.snapshot();
+        assert_eq!(snap.logical_wal_bytes, 8192);
+        assert_eq!(snap.source_spool_bytes, 16384);
+
+        // Releasing the segment clears charges back to zero.
+        retained.release_segment(7);
+        assert!(!retained.has_segment_reservation(7));
+        assert_eq!(ledger.snapshot(), WalV7ResourceCharge::default());
     }
 }
