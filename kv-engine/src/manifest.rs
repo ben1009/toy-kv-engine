@@ -1904,11 +1904,16 @@ mod v8_compatibility_guard_tests {
         );
         assert!(Manifest::recover(&path).is_err());
 
-        // Unauthorized: ambiguous short prefixes.
+        // Unauthorized: ambiguous short prefixes, premature closing brackets, and non-canonical
+        // segment order.
         for bad_tail in [
             b"{".as_slice(),
             b"{\"Pitr\":{\"MultiLane".as_slice(),
             b"{\"FlushV3\":[1,".as_slice(),
+            b"{\"Pitr\":{\"MultiLaneSegmentsReclaimed\":{\"segment_ids\":[0]".as_slice(),
+            b"{\"Pitr\":{\"MultiLaneSegmentsReclaimed\":{\"segment_ids\":[0]}".as_slice(),
+            b"{\"Pitr\":{\"MultiLaneSegmentsReclaimed\":{\"segment_ids\":[0]}}".as_slice(),
+            b"{\"Pitr\":{\"MultiLaneSegmentsReclaimed\":{\"segment_ids\":[1,0".as_slice(),
         ] {
             let (_dir, path) = write_and_append_tail(&authorized_records, bad_tail);
             assert!(Manifest::recover(&path).is_err());
@@ -3008,74 +3013,10 @@ impl Manifest {
         };
 
         const DISCRIMINATOR: &[u8] = b"{\"Pitr\":{\"MultiLaneSegmentsReclaimed\"";
-        const FULL_PREFIX: &[u8] = b"{\"Pitr\":{\"MultiLaneSegmentsReclaimed\":{\"segment_ids\":[";
 
         let tail = tail.trim_ascii_start();
         if !tail.starts_with(DISCRIMINATOR) {
             return false;
-        }
-
-        let mut parsed_complete_ids: Vec<u64> = Vec::new();
-        let mut partial_digits: Option<String> = None;
-        if !FULL_PREFIX.starts_with(tail) {
-            let Some(after_bracket) = tail.strip_prefix(FULL_PREFIX) else {
-                return false;
-            };
-            #[derive(Clone, Copy)]
-            enum ParseState {
-                ExpectDigit,
-                InDigits,
-                AfterCloseBracket,
-            }
-            let mut parse_state = ParseState::ExpectDigit;
-            let mut cur = String::new();
-            let mut close_braces = 0_usize;
-            for &byte in after_bracket {
-                match parse_state {
-                    ParseState::ExpectDigit => {
-                        if byte.is_ascii_digit() {
-                            cur.push(byte as char);
-                            parse_state = ParseState::InDigits;
-                        } else {
-                            return false;
-                        }
-                    }
-                    ParseState::InDigits => {
-                        if byte.is_ascii_digit() {
-                            cur.push(byte as char);
-                        } else if byte == b',' {
-                            let std::result::Result::Ok(id) = cur.parse::<u64>() else {
-                                return false;
-                            };
-                            parsed_complete_ids.push(id);
-                            cur.clear();
-                            parse_state = ParseState::ExpectDigit;
-                        } else if byte == b']' {
-                            let std::result::Result::Ok(id) = cur.parse::<u64>() else {
-                                return false;
-                            };
-                            parsed_complete_ids.push(id);
-                            cur.clear();
-                            parse_state = ParseState::AfterCloseBracket;
-                        } else {
-                            return false;
-                        }
-                    }
-                    ParseState::AfterCloseBracket => {
-                        if byte == b'}' {
-                            close_braces += 1;
-                            if close_braces >= 3 {
-                                return false;
-                            }
-                        } else {
-                            return false;
-                        }
-                    }
-                }
-            }
-            if matches!(parse_state, ParseState::InDigits) {
-                partial_digits = Some(cur);
-            }
         }
 
         let start_idx = records
@@ -3216,25 +3157,15 @@ impl Manifest {
             return false;
         }
 
-        let oldest_set: BTreeSet<u64> = oldest_segs.iter().copied().collect();
-        let mut used_ids: BTreeSet<u64> = BTreeSet::new();
-        for &id in &parsed_complete_ids {
-            if !oldest_set.contains(&id) || !used_ids.insert(id) {
-                return false;
-            }
-        }
-        if used_ids.len() > oldest_set.len() {
+        let expected_record =
+            ManifestRecord::Pitr(PitrManifestRecord::MultiLaneSegmentsReclaimed {
+                segment_ids: oldest_segs,
+            });
+        let std::result::Result::Ok(expected_bytes) = serde_json::to_vec(&expected_record) else {
             return false;
-        }
-        if let Some(prefix) = partial_digits
-            && !oldest_set
-                .difference(&used_ids)
-                .any(|id| id.to_string().starts_with(&prefix))
-        {
-            return false;
-        }
+        };
 
-        true
+        tail.len() < expected_bytes.len() && expected_bytes.starts_with(tail)
     }
 
     /// take a record of the changes in the LsmStorageState
