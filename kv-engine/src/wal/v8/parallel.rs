@@ -6246,9 +6246,13 @@ impl WalV8ParallelCoordinator {
         self.inner.state.lock().protocol.durable_ticket_end
     }
 
+    pub(crate) fn durable_ticket_end_atomic(&self) -> u64 {
+        self.inner.durable_ticket_end_atomic.load(Ordering::Acquire)
+    }
+
     #[cfg(test)]
     pub(crate) fn durable_ticket_end_atomic_for_test(&self) -> u64 {
-        self.inner.durable_ticket_end_atomic.load(Ordering::Acquire)
+        self.durable_ticket_end_atomic()
     }
 
     #[cfg(test)]
