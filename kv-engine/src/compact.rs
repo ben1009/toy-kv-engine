@@ -780,6 +780,10 @@ impl LsmStorageInner {
     }
 
     fn compact(&self, task: &CompactionTask) -> CompactResult {
+        #[cfg(test)]
+        if let Some(hook) = self.compaction_entered_hook.lock().clone() {
+            hook();
+        }
         let state = self.state.load_full();
         let (merged_fragments, lower_level) = self.collect_compaction_fragments(&state, task);
         let (point_ssts, vlog_ids, apply_filters, output_ranges, gc_dropped_fragments) =
