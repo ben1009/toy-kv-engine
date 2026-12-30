@@ -194,7 +194,7 @@ Each dynamic run keeps a single `KvEngine` open and switches active client concu
 
 ### Worst Observed Post-Drop Latency Maxima (All 4 Rounds, `first_16` & `first_64`)
 
-Directly checks the PR #970 review trade-off: without active timers, a lone write arriving inside an active `exit_hold_us` window could incur up to `exit_hold_us + placement_max_wait_us` before re-checking exit.
+Post-drop latency evidence relevant to the PR #970 review trade-off (without active timers, a lone write arriving inside an active `exit_hold_us` window could incur up to `exit_hold_us + placement_max_wait_us` before re-checking exit). Note that the harness selects `first_16` / `first_64` by operation-start order within the new phase, prior-phase writes can remain in flight across the transition, and it does not correlate sampled writes with an active lane-specific `exit_hold_us` window; these maxima therefore bound observed post-drop latency rather than isolating the lone-write in-window debounce condition.
 
 | Transition Phase | Arm | `first_16` Med-of-Max (ms) | `first_16` Obs Max (ms) | `first_16` Per-Round Max (ms) | `first_64` Med-of-Max (ms) | `first_64` Obs Max (ms) |
 | --- | --- | ---: | ---: | --- | ---: | ---: |
