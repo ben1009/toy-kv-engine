@@ -624,7 +624,17 @@ impl LsmStorageInner {
                             == Some(crate::wal::WalV7CapacityFailure::SegmentRotation)
                             || crate::wal::Wal::is_retryable_full_error(&error);
                         if !needs_rotation {
-                            return Err(error);
+                            match self
+                                .wait_for_active_multi_lane_rotation_async(
+                                    error,
+                                    &memtable,
+                                    &mut retries,
+                                )
+                                .await
+                            {
+                                super::MultiLaneBarrierWait::Retry => continue,
+                                super::MultiLaneBarrierWait::Propagate(error) => return Err(error),
+                            }
                         }
                         retries = self
                             .wait_or_run_v8_rotation_singleflight_async(

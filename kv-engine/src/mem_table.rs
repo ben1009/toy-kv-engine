@@ -6369,6 +6369,50 @@ impl MemTable {
         Ok((ret, seal.boundary.active.last_commit_ts))
     }
 
+    /// Recover an immutable `MemTable` backed by a coordinated multi-lane V8
+    /// sealed generation. Each `(path, seal)` pair must already be verified
+    /// against the manifest's durable obligation chain.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn recover_from_v8_multi_lane_sealed(
+        id: usize,
+        vlog_enabled: bool,
+        lanes: &[(PathBuf, crate::pitr::seal::V8Seal)],
+        limits: crate::pitr::WalV5Limits,
+    ) -> Result<(Self, u64)> {
+        anyhow::ensure!(
+            !lanes.is_empty(),
+            "multi-lane sealed recovery requires at least one lane"
+        );
+        let mut ret = Self::create(id, vlog_enabled);
+        let mut max_commit_ts = 0_u64;
+        let mut recovered_recorded_at: Option<crate::pitr::RecordedAt> = None;
+        for (path, seal) in lanes {
+            let mut reader = File::open(path)
+                .with_context(|| format!("open sealed multi-lane v8 WAL {}", path.display()))?;
+            let wal_len = reader
+                .metadata()
+                .with_context(|| format!("inspect sealed multi-lane v8 WAL {}", path.display()))?
+                .len();
+            seal.visit_wal_batches_from_reader(&mut reader, wal_len, limits, |batch| {
+                max_commit_ts = max_commit_ts.max(batch.commit_ts);
+                ret.apply_recovered_batch(&batch)
+            })?;
+            max_commit_ts = max_commit_ts.max(seal.boundary.active.last_commit_ts);
+            if let Some(current) = seal.entries.last().map(|entry| entry.recorded_at) {
+                recovered_recorded_at =
+                    Some(recovered_recorded_at.map_or(current, |prev| prev.max(current)));
+            }
+        }
+        ret.wal_path = Some(lanes[0].0.clone());
+        ret.wal_v8_source = true;
+        ret.wal_v8_sealed_boundary = Some(lanes[0].1.boundary);
+        ret.recovered_recorded_at = recovered_recorded_at;
+        ret.freeze_range_tombstones();
+        ret.rebuild_bloom();
+
+        Ok((ret, max_commit_ts))
+    }
+
     /// Attach resource ownership after a recovered Sealing source has been
     /// replayed and its temporary recovery reservation has been released.
     #[cfg(target_os = "linux")]
