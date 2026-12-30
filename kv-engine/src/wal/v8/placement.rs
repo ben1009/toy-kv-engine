@@ -133,6 +133,27 @@ impl<B> WalV8DeferredPlacementQueue<B> {
         self.buffered == 0
     }
 
+    pub(crate) fn contiguous_ready_count(&self, cap: usize) -> usize {
+        let limit = cap.min(self.buffered).min(self.slots.len());
+        let len = self.slots.len();
+        let mut count = 0_usize;
+        while count < limit {
+            let Some(expected) = self.next_place_ticket.checked_add(count as u64) else {
+                break;
+            };
+            let slot_idx = (expected % len as u64) as usize;
+            if self.slots[slot_idx]
+                .as_ref()
+                .is_some_and(|item| item.ticket == expected)
+            {
+                count += 1;
+            } else {
+                break;
+            }
+        }
+        count
+    }
+
     pub(crate) fn clear(&mut self) {
         for slot in &mut self.slots {
             *slot = None;
@@ -2222,6 +2243,42 @@ mod tests {
         assert_eq!(queue.planned_units.capacity(), cap_planned);
         assert_eq!(queue.placement_units.capacity(), cap_placement);
         drop(guards);
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_placement_queue_contiguous_ready_count_handles_gaps_and_caps() -> Result<()> {
+        let start_ticket = 6_u64;
+        let mut queue = WalV8DeferredPlacementQueue::<Vec<u8>>::new(start_ticket, 4);
+        let make = |ticket: u64| DeferredDataTicket {
+            ticket,
+            payload: DeferredTicketPayload::CompactPackable {
+                logical_record: vec![0_u8; WAL_V8_LOGICAL_BATCH_HEADER_LEN + 8],
+                write_class: WalV8WriteClass::Point,
+                frame_ready_at: None,
+            },
+        };
+
+        assert_eq!(queue.contiguous_ready_count(8), 0);
+        assert_eq!(queue.contiguous_ready_count(0), 0);
+
+        // Head missing (ticket 7 buffered without ticket 6) => 0 contiguous.
+        queue.enqueue(make(7))?;
+        assert_eq!(queue.contiguous_ready_count(4), 0);
+
+        // Fill head (6) and wrap around slot ring (8, 9): slots [8, 9, 6, 7].
+        queue.enqueue(make(6))?;
+        assert_eq!(queue.contiguous_ready_count(4), 2);
+        assert_eq!(queue.contiguous_ready_count(1), 1);
+
+        queue.enqueue(make(9))?;
+        // Gap at ticket 8 stops count at 2.
+        assert_eq!(queue.contiguous_ready_count(4), 2);
+
+        queue.enqueue(make(8))?;
+        assert_eq!(queue.contiguous_ready_count(4), 4);
+        assert_eq!(queue.contiguous_ready_count(3), 3);
+        assert_eq!(queue.contiguous_ready_count(10), 4);
         Ok(())
     }
 }
