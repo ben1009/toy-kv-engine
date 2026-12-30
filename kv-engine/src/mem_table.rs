@@ -7676,6 +7676,22 @@ impl MemTable {
             .map(|multi| multi.worker_thread_ids_for_test())
     }
 
+    #[cfg(test)]
+    pub(crate) fn v8_adaptive_h4_hit_counts_for_test(&self) -> Option<(u64, u64)> {
+        self.wal
+            .as_ref()
+            .and_then(Wal::v8_multi_lane)
+            .map(|multi| multi.adaptive_h4_hit_counts_for_test())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn v8_all_lanes_support_packed_data_for_test(&self) -> Option<bool> {
+        self.wal
+            .as_ref()
+            .and_then(Wal::v8_multi_lane)
+            .map(|multi| multi.all_lanes_support_packed_data_for_test())
+    }
+
     #[allow(dead_code)]
     pub(crate) fn is_v8_multi_lane(&self) -> bool {
         self.wal.as_ref().is_some_and(Wal::is_v8_multi_lane)

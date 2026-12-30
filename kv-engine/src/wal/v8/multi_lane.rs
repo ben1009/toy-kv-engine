@@ -391,6 +391,21 @@ impl MultiLaneV8Wal {
     }
 
     #[cfg(test)]
+    pub(crate) fn adaptive_h4_hit_counts_for_test(&self) -> (u64, u64) {
+        self.lanes.iter().fold((0_u64, 0_u64), |(p, c), slot| {
+            let (lp, lc) = slot.owner.test_adaptive_h4_hit_counts();
+            (p.saturating_add(lp), c.saturating_add(lc))
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn all_lanes_support_packed_data_for_test(&self) -> bool {
+        self.lanes
+            .iter()
+            .all(|slot| slot.owner.header().supports_packed_data())
+    }
+
+    #[cfg(test)]
     pub(crate) fn admission_locked(&self, lane_id: u8) -> Result<bool> {
         Ok(self.slot(lane_id)?.admission.is_locked())
     }

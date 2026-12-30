@@ -350,6 +350,10 @@ pub(crate) struct WalV8ParallelWriter {
     on_data_completion_deferred_hook: Arc<WalV8DriverTestHook>,
     #[cfg(test)]
     test_data_writev_sqe_count: Arc<AtomicU64>,
+    #[cfg(test)]
+    test_adaptive_placement_hold_hits: Arc<AtomicU64>,
+    #[cfg(test)]
+    test_adaptive_worker_coalesce_hits: Arc<AtomicU64>,
     #[cfg(all(feature = "bench", test))]
     worker_sync_fdatasync_fail_once: Arc<AtomicBool>,
     #[cfg(all(feature = "bench", test))]
@@ -404,6 +408,16 @@ pub(crate) type PointReclaim =
     Box<dyn FnOnce() -> Result<(WalV8AdmissionResources, WalV8AsyncResourceCredit)> + Send>;
 
 impl WalV8ParallelOwner {
+    #[cfg(test)]
+    pub(crate) fn test_adaptive_h4_hit_counts(&self) -> (u64, u64) {
+        (
+            self.test_adaptive_placement_hold_hits
+                .load(Ordering::Relaxed),
+            self.test_adaptive_worker_coalesce_hits
+                .load(Ordering::Relaxed),
+        )
+    }
+
     #[cfg(test)]
     pub(crate) fn worker_thread_id_for_test(&self) -> Option<thread::ThreadId> {
         match &self.io.data_backend {
@@ -12751,6 +12765,8 @@ struct WalV8DurabilityStateMachine {
     extent_pending_timer_fallback_in_poll: bool,
     #[cfg(feature = "bench")]
     sync_extent_prepare_ns_in_poll: Option<u64>,
+    #[cfg(test)]
+    test_adaptive_worker_coalesce_hits: Arc<AtomicU64>,
 }
 
 #[cfg(feature = "bench")]
@@ -12777,6 +12793,8 @@ impl WalV8DurabilityStateMachine {
             extent_pending_timer_fallback_in_poll: false,
             #[cfg(feature = "bench")]
             sync_extent_prepare_ns_in_poll: None,
+            #[cfg(test)]
+            test_adaptive_worker_coalesce_hits: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -13355,6 +13373,14 @@ impl WalV8DurabilityStateMachine {
                 && has_more_admitted
                 && (!inflight_aware || inflight_data_sqes > 0);
             if should_coalesce {
+                #[cfg(test)]
+                if let WalV8WorkerCoalesceMode::AdaptiveFixedUs { min_inflight, .. } =
+                    worker_coalesce_mode
+                    && lane_inflight >= min_inflight
+                {
+                    self.test_adaptive_worker_coalesce_hits
+                        .fetch_add(1, Ordering::Relaxed);
+                }
                 self.enter_coalescing(now + coalesce_budget)?;
                 return Ok(DurabilityNextOp::None);
             }
@@ -14685,6 +14711,8 @@ struct WalV8WorkerDurabilityHandler {
     #[cfg(test)]
     test_data_writev_sqe_count: Arc<AtomicU64>,
     #[cfg(test)]
+    test_adaptive_placement_hold_hits: Arc<AtomicU64>,
+    #[cfg(test)]
     data_completion_deferred_count: usize,
     #[cfg(test)]
     shadow_local: Option<super::worker_durability::WorkerLocalDurabilityState>,
@@ -14789,6 +14817,8 @@ impl WalV8WorkerDurabilityHandler {
             on_data_completion_deferred_hook: config.on_data_completion_deferred_hook,
             #[cfg(test)]
             test_data_writev_sqe_count: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            test_adaptive_placement_hold_hits: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
             data_completion_deferred_count: 0,
             #[cfg(test)]
@@ -16861,6 +16891,11 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                     _ => now + Duration::from_micros(self.placement_batch_max_wait_us),
                 };
                 if now < hold_deadline {
+                    #[cfg(test)]
+                    if self.placement_batch_adaptive_min_inflight > 0 {
+                        self.test_adaptive_placement_hold_hits
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                     self.deferred_placement_hold_deadline = Some((head_ticket, hold_deadline));
                     self.deferred_retry_after = Some(hold_deadline);
                     return Ok((Vec::new(), false));
@@ -16870,8 +16905,12 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                 self.deferred_placement_hold_deadline = Some((head_ticket, hold_deadline));
             } else if self
                 .deferred_placement_hold_deadline
-                .is_some_and(|(t, d)| t != head_ticket || now < d)
+                .is_some_and(|(t, _)| t != head_ticket)
             {
+                // Keep an unexpired deadline anchored to `head_ticket` so an adaptive gate flip
+                // (`hold_eligible` true -> false -> true) across an allocator-busy retry cannot
+                // restart another full hold window. Post-drain cleanup clears it once
+                // `head_ticket` advances, and `placement_hold_expired` checks `now >= deadline`.
                 self.deferred_placement_hold_deadline = None;
             }
         } else if self.deferred_placement_hold_deadline.is_some() {
@@ -17947,6 +17986,10 @@ struct PreparedParallelLaneParts {
     on_data_completion_deferred_hook: Arc<WalV8DriverTestHook>,
     #[cfg(test)]
     test_data_writev_sqe_count: Arc<AtomicU64>,
+    #[cfg(test)]
+    test_adaptive_placement_hold_hits: Arc<AtomicU64>,
+    #[cfg(test)]
+    test_adaptive_worker_coalesce_hits: Arc<AtomicU64>,
     #[cfg(all(feature = "bench", test))]
     worker_sync_fdatasync_fail_once: Arc<AtomicBool>,
     #[cfg(all(feature = "bench", test))]
@@ -18027,6 +18070,10 @@ pub(crate) struct WalV8PendingSharedParallelWriter {
     on_data_completion_deferred_hook: Arc<WalV8DriverTestHook>,
     #[cfg(test)]
     test_data_writev_sqe_count: Arc<AtomicU64>,
+    #[cfg(test)]
+    test_adaptive_placement_hold_hits: Arc<AtomicU64>,
+    #[cfg(test)]
+    test_adaptive_worker_coalesce_hits: Arc<AtomicU64>,
     #[cfg(all(feature = "bench", test))]
     worker_sync_fdatasync_fail_once: Arc<AtomicBool>,
     #[cfg(all(feature = "bench", test))]
@@ -18080,6 +18127,10 @@ impl WalV8PendingSharedParallelWriter {
             on_data_completion_deferred_hook: self.on_data_completion_deferred_hook,
             #[cfg(test)]
             test_data_writev_sqe_count: self.test_data_writev_sqe_count,
+            #[cfg(test)]
+            test_adaptive_placement_hold_hits: self.test_adaptive_placement_hold_hits,
+            #[cfg(test)]
+            test_adaptive_worker_coalesce_hits: self.test_adaptive_worker_coalesce_hits,
             #[cfg(all(feature = "bench", test))]
             worker_sync_fdatasync_fail_once: self.worker_sync_fdatasync_fail_once,
             #[cfg(all(feature = "bench", test))]
@@ -18634,6 +18685,10 @@ impl WalV8LeaderWriter {
             on_data_completion_deferred_hook: prepared.on_data_completion_deferred_hook,
             #[cfg(test)]
             test_data_writev_sqe_count: prepared.test_data_writev_sqe_count,
+            #[cfg(test)]
+            test_adaptive_placement_hold_hits: prepared.test_adaptive_placement_hold_hits,
+            #[cfg(test)]
+            test_adaptive_worker_coalesce_hits: prepared.test_adaptive_worker_coalesce_hits,
             #[cfg(all(feature = "bench", test))]
             worker_sync_fdatasync_fail_once: prepared.worker_sync_fdatasync_fail_once,
             #[cfg(all(feature = "bench", test))]
@@ -18757,6 +18812,10 @@ impl WalV8LeaderWriter {
             on_data_completion_deferred_hook: prepared.on_data_completion_deferred_hook,
             #[cfg(test)]
             test_data_writev_sqe_count: prepared.test_data_writev_sqe_count,
+            #[cfg(test)]
+            test_adaptive_placement_hold_hits: prepared.test_adaptive_placement_hold_hits,
+            #[cfg(test)]
+            test_adaptive_worker_coalesce_hits: prepared.test_adaptive_worker_coalesce_hits,
             #[cfg(all(feature = "bench", test))]
             worker_sync_fdatasync_fail_once: prepared.worker_sync_fdatasync_fail_once,
             #[cfg(all(feature = "bench", test))]
@@ -19126,6 +19185,10 @@ impl WalV8LeaderWriter {
         let on_data_completion_deferred_hook: Arc<WalV8DriverTestHook> = Arc::new(Mutex::new(None));
         #[cfg(test)]
         let test_data_writev_sqe_count = Arc::new(AtomicU64::new(0));
+        #[cfg(test)]
+        let test_adaptive_placement_hold_hits = Arc::new(AtomicU64::new(0));
+        #[cfg(test)]
+        let test_adaptive_worker_coalesce_hits = Arc::new(AtomicU64::new(0));
         #[cfg(all(feature = "bench", test))]
         let worker_sync_fdatasync_fail_once = Arc::new(AtomicBool::new(false));
         #[cfg(all(feature = "bench", test))]
@@ -19236,6 +19299,12 @@ impl WalV8LeaderWriter {
                 let on_deferred_hook_for_handler = Arc::clone(&on_data_completion_deferred_hook);
                 #[cfg(test)]
                 let test_writev_sqe_count_for_handler = Arc::clone(&test_data_writev_sqe_count);
+                #[cfg(test)]
+                let test_adaptive_placement_hold_hits_for_handler =
+                    Arc::clone(&test_adaptive_placement_hold_hits);
+                #[cfg(test)]
+                let test_adaptive_worker_coalesce_hits_for_handler =
+                    Arc::clone(&test_adaptive_worker_coalesce_hits);
                 #[cfg(all(feature = "bench", test))]
                 let sync_fdatasync_fail_once_for_handler =
                     Arc::clone(&worker_sync_fdatasync_fail_once);
@@ -19289,6 +19358,13 @@ impl WalV8LeaderWriter {
                             .with_sync_fdatasync_fail_once(sync_fdatasync_fail_once_for_handler)
                             .with_sync_fdatasync_calls(sync_fdatasync_calls_for_handler);
                         let mut handler = Box::new(handler);
+                        #[cfg(test)]
+                        {
+                            handler.test_adaptive_placement_hold_hits =
+                                test_adaptive_placement_hold_hits_for_handler;
+                            handler.state_machine.test_adaptive_worker_coalesce_hits =
+                                test_adaptive_worker_coalesce_hits_for_handler;
+                        }
                         handler.link_frontier_sync = link_frontier_sync;
                         handler.data_buffer_pool = Some(buffer_pool);
                         handler.durable_seal_end = durable_seal_end_for_handler;
@@ -19361,6 +19437,10 @@ impl WalV8LeaderWriter {
             on_data_completion_deferred_hook,
             #[cfg(test)]
             test_data_writev_sqe_count,
+            #[cfg(test)]
+            test_adaptive_placement_hold_hits,
+            #[cfg(test)]
+            test_adaptive_worker_coalesce_hits,
             #[cfg(all(feature = "bench", test))]
             worker_sync_fdatasync_fail_once,
             #[cfg(all(feature = "bench", test))]
@@ -53674,6 +53754,170 @@ mod tests {
         assert!(!groups.is_empty());
         assert!(handler.deferred_placement_hold_deadline.is_none());
         assert_eq!(coordinator.placed_ticket_end(), 8);
+        drop(guards);
+        Ok(())
+    }
+
+    #[test]
+    fn adaptive_placement_batch_hold_gate_flip_with_allocator_busy_preserves_original_deadline()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("adaptive-placement-hold-gate-flip.wal");
+        let mut packed_header = header();
+        packed_header.flags = super::super::codec::WAL_V8_HEADER_FLAG_PACKED_DATA;
+        let installed = install_empty(&path, packed_header)?;
+        let max_file_size = 16 * 1024 * 1024;
+        let coordinator = WalV8ParallelCoordinator::new(
+            packed_header,
+            WalV8ParallelConfig {
+                next_ticket: 0,
+                next_data_offset: installed.image_len,
+                last_commit_ts: 0,
+                last_recorded_at: None,
+                durable_prefix_digest: installed.frontier.prefix_digest,
+                max_inflight_tickets: 16,
+                max_inflight_bytes: max_file_size,
+                max_file_size,
+                progress_mode: WalV8ProgressMode::Cursor,
+            },
+        )?;
+        coordinator.set_worker_local_execution_mode()?;
+        let incoming = Arc::new(crossbeam_queue::SegQueue::new());
+        let mut handler = WalV8WorkerDurabilityHandler::new(WalV8WorkerDurabilityConfig {
+            coordinator: coordinator.clone(),
+            pending_frontier_offsets: Arc::new(crossbeam_queue::SegQueue::new()),
+            frames_ready: Arc::new(Condvar::new()),
+            extent_preallocator: None,
+            #[cfg(feature = "bench")]
+            extent_preparation: None,
+            progress: Arc::new(crate::wal::parallel_worker::WalSyncProgress::default()),
+            ticket_resources: Arc::new(Mutex::new(BTreeMap::new())),
+            frontier: Arc::new(Mutex::new(WalV8ParallelFrontier {
+                frontier: installed.frontier,
+                offset: installed.frontier_offset,
+                digest: installed.frontier_digest,
+                last_sync_latency: None,
+            })),
+            has_reservation_owner: false,
+            physical_header_digest: installed.header_digest,
+            initial_prefix_digest: coordinator.initial_prefix_digest(),
+            max_file_size,
+            coalesce_policy: WalV8CoalesceTargetPolicy::Disabled,
+            worker_coalesce_mode: WalV8WorkerCoalesceMode::Short,
+            worker_coordinator_retry_us: 5,
+            #[cfg(feature = "bench")]
+            worker_critical_path: None,
+            #[cfg(test)]
+            after_publish_before_frontier_update_hook: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            on_data_completion_deferred_hook: Arc::new(Mutex::new(None)),
+        });
+        handler.set_worker_durability_state_mode(WalV8WorkerDurabilityStateMode::WorkerLocal);
+        handler.enable_deferred_placement(Arc::clone(&incoming), 0, 16, true);
+        handler.placement_batch_min_tickets = 5;
+        handler.placement_batch_max_wait_us = 100;
+        handler.placement_batch_adaptive_min_inflight = 4;
+
+        let mut guards = Vec::new();
+        let admit = |ticket: u64, guards: &mut Vec<_>| -> Result<()> {
+            let b = batch((ticket + 1) * 10);
+            let p = PreparedWalV8Batch::preflight(&b, LIVE_WAL_V5_LIMITS, |_| Ok(()))?;
+            let (_admitted, guard) = coordinator.admit_deferred_with_credit(
+                WalV8AdmissionPlan {
+                    commit_ts: b.commit_ts,
+                    recorded_at: b.recorded_at,
+                    write_class: WalV8WriteClass::Point,
+                    logical_batch_bytes: p.logical_batch_bytes(),
+                    #[cfg(feature = "bench")]
+                    operation_count: 1,
+                    fragment_count: p.fragment_count(),
+                    frame_buffer_bytes: p.frame_buffer_bytes(),
+                    holds_preparation_bytes: false,
+                },
+                None,
+            )?;
+            guards.push(guard);
+            Ok(())
+        };
+        let push = |ticket: u64| -> Result<()> {
+            let entry_bytes = vec![0x42_u8; 1024];
+            let entry_crc = crc32fast::hash(&entry_bytes);
+            let hdr = super::super::codec::WalV8LogicalBatchHeader {
+                segment_ticket: ticket,
+                commit_ts: (ticket + 1) * 10,
+                recorded_at_secs: 10,
+                recorded_at_nanos: 0,
+                entry_count: 1,
+            }
+            .encode_with_data_crc(entry_bytes.len(), entry_crc, LIVE_WAL_V5_LIMITS)?;
+            let mut logical_record = Vec::with_capacity(hdr.len() + entry_bytes.len());
+            logical_record.extend_from_slice(&hdr);
+            logical_record.extend_from_slice(&entry_bytes);
+            incoming.push(super::super::placement::DeferredDataTicket {
+                ticket,
+                payload: super::super::placement::DeferredTicketPayload::CompactPackable {
+                    logical_record,
+                    write_class: WalV8WriteClass::Point,
+                    frame_ready_at: None,
+                },
+            });
+            Ok(())
+        };
+
+        // 1) Start adaptive hold on t0 at `now` with fixed deadline d0 = now + 100us.
+        let now = Instant::now();
+        let d0 = now + Duration::from_micros(100);
+        for ticket in 0..4 {
+            admit(ticket, &mut guards)?;
+        }
+        push(0)?;
+        let (groups, has_more) = handler.poll_deferred_data_groups(8, now)?;
+        assert!(groups.is_empty());
+        assert!(!has_more);
+        assert_eq!(handler.deferred_placement_hold_deadline, Some((0, d0)));
+        assert_eq!(handler.next_durability_deadline(), Some(d0));
+        assert_eq!(
+            handler
+                .test_adaptive_placement_hold_hits
+                .load(Ordering::Relaxed),
+            1
+        );
+
+        // 2) At now + 80us, all admitted tickets arrive (contiguous=4 < 5, no more admitted), so
+        //    hold_eligible flips false while allocator is busy; d0 must remain anchored.
+        push(1)?;
+        push(2)?;
+        push(3)?;
+        let alloc_guard = coordinator.lock_allocator_for_test();
+        let (busy_groups, busy_more) =
+            handler.poll_deferred_data_groups(8, now + Duration::from_micros(80))?;
+        assert!(busy_groups.is_empty());
+        assert!(!busy_more);
+        assert_eq!(coordinator.placed_ticket_end(), 0);
+        assert_eq!(handler.deferred_placement_hold_deadline, Some((0, d0)));
+        drop(alloc_guard);
+
+        // 3) At now + 85us, admitting t4 flips hold_eligible back to true. The hold must reuse
+        //    original d0, not restart at now + 185us.
+        admit(4, &mut guards)?;
+        let (reheld_groups, reheld_more) =
+            handler.poll_deferred_data_groups(8, now + Duration::from_micros(85))?;
+        assert!(reheld_groups.is_empty());
+        assert!(!reheld_more);
+        assert_eq!(coordinator.placed_ticket_end(), 0);
+        assert_eq!(handler.deferred_placement_hold_deadline, Some((0, d0)));
+        assert_eq!(handler.next_durability_deadline(), Some(d0));
+
+        // 4) At d0, t0..=t2 pack into the first 4 KiB frame and release without re-holding t0; t3
+        //    remains tail-held for the second frame while t4 is still admitted-not-pushed.
+        let (released_groups, _) = handler.poll_deferred_data_groups(8, d0)?;
+        assert!(!released_groups.is_empty());
+        assert_eq!(coordinator.placed_ticket_end(), 3);
+        assert!(handler.deferred_placement_hold_deadline.is_none());
+        assert_eq!(
+            handler.deferred_tail_hold_deadline,
+            Some((3, d0 + Duration::from_micros(DEFAULT_WAL_V8_TAIL_HOLD_US)))
+        );
         drop(guards);
         Ok(())
     }

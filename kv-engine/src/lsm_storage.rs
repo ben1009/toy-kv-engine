@@ -58279,7 +58279,7 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn multi_lane_v8_shared_workers_adaptive_h4_low_and_high_concurrency_and_reopen()
     -> anyhow::Result<()> {
         use crate::wal::v8::leader::{
@@ -58289,7 +58289,11 @@ mod tests {
         use std::collections::HashSet;
         use std::time::Duration;
 
-        let dir = tempdir()?;
+        let parent =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
+        std::fs::create_dir_all(&parent)?;
+        let parent = parent.canonicalize()?;
+        let dir = tempfile::tempdir_in(parent)?;
         let db = dir.path().join("db");
         let repo = dir.path().join("repo");
         let lane_dirs: Vec<_> = (0..4)
@@ -58298,6 +58302,7 @@ mod tests {
 
         let opts = LsmStorageOptions {
             enable_wal: true,
+            target_sst_size: 1 << 30,
             pitr_repository: Some(repo.clone()),
             pitr_writer_format: crate::PitrWriterFormat::V8,
             wal_v8_lane_count: 4,
@@ -58307,10 +58312,10 @@ mod tests {
 
         let engine = match with_test_wal_v8_worker_count(2, || {
             with_test_wal_v8_adaptive_h4_overrides(
-                Some((6, 100, 16)),
+                Some((6, 100, 2)),
                 Some(WalV8CoalesceTargetPolicy::PointOnly(20)),
                 Some(200),
-                Some(16),
+                Some(2),
                 || {
                     let engine = KvEngine::open_with_wal_io_mode(
                         &db,
@@ -58353,6 +58358,16 @@ mod tests {
         assert_eq!(shared_tids[0], shared_tids[2]);
         assert_eq!(shared_tids[1], shared_tids[3]);
         assert_ne!(shared_tids[0], shared_tids[1]);
+        assert_eq!(
+            engine
+                .inner
+                .state
+                .load()
+                .memtable
+                .v8_all_lanes_support_packed_data_for_test(),
+            Some(true),
+            "multi-lane V8 WAL under target/wal-v8-tests must enable packed data for adaptive placement hold"
+        );
 
         // Low-concurrency staggered puts bypass adaptive H4 and must complete promptly.
         for idx in 0..5_usize {
@@ -58373,29 +58388,60 @@ mod tests {
                 .map_err(|_| anyhow::anyhow!("adaptive H4 staggered put {idx} thread panicked"))?;
             put_result?;
         }
+        let (low_placement_hits, low_coalesce_hits) = engine
+            .inner
+            .state
+            .load()
+            .memtable
+            .v8_adaptive_h4_hit_counts_for_test()
+            .expect("multi-lane V8 WAL must expose adaptive H4 hit counts");
+        assert_eq!(
+            low_placement_hits, 0,
+            "serial puts must bypass adaptive placement hold"
+        );
+        assert_eq!(
+            low_coalesce_hits, 0,
+            "serial puts must bypass adaptive worker coalescing"
+        );
 
-        // High-concurrency burst exercises adaptive H4 gating under load.
-        std::thread::scope(|scope| -> anyhow::Result<()> {
-            let handles: Vec<_> = (0..8_usize)
-                .map(|writer_idx| {
-                    let engine = Arc::clone(&engine);
-                    scope.spawn(move || -> anyhow::Result<()> {
-                        for seq in 0..64_usize {
-                            let key = format!("ah4-w{writer_idx}-k{seq:03}");
-                            let val = format!("ah4-v{writer_idx}-{seq:03}");
-                            engine.put(key.as_bytes(), val.as_bytes())?;
-                        }
-                        Ok(())
-                    })
-                })
-                .collect();
-            for handle in handles {
-                handle
-                    .join()
-                    .map_err(|_| anyhow::anyhow!("adaptive H4 writer thread panicked"))??;
-            }
-            Ok(())
-        })?;
+        // High-concurrency burst: 64 concurrent async writers across 4 lanes (~16 inflight/lane,
+        // well above adaptive threshold 2 and below PointOnly target 20).
+        const BURST_TASKS: usize = 64;
+        const PUTS_PER_TASK: usize = 16;
+        let start_barrier = Arc::new(tokio::sync::Barrier::new(BURST_TASKS));
+        let mut tasks = Vec::with_capacity(BURST_TASKS);
+        for task_idx in 0..BURST_TASKS {
+            let engine = Arc::clone(&engine);
+            let barrier = Arc::clone(&start_barrier);
+            tasks.push(tokio::spawn(async move {
+                barrier.wait().await;
+                for seq in 0..PUTS_PER_TASK {
+                    let key = format!("ah4-w{task_idx:02}-k{seq:02}");
+                    let val = format!("ah4-v{task_idx:02}-{seq:02}");
+                    engine.put_async(key.as_bytes(), val.as_bytes()).await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            }));
+        }
+        for task in tasks {
+            task.await
+                .map_err(|e| anyhow::anyhow!("adaptive H4 async task panicked: {e}"))??;
+        }
+        let (high_placement_hits, high_coalesce_hits) = engine
+            .inner
+            .state
+            .load()
+            .memtable
+            .v8_adaptive_h4_hit_counts_for_test()
+            .expect("multi-lane V8 WAL must expose adaptive H4 hit counts");
+        assert!(
+            high_placement_hits > 0,
+            "64 concurrent async writers across 4 lanes must trigger adaptive placement hold"
+        );
+        assert!(
+            high_coalesce_hits > 0,
+            "64 concurrent async writers across 4 lanes must trigger adaptive worker coalescing"
+        );
 
         engine.put_async(b"ah4-async-k1", b"ah4-async-v1").await?;
         engine.put(b"ah4-del-k", b"gone")?;
@@ -58430,10 +58476,10 @@ mod tests {
             let val = format!("ah4-stagger-v{idx}");
             assert_eq!(reopened.get(key.as_bytes())?, Some(Bytes::from(val)));
         }
-        for writer_idx in 0..8_usize {
-            for seq in 0..64_usize {
-                let key = format!("ah4-w{writer_idx}-k{seq:03}");
-                let val = format!("ah4-v{writer_idx}-{seq:03}");
+        for task_idx in 0..BURST_TASKS {
+            for seq in 0..PUTS_PER_TASK {
+                let key = format!("ah4-w{task_idx:02}-k{seq:02}");
+                let val = format!("ah4-v{task_idx:02}-{seq:02}");
                 assert_eq!(reopened.get(key.as_bytes())?, Some(Bytes::from(val)));
             }
         }
