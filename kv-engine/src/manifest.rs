@@ -1154,6 +1154,118 @@ mod v8_compatibility_guard_tests {
         );
     }
 
+    #[test]
+    fn multi_lane_seal_records_require_multi_lane_compatibility_guard() {
+        use std::collections::BTreeMap;
+
+        use crate::pitr::manifest::{
+            ActiveBoundary, ImmutableBoundary, MultiLaneSealStartEntry,
+            MultiLaneSegmentSealedEntry, PersistedChainAnchor, PitrManifestRecord, PitrWalFormat,
+        };
+
+        let make_boundary = |lane_id: u8, segment_id: u64| ActiveBoundary {
+            timeline_id: [2; 16],
+            archive_epoch_id: [3; 16],
+            segment_id,
+            incarnation: [10 + lane_id; 16],
+            wal_format: PitrWalFormat::V8,
+            wal_header_flags: crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE,
+            lane_id,
+            lane_count: 2,
+            ticket_end: 0,
+            durable_end: 4096,
+            last_commit_ts: 0,
+            prefix_digest: [20 + lane_id; 32],
+        };
+        let make_records = || {
+            let seal_started = ManifestRecord::Pitr(PitrManifestRecord::MultiLaneSealStarted {
+                lanes: BTreeMap::from([
+                    (
+                        0,
+                        MultiLaneSealStartEntry {
+                            segment_id: 1,
+                            successor_segment_id: 3,
+                            immutable_boundary: ImmutableBoundary {
+                                active: make_boundary(0, 1),
+                                sealed_end: 8192,
+                                terminal_frontier_digest: [30; 32],
+                                wal_digest: [31; 32],
+                            },
+                        },
+                    ),
+                    (
+                        1,
+                        MultiLaneSealStartEntry {
+                            segment_id: 2,
+                            successor_segment_id: 4,
+                            immutable_boundary: ImmutableBoundary {
+                                active: make_boundary(1, 2),
+                                sealed_end: 8192,
+                                terminal_frontier_digest: [32; 32],
+                                wal_digest: [33; 32],
+                            },
+                        },
+                    ),
+                ]),
+            });
+            let segment_sealed = ManifestRecord::Pitr(PitrManifestRecord::MultiLaneSegmentSealed {
+                lanes: BTreeMap::from([
+                    (
+                        0,
+                        MultiLaneSegmentSealedEntry {
+                            segment_id: 1,
+                            segment_anchor: PersistedChainAnchor::Segment {
+                                segment_id: 1,
+                                wal_digest: [31; 32],
+                                seal_digest: [41; 32],
+                            },
+                            successor_active_boundary: make_boundary(0, 3),
+                        },
+                    ),
+                    (
+                        1,
+                        MultiLaneSegmentSealedEntry {
+                            segment_id: 2,
+                            segment_anchor: PersistedChainAnchor::Segment {
+                                segment_id: 2,
+                                wal_digest: [33; 32],
+                                seal_digest: [42; 32],
+                            },
+                            successor_active_boundary: make_boundary(1, 4),
+                        },
+                    ),
+                ]),
+                last_recorded_at: None,
+                last_commit_anchor: None,
+            });
+            [seal_started, segment_sealed]
+        };
+
+        let [seal_started, segment_sealed] = make_records();
+        assert!(seal_started.requires_multi_lane_guard());
+        assert!(segment_sealed.requires_multi_lane_guard());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("MANIFEST");
+        let manifest = Manifest::create(&path).unwrap();
+        for record in make_records() {
+            let err = manifest
+                .add_record_when_init(record)
+                .expect_err("unguarded multi-lane seal record must be rejected");
+            assert!(
+                err.to_string()
+                    .contains("require a durable MultiLaneCompatibilityGuard")
+            );
+        }
+
+        manifest
+            .publish_multi_lane_compatibility_guard(multi_lane_snapshot(1))
+            .unwrap();
+        let [seal_started, segment_sealed] = make_records();
+        manifest.add_record_when_init(seal_started).unwrap();
+        manifest.add_record_when_init(segment_sealed).unwrap();
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn multi_lane_guard_upgrade_from_v8_guard_crashes_recover_at_each_boundary() {
@@ -1632,7 +1744,9 @@ impl ManifestRecord {
             Self::Pitr(
                 PitrManifestRecord::EnableIntentMultiLane { .. }
                 | PitrManifestRecord::EnableCompleteMultiLane { .. }
-                | PitrManifestRecord::LaneActiveBoundaryAdvanced { .. },
+                | PitrManifestRecord::LaneActiveBoundaryAdvanced { .. }
+                | PitrManifestRecord::MultiLaneSealStarted { .. }
+                | PitrManifestRecord::MultiLaneSegmentSealed { .. },
             ) => true,
             _ => false,
         }
