@@ -1,0 +1,544 @@
+diff --git a/kv-engine/src/bin/write-perf.rs b/kv-engine/src/bin/write-perf.rs
+index bdd25df7aa837fd9edfca489fef2abc687193a6a..5287d03c9e7aded9967efb8f8f789f229079458b 100644
+--- a/kv-engine/src/bin/write-perf.rs
++++ b/kv-engine/src/bin/write-perf.rs
+@@ -799,10 +799,16 @@ mod cli_args {
+         /// lanes).
+         #[arg(long, requires = "pitr")]
+         pub(super) pitr_max_unarchived_bytes: Option<u64>,
++        /// Comma-separated per-lane directories for multi-lane V8 WAL placement.
++        #[arg(long, value_delimiter = ',', requires = "pitr")]
++        pub(super) wal_v8_lane_dirs: Vec<PathBuf>,
+         /// Run `wal_async_point` in fixed-window timed steady-state mode using `--warmup-secs` and
+         /// `--measurement-secs`, separating in-window ops from post-deadline drain.
+         #[arg(long)]
+         pub(super) timed_steady: bool,
++        /// Comma-separated dynamic `clients:duration_ms` phase schedule for `wal_async_point`.
++        #[arg(long)]
++        pub(super) wal_async_phases: Option<String>,
+         #[arg(long)]
+         pub(super) clients: Option<usize>,
+         #[arg(long)]
+@@ -901,7 +907,9 @@ struct HarnessConfig {
+     pitr_format: Option<PitrFormatArg>,
+     pitr_max_segment_bytes: Option<u64>,
+     pitr_max_unarchived_bytes: Option<u64>,
++    wal_v8_lane_dirs: Vec<PathBuf>,
+     timed_steady: bool,
++    wal_async_phases: Option<String>,
+     clients: usize,
+     warmup_secs: u64,
+     measurement_secs: u64,
+@@ -1038,7 +1046,9 @@ impl HarnessConfig {
+             pitr_format: args.pitr_format,
+             pitr_max_segment_bytes: args.pitr_max_segment_bytes,
+             pitr_max_unarchived_bytes: args.pitr_max_unarchived_bytes,
++            wal_v8_lane_dirs: args.wal_v8_lane_dirs,
+             timed_steady: args.timed_steady,
++            wal_async_phases: args.wal_async_phases,
+             clients: args.clients.unwrap_or(clients),
+             warmup_secs: args.warmup_secs.unwrap_or(warmup_secs),
+             measurement_secs: args.measurement_secs.unwrap_or(measurement_secs),
+@@ -1130,6 +1140,7 @@ impl HarnessConfig {
+             block_cache_capacity: self.cache_capacity,
+             enable_cache_backfill: true,
+             prefix_bloom: PrefixBloomOptions::default(),
++            wal_v8_lane_dirs: self.wal_v8_lane_dirs.clone(),
+             ..Default::default()
+         }
+     }
+@@ -1703,6 +1714,124 @@ struct MeasurementResult {
+     rotation_flush_stall: Option<RotationFlushStallRecord>,
+     #[serde(skip_serializing_if = "Option::is_none")]
+     wal_pipeline_includes_drain: Option<bool>,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    dynamic_phases: Option<Vec<DynamicPhaseRecord>>,
++}
++
++#[cfg(feature = "bench")]
++#[derive(Clone, Default, Serialize)]
++struct DynamicPhaseGateDelta {
++    hold_starts: u64,
++    hold_polls: u64,
++    hold_starts_without_more_admitted: u64,
++    hold_wait_ns: u64,
++    release_threshold_met: u64,
++    release_deadline_expired: u64,
++    release_inflight_dropped: u64,
++    release_outer_blocked: u64,
++    reject_inflight_below_min: u64,
++    reject_ready_met: u64,
++    reject_outer_blocked: u64,
++    hysteresis_enter_high: u64,
++    hysteresis_exit_high: u64,
++    hysteresis_exit_armed: u64,
++    hysteresis_exit_cancelled: u64,
++}
++
++#[cfg(feature = "bench")]
++impl DynamicPhaseGateDelta {
++    fn between(
++        before: kv_engine::wal::WalV8PlacementGateDiagnostics,
++        after: kv_engine::wal::WalV8PlacementGateDiagnostics,
++    ) -> Self {
++        Self {
++            hold_starts: after.hold_starts.saturating_sub(before.hold_starts),
++            hold_polls: after.hold_polls.saturating_sub(before.hold_polls),
++            hold_starts_without_more_admitted: after
++                .hold_starts_without_more_admitted
++                .saturating_sub(before.hold_starts_without_more_admitted),
++            hold_wait_ns: after.hold_wait_ns.saturating_sub(before.hold_wait_ns),
++            release_threshold_met: after
++                .release_threshold_met
++                .saturating_sub(before.release_threshold_met),
++            release_deadline_expired: after
++                .release_deadline_expired
++                .saturating_sub(before.release_deadline_expired),
++            release_inflight_dropped: after
++                .release_inflight_dropped
++                .saturating_sub(before.release_inflight_dropped),
++            release_outer_blocked: after
++                .release_outer_blocked
++                .saturating_sub(before.release_outer_blocked),
++            reject_inflight_below_min: after
++                .reject_inflight_below_min
++                .saturating_sub(before.reject_inflight_below_min),
++            reject_ready_met: after
++                .reject_ready_met
++                .saturating_sub(before.reject_ready_met),
++            reject_outer_blocked: after
++                .reject_outer_blocked
++                .saturating_sub(before.reject_outer_blocked),
++            hysteresis_enter_high: after
++                .hysteresis_enter_high
++                .saturating_sub(before.hysteresis_enter_high),
++            hysteresis_exit_high: after
++                .hysteresis_exit_high
++                .saturating_sub(before.hysteresis_exit_high),
++            hysteresis_exit_armed: after
++                .hysteresis_exit_armed
++                .saturating_sub(before.hysteresis_exit_armed),
++            hysteresis_exit_cancelled: after
++                .hysteresis_exit_cancelled
++                .saturating_sub(before.hysteresis_exit_cancelled),
++        }
++    }
++}
++
++#[derive(Clone, Serialize)]
++struct DynamicPhaseRecord {
++    phase_index: usize,
++    clients: usize,
++    duration_ms: u64,
++    elapsed_ms: f64,
++    ops: u64,
++    ops_total: u64,
++    ops_per_sec: f64,
++    p50_ms: Option<f64>,
++    p99_ms: Option<f64>,
++    p999_ms: Option<f64>,
++    first_16_count: usize,
++    first_16_p50_ms: Option<f64>,
++    first_16_p99_ms: Option<f64>,
++    first_16_max_ms: Option<f64>,
++    first_64_count: usize,
++    first_64_p50_ms: Option<f64>,
++    first_64_p99_ms: Option<f64>,
++    first_64_max_ms: Option<f64>,
++    #[cfg(feature = "bench")]
++    #[serde(skip_serializing_if = "Option::is_none")]
++    gate_delta: Option<DynamicPhaseGateDelta>,
++}
++
++fn parse_wal_async_phases(spec: &str) -> Result<Vec<(usize, u64)>> {
++    let mut phases = Vec::new();
++    for raw in spec.split(',') {
++        let part = raw.trim();
++        let (clients_str, dur_str) = part
++            .split_once(':')
++            .ok_or_else(|| anyhow::anyhow!("invalid --wal-async-phases entry {part:?}"))?;
++        let clients = clients_str
++            .parse::<usize>()
++            .with_context(|| format!("invalid clients count in {part:?}"))?;
++        let duration_ms = dur_str
++            .parse::<u64>()
++            .with_context(|| format!("invalid duration_ms in {part:?}"))?;
++        anyhow::ensure!(clients > 0, "--wal-async-phases clients must be > 0");
++        anyhow::ensure!(duration_ms > 0, "--wal-async-phases duration_ms must be > 0");
++        phases.push((clients, duration_ms));
++    }
++    anyhow::ensure!(!phases.is_empty(), "--wal-async-phases must not be empty");
++    Ok(phases)
+ }
+ 
+ #[derive(Clone, Serialize)]
+@@ -7954,6 +8083,17 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+         .enable_all()
+         .build()?;
+ 
++    let parsed_phases = cfg
++        .wal_async_phases
++        .as_deref()
++        .map(parse_wal_async_phases)
++        .transpose()?;
++    anyhow::ensure!(
++        !(cfg.timed_steady && parsed_phases.is_some()),
++        "--wal-async-phases cannot be combined with --timed-steady"
++    );
++    let mut dynamic_phases_out: Option<Vec<DynamicPhaseRecord>> = None;
++
+     let mut baseline = collect_counters(&engine)?;
+     let mut cpu_start = process_cpu_times();
+     let per_task = num_keys / concurrency;
+@@ -7977,7 +8117,342 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+         wal_pipeline,
+         wal_pipeline_includes_drain,
+         wal_v8_digest,
+-    ) = if cfg.timed_steady {
++    ) = if let Some(phases) = parsed_phases {
++        const DYNAMIC_OP_RETRY_TIMEOUT: Duration = Duration::from_secs(30);
++        const DYNAMIC_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
++        #[derive(Default)]
++        struct DynamicTaskPhaseResult {
++            ops_in_phase: u64,
++            ops_in_run: u64,
++            ops_total: u64,
++            barrier_retries: u64,
++            barrier_wait_ns: u64,
++            rot_retries: u64,
++            rot_wait_ns: u64,
++            samples: Vec<u64>,
++            first_16: Vec<u64>,
++            first_64: Vec<u64>,
++        }
++        let phase_count = phases.len();
++        let max_clients = phases.iter().map(|&(c, _)| c).max().unwrap_or(1);
++        let started_in_phase: Arc<Vec<AtomicU64>> = Arc::new(
++            (0..phase_count)
++                .map(|_| AtomicU64::new(0))
++                .collect(),
++        );
++        let (phase_tx, phase_rx) = tokio::sync::watch::channel((usize::MAX, 0_usize));
++        let (
++            total_elapsed,
++            drain_elapsed,
++            phase_records,
++            all_samples,
++            ops_in_run_sum,
++            ops_total_sum,
++            barrier_retries_sum,
++            barrier_wait_ns_sum,
++            rot_retries_sum,
++            rot_wait_ns_sum,
++            cpu_window_end,
++            counters_end,
++            rfs_snap,
++            wp_snap,
++            digest_snap,
++        ) = runtime.block_on(async {
++            let mut tasks = tokio::task::JoinSet::new();
++            for t in 0..max_clients {
++                let eng = Arc::clone(&engine);
++                let val = value.clone();
++                let mut rx = phase_rx.clone();
++                let started_counters = Arc::clone(&started_in_phase);
++                let sample_every = cfg.latency_sample_every;
++                let retry_pitr_barrier = cfg.pitr;
++                tasks.spawn(async move {
++                    let mut per_phase: Vec<DynamicTaskPhaseResult> = (0..phase_count)
++                        .map(|_| DynamicTaskPhaseResult::default())
++                        .collect();
++                    let mut local_seq: u64 = 0;
++                    loop {
++                        let (p_idx, active_clients) = *rx.borrow_and_update();
++                        if p_idx == phase_count {
++                            break;
++                        }
++                        if p_idx == usize::MAX || t >= active_clients {
++                            if rx.changed().await.is_err() {
++                                break;
++                            }
++                            continue;
++                        }
++                        let phase_seq = started_counters[p_idx].fetch_add(1, Ordering::Relaxed);
++                        let key_id = (t as u64)
++                            .wrapping_mul(1_000_000_000)
++                            .wrapping_add(local_seq);
++                        local_seq += 1;
++                        let key = format!("d_{p_idx}_{key_id:019}");
++                        let want_head = phase_seq < 64;
++                        let want_sample = sample_every
++                            .is_some_and(|every| phase_seq.is_multiple_of(every as u64));
++                        let op_start = (want_head || want_sample).then(Instant::now);
++                        let retry_deadline = Instant::now() + DYNAMIC_OP_RETRY_TIMEOUT;
++                        loop {
++                            match eng.put_async(key.as_bytes(), &val).await {
++                                Ok(()) => break,
++                                Err(error)
++                                    if retry_pitr_barrier
++                                        && is_pitr_admission_barrier_error(&error) =>
++                                {
++                                    ensure!(
++                                        Instant::now() < retry_deadline,
++                                        "wal_async_phases put_async exceeded {}s PITR barrier retry timeout",
++                                        DYNAMIC_OP_RETRY_TIMEOUT.as_secs()
++                                    );
++                                    let wait_t0 = Instant::now();
++                                    tokio::time::sleep(Duration::from_millis(1)).await;
++                                    per_phase[p_idx].barrier_retries += 1;
++                                    per_phase[p_idx].barrier_wait_ns +=
++                                        wait_t0.elapsed().as_nanos() as u64;
++                                }
++                                Err(error)
++                                    if retry_pitr_barrier
++                                        && is_wal_rotation_required_error(&error) =>
++                                {
++                                    ensure!(
++                                        Instant::now() < retry_deadline,
++                                        "wal_async_phases put_async exceeded {}s WAL rotation retry timeout",
++                                        DYNAMIC_OP_RETRY_TIMEOUT.as_secs()
++                                    );
++                                    let wait_t0 = Instant::now();
++                                    tokio::time::sleep(Duration::from_millis(1)).await;
++                                    per_phase[p_idx].rot_retries += 1;
++                                    per_phase[p_idx].rot_wait_ns +=
++                                        wait_t0.elapsed().as_nanos() as u64;
++                                }
++                                Err(error) => return Err(error),
++                            }
++                        }
++                        let elapsed_ns = op_start.map(|s| s.elapsed().as_nanos() as u64);
++                        let finished_phase = rx.borrow().0;
++                        let slot = &mut per_phase[p_idx];
++                        slot.ops_total += 1;
++                        if finished_phase == p_idx {
++                            slot.ops_in_phase += 1;
++                        }
++                        if finished_phase < phase_count {
++                            slot.ops_in_run += 1;
++                        }
++                        if let Some(ns) = elapsed_ns {
++                            if want_sample {
++                                slot.samples.push(ns);
++                            }
++                            if phase_seq < 64 {
++                                slot.first_64.push(ns);
++                                if phase_seq < 16 {
++                                    slot.first_16.push(ns);
++                                }
++                            }
++                        }
++                    }
++                    Ok::<_, anyhow::Error>(per_phase)
++                });
++            }
++            tokio::task::yield_now().await;
++            #[cfg(feature = "bench")]
++            let wal_io_start = {
++                engine.reset_write_profile_measurements();
++                engine
++                    .benchmark_wal_io_diagnostics()
++                    .map(WalIoDiagnosticsRecord::from)
++            };
++            baseline = collect_counters(&engine)?;
++            cpu_start = process_cpu_times();
++
++            let run_start = Instant::now();
++            #[cfg(feature = "bench")]
++            engine.reset_rotation_flush_stall_profile_at(run_start);
++            let mut phase_elapsed = Vec::with_capacity(phase_count);
++            #[cfg(feature = "bench")]
++            let mut phase_gates: Vec<Option<DynamicPhaseGateDelta>> =
++                Vec::with_capacity(phase_count);
++            for (p_idx, &(active_clients, dur_ms)) in phases.iter().enumerate() {
++                #[cfg(feature = "bench")]
++                let gate_before = engine.benchmark_wal_placement_gate_diagnostics();
++                let t0 = Instant::now();
++                let _ = phase_tx.send((p_idx, active_clients));
++                tokio::time::sleep(Duration::from_millis(dur_ms)).await;
++                let elapsed = t0.elapsed();
++                #[cfg(feature = "bench")]
++                let gate_after = engine.benchmark_wal_placement_gate_diagnostics();
++                phase_elapsed.push(elapsed);
++                #[cfg(feature = "bench")]
++                phase_gates.push(
++                    gate_before
++                        .zip(gate_after)
++                        .map(|(b, a)| DynamicPhaseGateDelta::between(b, a)),
++                );
++            }
++            let _ = phase_tx.send((phase_count, 0));
++            let run_end = Instant::now();
++            let total_elapsed = run_end.duration_since(run_start);
++            #[cfg(feature = "bench")]
++            engine.freeze_rotation_flush_stall_window_at(run_end);
++            let cpu_window_end = process_cpu_times();
++            let counters_end = collect_counters(&engine)?;
++
++            let mut agg: Vec<DynamicTaskPhaseResult> = (0..phase_count)
++                .map(|_| DynamicTaskPhaseResult::default())
++                .collect();
++            tokio::time::timeout(DYNAMIC_DRAIN_TIMEOUT, async {
++                while let Some(joined) = tasks.join_next().await {
++                    let parts = joined.context("dynamic async writer task panicked")??;
++                    for (dst, src) in agg.iter_mut().zip(parts) {
++                        dst.ops_in_phase += src.ops_in_phase;
++                        dst.ops_in_run += src.ops_in_run;
++                        dst.ops_total += src.ops_total;
++                        dst.barrier_retries += src.barrier_retries;
++                        dst.barrier_wait_ns += src.barrier_wait_ns;
++                        dst.rot_retries += src.rot_retries;
++                        dst.rot_wait_ns += src.rot_wait_ns;
++                        dst.samples.extend(src.samples);
++                        dst.first_16.extend(src.first_16);
++                        dst.first_64.extend(src.first_64);
++                    }
++                }
++                Ok::<_, anyhow::Error>(())
++            })
++            .await
++            .context("wal_async_phases post-deadline drain timed out")??;
++            let drain_elapsed = run_end.elapsed();
++
++            let mut all_samples = Vec::new();
++            let mut ops_in_run_sum = 0_u64;
++            let mut ops_total_sum = 0_u64;
++            let mut barrier_retries_sum = 0_u64;
++            let mut barrier_wait_ns_sum = 0_u64;
++            let mut rot_retries_sum = 0_u64;
++            let mut rot_wait_ns_sum = 0_u64;
++            let mut phase_records = Vec::with_capacity(phase_count);
++            for (p_idx, (&(clients, duration_ms), part)) in
++                phases.iter().zip(agg.into_iter()).enumerate()
++            {
++                let el = phase_elapsed[p_idx];
++                let full = latency_record(
++                    cfg.latency_sample_every.unwrap_or(1),
++                    part.ops_total,
++                    &part.samples,
++                );
++                let head16 = latency_record(1, part.first_16.len() as u64, &part.first_16);
++                let head64 = latency_record(1, part.first_64.len() as u64, &part.first_64);
++                ops_in_run_sum += part.ops_in_run;
++                ops_total_sum += part.ops_total;
++                barrier_retries_sum += part.barrier_retries;
++                barrier_wait_ns_sum += part.barrier_wait_ns;
++                rot_retries_sum += part.rot_retries;
++                rot_wait_ns_sum += part.rot_wait_ns;
++                all_samples.extend(part.samples);
++                phase_records.push(DynamicPhaseRecord {
++                    phase_index: p_idx,
++                    clients,
++                    duration_ms,
++                    elapsed_ms: ms(el),
++                    ops: part.ops_in_phase,
++                    ops_total: part.ops_total,
++                    ops_per_sec: rate(part.ops_in_phase, el),
++                    p50_ms: full.p50_ms,
++                    p99_ms: full.p99_ms,
++                    p999_ms: full.p999_ms,
++                    first_16_count: part.first_16.len(),
++                    first_16_p50_ms: head16.p50_ms,
++                    first_16_p99_ms: head16.p99_ms,
++                    first_16_max_ms: head16.max_ms,
++                    first_64_count: part.first_64.len(),
++                    first_64_p50_ms: head64.p50_ms,
++                    first_64_p99_ms: head64.p99_ms,
++                    first_64_max_ms: head64.max_ms,
++                    #[cfg(feature = "bench")]
++                    gate_delta: phase_gates[p_idx].clone(),
++                });
++            }
++
++            #[cfg(feature = "bench")]
++            let rfs_snap = Some(RotationFlushStallRecord::from(
++                engine.rotation_flush_stall_snapshot(),
++            ));
++            #[cfg(not(feature = "bench"))]
++            let rfs_snap: Option<RotationFlushStallRecord> = None;
++            #[cfg(feature = "bench")]
++            let wp_snap = {
++                let mut wp = wal_pipeline_record(
++                    &engine,
++                    cfg.profile || cfg.wal_sync_diagnostics,
++                    cfg.wal_hol_diagnostics,
++                    cfg.wal_completion_timeline,
++                    cfg.wal_durability_cycle_trace,
++                    wal_run_info,
++                    wal_io_start,
++                    cfg.wal_cpu_attribution_sample_every,
++                )?;
++                if let Some(pipeline) = wp.as_mut() {
++                    let blocking = engine.benchmark_blocking_executor_stats();
++                    let avg_active_on_acquire = if blocking.acquisitions > 0 {
++                        blocking.active_sum as f64 / blocking.acquisitions as f64
++                    } else {
++                        0.0
++                    };
++                    pipeline.blocking_executor = Some(BlockingExecutorRecord {
++                        max_blocking: blocking.max_blocking,
++                        peak_active: blocking.peak_active,
++                        acquisitions: blocking.acquisitions,
++                        avg_active_on_acquire,
++                    });
++                }
++                wp
++            };
++            #[cfg(not(feature = "bench"))]
++            let wp_snap: Option<WalPipelineRecord> = None;
++            #[cfg(feature = "bench")]
++            let digest_snap = wal_v8_digest_record(&engine, wal_run_info);
++            #[cfg(not(feature = "bench"))]
++            let digest_snap: Option<WalV8DigestRecord> = None;
++            Ok::<_, anyhow::Error>((
++                total_elapsed,
++                drain_elapsed,
++                phase_records,
++                all_samples,
++                ops_in_run_sum,
++                ops_total_sum,
++                barrier_retries_sum,
++                barrier_wait_ns_sum,
++                rot_retries_sum,
++                rot_wait_ns_sum,
++                cpu_window_end,
++                counters_end,
++                rfs_snap,
++                wp_snap,
++                digest_snap,
++            ))
++        })?;
++        dynamic_phases_out = Some(phase_records);
++        let ops_in_drain = ops_total_sum.saturating_sub(ops_in_run_sum);
++        (
++            total_elapsed,
++            ops_in_run_sum,
++            ops_total_sum,
++            Some(ms(total_elapsed)),
++            Some(ms(drain_elapsed)),
++            Some(ops_total_sum),
++            Some(ops_in_drain),
++            Some(barrier_retries_sum),
++            Some(barrier_wait_ns_sum as f64 / 1e6),
++            Some(rot_retries_sum),
++            Some(rot_wait_ns_sum as f64 / 1e6),
++            all_samples,
++            cpu_window_end,
++            counters_end,
++            rfs_snap,
++            wp_snap,
++            Some(true),
++            digest_snap,
++        )
++    } else if cfg.timed_steady {
+         use std::sync::atomic::AtomicU8;
+         const TIMED_OP_RETRY_TIMEOUT: Duration = Duration::from_secs(30);
+         const TIMED_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+@@ -8386,6 +8861,7 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+             wal_rotation_retry_wait_ms,
+             rotation_flush_stall,
+             wal_pipeline_includes_drain,
++            dynamic_phases: dynamic_phases_out,
+             ..MeasurementResult::default()
+         },
+         counters,
