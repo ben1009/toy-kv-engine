@@ -63751,6 +63751,7 @@ mod tests {
                 },
                 runtime: crate::pitr::api::PitrRuntimeOptions::default(),
             })?;
+            suspend_pitr_maintenance_for_test(&engine);
             for i in 0..8_u32 {
                 engine.put(format!("rec-{i:04}").as_bytes(), b"val")?;
             }
