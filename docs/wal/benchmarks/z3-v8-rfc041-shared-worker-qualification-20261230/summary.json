@@ -1,0 +1,8 @@
+{
+  "complete": true,
+  "planned_runs": 62,
+  "completed_runs": 62,
+  "base_sha": "c5b4c90495e38f27280939c426017cef944e4688",
+  "source_patch_sha256": "5f9a260bc6ed08ef772e82e3abb42b0e9f9f00c01eb26faf9ce4a46c0fd75f7a",
+  "finished_at_utc": "2026-12-30T00:16:13.821084+00:00"
+}
