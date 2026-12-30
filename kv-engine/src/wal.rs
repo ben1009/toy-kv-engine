@@ -2802,6 +2802,9 @@ impl Wal {
 
     #[cfg(test)]
     pub(crate) fn parallel_runtime_is_closed(&self) -> Option<bool> {
+        if let Some(multi) = &self.v8_multi_lane {
+            return Some(multi.all_lanes_closed());
+        }
         self.parallel_runtime
             .as_ref()
             .map(parallel_runtime::ParallelWalRuntime::is_closed)

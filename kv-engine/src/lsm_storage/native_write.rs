@@ -601,18 +601,54 @@ impl LsmStorageInner {
         let mut admission = NativeAdmission::new(admission);
         let mvcc = self.mvcc.as_ref().context("native writes require MVCC")?;
         if !v8_async_point_blocking_mode_enabled() {
-            let snapshot_memtable = self.state.load().memtable.clone();
-            if snapshot_memtable.is_v8_multi_lane() {
-                let _lease = self.active_memtable_lock.read_async().await;
+            let mut retries = 0;
+            loop {
+                let snapshot_memtable = self.state.load().memtable.clone();
+                if !snapshot_memtable.is_v8_multi_lane() {
+                    break;
+                }
+                let lease = self.active_memtable_lock.read_async().await;
                 let memtable = self.state.load().memtable.clone();
-                if memtable.is_v8_multi_lane() {
-                    return mvcc
-                        .write_v8_multi_lane_point_async(&key, prefixed, &memtable)
-                        .await
-                        .map(|_| ())
-                        .map_err(Self::map_multi_lane_capacity_error);
+                if !memtable.is_v8_multi_lane() {
+                    drop(lease);
+                    break;
+                }
+                match mvcc
+                    .write_v8_multi_lane_point_async(&key, prefixed.clone(), &memtable)
+                    .await
+                {
+                    Ok(_) => return Ok(()),
+                    Err(error) => {
+                        drop(lease);
+                        let needs_rotation = crate::wal::Wal::v7_capacity_failure(&error)
+                            == Some(crate::wal::WalV7CapacityFailure::SegmentRotation)
+                            || crate::wal::Wal::is_retryable_full_error(&error);
+                        if !needs_rotation {
+                            match self
+                                .wait_for_active_multi_lane_rotation_async(
+                                    error,
+                                    &memtable,
+                                    &mut retries,
+                                )
+                                .await
+                            {
+                                super::MultiLaneBarrierWait::Retry => continue,
+                                super::MultiLaneBarrierWait::Propagate(error) => return Err(error),
+                            }
+                        }
+                        retries = self
+                            .wait_or_run_v8_rotation_singleflight_async(
+                                error,
+                                memtable,
+                                retries,
+                                true,
+                                admission.share(),
+                            )
+                            .await?;
+                    }
                 }
             }
+            let snapshot_memtable = self.state.load().memtable.clone();
             if snapshot_memtable.uses_v8_wal()
                 && snapshot_memtable.uses_parallel_wal()
                 && snapshot_memtable.supports_v8_native_async_point_put()

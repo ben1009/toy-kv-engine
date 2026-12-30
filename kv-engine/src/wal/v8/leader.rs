@@ -24250,6 +24250,10 @@ impl WalV8ParallelWriter {
         self.header
     }
 
+    pub(crate) fn reservation_owner(&self) -> Option<&Arc<WalV8ReservationOwner>> {
+        self.reservation_owner.as_ref()
+    }
+
     pub(crate) fn available_credit_tickets(&self) -> usize {
         self.coordinator.available_credit_tickets()
     }
