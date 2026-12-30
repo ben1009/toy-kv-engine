@@ -172,6 +172,8 @@ pub struct WalV8PlacementGateDiagnostics {
     pub reject_outer_blocked: u64,
     pub hysteresis_enter_high: u64,
     pub hysteresis_exit_high: u64,
+    pub hysteresis_exit_armed: u64,
+    pub hysteresis_exit_cancelled: u64,
 }
 
 #[cfg(feature = "bench")]
@@ -208,6 +210,12 @@ impl WalV8PlacementGateDiagnostics {
         self.hysteresis_exit_high = self
             .hysteresis_exit_high
             .saturating_add(other.hysteresis_exit_high);
+        self.hysteresis_exit_armed = self
+            .hysteresis_exit_armed
+            .saturating_add(other.hysteresis_exit_armed);
+        self.hysteresis_exit_cancelled = self
+            .hysteresis_exit_cancelled
+            .saturating_add(other.hysteresis_exit_cancelled);
     }
 }
 
