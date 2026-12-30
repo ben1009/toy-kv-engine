@@ -1,0 +1,16 @@
+{
+  "platform": "Linux-7.0.0-1022-gcp-x86_64-with-glibc2.39",
+  "kernel": "7.0.0-1022-gcp",
+  "cpu_count": 16,
+  "ssd0": {
+    "source": "/dev/nvme0n1",
+    "device": "nvme0n1",
+    "st_dev": 66310
+  },
+  "ssd1": {
+    "source": "/dev/nvme1n1",
+    "device": "nvme1n1",
+    "st_dev": 66309
+  },
+  "started_at_utc": "2026-12-30T02:16:11.542388+00:00"
+}

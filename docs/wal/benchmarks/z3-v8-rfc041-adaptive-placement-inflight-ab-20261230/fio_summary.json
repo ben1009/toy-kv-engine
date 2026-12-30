@@ -1,0 +1,20 @@
+{
+  "ssd0": {
+    "label": "ssd0",
+    "write_mib_s": 62.67,
+    "write_iops": 4010.6,
+    "write_clat_mean_us": 339.86,
+    "write_clat_p99_us": 921.6,
+    "fdatasync_mean_us": 656.44,
+    "fdatasync_p99_us": 995.33
+  },
+  "ssd1": {
+    "label": "ssd1",
+    "write_mib_s": 183.69,
+    "write_iops": 11756.2,
+    "write_clat_mean_us": 97.99,
+    "write_clat_p99_us": 350.21,
+    "fdatasync_mean_us": 241.11,
+    "fdatasync_p99_us": 432.13
+  }
+}

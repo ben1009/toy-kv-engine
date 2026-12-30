@@ -1,0 +1,12 @@
+{
+  "complete": true,
+  "planned_runs": 92,
+  "completed_runs": 92,
+  "formal_runs": 80,
+  "diagnostic_runs": 12,
+  "old_sha": "316ffbb70703e9d488b302640cdfc8bcf90a48bd",
+  "new_sha": "026a8d940a9fe9959b74a8ed540605e153ed7dd9",
+  "old_source_patch_sha256": "5f9a260bc6ed08ef772e82e3abb42b0e9f9f00c01eb26faf9ce4a46c0fd75f7a",
+  "new_source_patch_sha256": "722c630daef2580bc45e192d37642efd97871ec64b776dd6471dd130b4702cd1",
+  "finished_at_utc": "2026-12-30T02:22:39.590452+00:00"
+}
