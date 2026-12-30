@@ -1312,6 +1312,9 @@ pub(crate) enum PitrManifestRecord {
     SegmentReclaimed {
         segment_id: u64,
     },
+    MultiLaneSegmentsReclaimed {
+        segment_ids: Vec<u64>,
+    },
     SegmentAbandoned {
         segment_id: u64,
     },
@@ -2059,6 +2062,9 @@ fn replay_pitr_records_inner(
                     "segment reclaimed before reclaimable"
                 );
             }
+            PitrManifestRecord::MultiLaneSegmentsReclaimed { segment_ids } => {
+                apply_multi_lane_segments_reclaimed(&mut state, segment_ids)?;
+            }
             PitrManifestRecord::SegmentAbandoned { segment_id } => {
                 ensure!(
                     state.mode == PitrMode::ReconciliationRequired,
@@ -2330,6 +2336,7 @@ pub(crate) fn decode_pitr_record(bytes: &[u8]) -> Result<PitrManifestRecord> {
                     | PitrManifestRecord::LaneActiveBoundaryAdvanced { .. }
                     | PitrManifestRecord::MultiLaneSealStarted { .. }
                     | PitrManifestRecord::MultiLaneSegmentSealed { .. }
+                    | PitrManifestRecord::MultiLaneSegmentsReclaimed { .. }
             ),
             "pre-v11 PITR manifest record cannot carry multi-lane variants"
         );
@@ -2797,6 +2804,57 @@ fn apply_multi_lane_segment_sealed(
     state.active_segment_id = Some(lane0.successor_active_boundary.segment_id);
     state.active_boundary = Some(lane0.successor_active_boundary);
     state.predecessor_anchor = Some(lane0.segment_anchor);
+
+    Ok(())
+}
+
+fn apply_multi_lane_segments_reclaimed(state: &mut PitrState, segment_ids: Vec<u64>) -> Result<()> {
+    ensure!(
+        state.wal_lane_count >= 2,
+        "MultiLaneSegmentsReclaimed requires a multi-lane PITR state"
+    );
+    ensure!(
+        segment_ids.len() == usize::from(state.wal_lane_count),
+        "MultiLaneSegmentsReclaimed segment count ({}) does not match wal_lane_count ({})",
+        segment_ids.len(),
+        state.wal_lane_count
+    );
+    let mut seen_segments = std::collections::BTreeSet::new();
+    let mut seen_lanes = std::collections::BTreeSet::new();
+    for &seg_id in &segment_ids {
+        ensure!(
+            seen_segments.insert(seg_id),
+            "MultiLaneSegmentsReclaimed contains duplicate segment {seg_id}"
+        );
+        let obligation = state.obligations.get(&seg_id).ok_or_else(|| {
+            anyhow::anyhow!("MultiLaneSegmentsReclaimed segment {seg_id} has no obligation")
+        })?;
+        ensure!(
+            obligation.state == ObligationState::Reclaimable,
+            "MultiLaneSegmentsReclaimed segment {seg_id} is not Reclaimable"
+        );
+        ensure!(
+            seen_lanes.insert(obligation.lane_id),
+            "MultiLaneSegmentsReclaimed covers lane {} more than once",
+            obligation.lane_id
+        );
+        let has_older_predecessor = state
+            .obligations
+            .values()
+            .any(|ob| ob.lane_id == obligation.lane_id && ob.successor_segment_id == seg_id);
+        ensure!(
+            !has_older_predecessor,
+            "MultiLaneSegmentsReclaimed segment {seg_id} on lane {} is not the oldest retained obligation",
+            obligation.lane_id
+        );
+    }
+    ensure!(
+        seen_lanes.len() == usize::from(state.wal_lane_count),
+        "MultiLaneSegmentsReclaimed does not cover every lane"
+    );
+    for seg_id in segment_ids {
+        state.obligations.remove(&seg_id);
+    }
 
     Ok(())
 }
@@ -6999,5 +7057,133 @@ mod tests {
             .to_string()
             .contains("duplicate last_commit_ts")
         );
+    }
+
+    #[test]
+    fn multi_lane_segments_reclaimed_validates_all_lanes_and_rejects_partial_duplicate_or_non_oldest()
+     {
+        let enabled = enable_multi_lane_state(2);
+        let (rot1, _, _) = build_multi_lane_rotation(&enabled, &[(0, 1, 10), (1, 1, 12)], 10, 1);
+        let after_rot1 = replay_pitr_records(
+            std::iter::once(PitrManifestRecord::Snapshot(Box::new(enabled))).chain(rot1),
+        )
+        .unwrap();
+        let (rot2, _, _) = build_multi_lane_rotation(&after_rot1, &[(0, 1, 20), (1, 1, 22)], 20, 2);
+        let after_rot2 = replay_pitr_records(
+            std::iter::once(PitrManifestRecord::Snapshot(Box::new(after_rot1))).chain(rot2),
+        )
+        .unwrap();
+        assert_eq!(after_rot2.obligations.len(), 4);
+
+        let mut gen0_segs: Vec<u64> = Vec::new();
+        let mut gen1_segs: Vec<u64> = Vec::new();
+        for lane_id in 0..2_u8 {
+            let newest = after_rot2
+                .obligations
+                .iter()
+                .find(|(_, ob)| {
+                    ob.lane_id == lane_id
+                        && ob.successor_segment_id
+                            == after_rot2.lane_boundaries[&lane_id].segment_id
+                })
+                .map(|(&id, _)| id)
+                .unwrap();
+            let oldest = after_rot2
+                .obligations
+                .iter()
+                .find(|(_, ob)| ob.lane_id == lane_id && ob.successor_segment_id == newest)
+                .map(|(&id, _)| id)
+                .unwrap();
+            gen0_segs.push(oldest);
+            gen1_segs.push(newest);
+        }
+
+        // Non-reclaimable obligation must be rejected.
+        assert!(
+            replay_pitr_records([
+                PitrManifestRecord::Snapshot(Box::new(after_rot2.clone())),
+                PitrManifestRecord::MultiLaneSegmentsReclaimed {
+                    segment_ids: gen0_segs.clone(),
+                },
+            ])
+            .is_err()
+        );
+
+        // Mark both generations Reclaimable.
+        let mut mark_recs = vec![PitrManifestRecord::Snapshot(Box::new(after_rot2.clone()))];
+        for &seg_id in gen0_segs.iter().chain(gen1_segs.iter()) {
+            mark_recs.push(PitrManifestRecord::SegmentArchived { segment_id: seg_id });
+            mark_recs.push(PitrManifestRecord::SegmentReclaimable { segment_id: seg_id });
+        }
+        let all_reclaimable = replay_pitr_records(mark_recs).unwrap();
+
+        // Missing lane / wrong count rejected.
+        assert!(
+            replay_pitr_records([
+                PitrManifestRecord::Snapshot(Box::new(all_reclaimable.clone())),
+                PitrManifestRecord::MultiLaneSegmentsReclaimed {
+                    segment_ids: vec![gen0_segs[0]],
+                },
+            ])
+            .is_err()
+        );
+        // Duplicate segment ID rejected.
+        assert!(
+            replay_pitr_records([
+                PitrManifestRecord::Snapshot(Box::new(all_reclaimable.clone())),
+                PitrManifestRecord::MultiLaneSegmentsReclaimed {
+                    segment_ids: vec![gen0_segs[0], gen0_segs[0]],
+                },
+            ])
+            .is_err()
+        );
+        // Non-oldest generation rejected.
+        assert!(
+            replay_pitr_records([
+                PitrManifestRecord::Snapshot(Box::new(all_reclaimable.clone())),
+                PitrManifestRecord::MultiLaneSegmentsReclaimed {
+                    segment_ids: gen1_segs.clone(),
+                },
+            ])
+            .is_err()
+        );
+        // Single-lane state rejected.
+        let mut single = all_reclaimable.clone();
+        single.wal_lane_count = 1;
+        assert!(
+            replay_pitr_records([
+                PitrManifestRecord::Snapshot(Box::new(single)),
+                PitrManifestRecord::MultiLaneSegmentsReclaimed {
+                    segment_ids: gen0_segs.clone(),
+                },
+            ])
+            .is_err()
+        );
+
+        // Valid atomic reclamation removes all lanes of gen 0 and preserves gen 1.
+        let after_reclaim = replay_pitr_records([
+            PitrManifestRecord::Snapshot(Box::new(all_reclaimable)),
+            PitrManifestRecord::MultiLaneSegmentsReclaimed {
+                segment_ids: gen0_segs.clone(),
+            },
+        ])
+        .unwrap();
+        after_reclaim.validate_for_status().unwrap();
+        assert_eq!(after_reclaim.obligations.len(), 2);
+        for seg_id in &gen0_segs {
+            assert!(!after_reclaim.obligations.contains_key(seg_id));
+        }
+        for seg_id in &gen1_segs {
+            assert!(after_reclaim.obligations.contains_key(seg_id));
+        }
+        let encoded_snap = encode_pitr_snapshot(&after_reclaim).unwrap();
+        assert_eq!(decode_pitr_snapshot(&encoded_snap).unwrap(), after_reclaim);
+
+        // Pre-v11 (v10) envelope rejects MultiLaneSegmentsReclaimed.
+        let v10_payload = serde_json::to_vec(&PitrManifestRecord::MultiLaneSegmentsReclaimed {
+            segment_ids: gen0_segs,
+        })
+        .unwrap();
+        assert!(decode_pitr_record(&record_fixture(10, &v10_payload)).is_err());
     }
 }
