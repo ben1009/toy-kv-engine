@@ -2199,6 +2199,8 @@ pub(crate) struct LsmStorageInner {
     multi_lane_rotation_flight: Mutex<Option<Arc<MultiLaneRotationFlight>>>,
     #[cfg(test)]
     v8_multi_lane_rotation_count: AtomicU64,
+    #[cfg(test)]
+    v8_multi_lane_after_unlock_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     flush_pressure_requested: AtomicBool,
     flush_post_publish_snapshot_pending: AtomicBool,
     flush_wakeup_notify: Arc<tokio::sync::Notify>,
@@ -10917,6 +10919,7 @@ impl KvEngine {
                 .pitr_next_segment_id
                 .fetch_max(next_segment_id_after, Ordering::AcqRel);
             *self.inner.pitr_active_started_at.lock() = None;
+            sequencer.resume_commit_admission();
             drop(active_memtable_guard);
             drop(state_lock);
 
@@ -10938,7 +10941,13 @@ impl KvEngine {
             }
         };
 
-        sequencer.resume_commit_admission();
+        #[cfg(test)]
+        let after_unlock_hook = self.inner.v8_multi_lane_after_unlock_hook.lock().clone();
+        #[cfg(test)]
+        if let Some(hook) = after_unlock_hook {
+            hook();
+        }
+
         flight_guard.complete(Ok(()));
         drop(deferred_drops);
         Ok(true)
@@ -19380,6 +19389,8 @@ impl LsmStorageInner {
             multi_lane_rotation_flight: Mutex::new(None),
             #[cfg(test)]
             v8_multi_lane_rotation_count: AtomicU64::new(0),
+            #[cfg(test)]
+            v8_multi_lane_after_unlock_hook: Mutex::new(None),
             flush_pressure_requested: AtomicBool::new(false),
             flush_post_publish_snapshot_pending: AtomicBool::new(false),
             flush_wakeup_notify: Arc::new(tokio::sync::Notify::new()),
@@ -23831,7 +23842,10 @@ impl LsmStorageInner {
         let maybe_flight = {
             let slot = self.multi_lane_rotation_flight.lock();
             slot.as_ref()
-                .filter(|flight| flight.memtable_id == expected_memtable.id())
+                .filter(|flight| {
+                    flight.memtable_id == expected_memtable.id()
+                        || !Arc::ptr_eq(&self.state.load().memtable, expected_memtable)
+                })
                 .cloned()
         };
         if let Some(flight) = maybe_flight {
@@ -23874,7 +23888,10 @@ impl LsmStorageInner {
         let maybe_flight = {
             let slot = self.multi_lane_rotation_flight.lock();
             slot.as_ref()
-                .filter(|flight| flight.memtable_id == expected_memtable.id())
+                .filter(|flight| {
+                    flight.memtable_id == expected_memtable.id()
+                        || !Arc::ptr_eq(&self.state.load().memtable, expected_memtable)
+                })
                 .cloned()
         };
         if let Some(flight) = maybe_flight {
@@ -58245,6 +58262,205 @@ mod tests {
                         Some(value.as_slice())
                     );
                 }
+            }
+            reopened.close()?;
+            Ok(())
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn multi_lane_v8_rotation_reopens_admission_before_releasing_memtable_lock()
+    -> anyhow::Result<()> {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            let dir = tempdir()?;
+            let db = dir.path().join("db");
+            let repo = dir.path().join("repo");
+            let opts = LsmStorageOptions {
+                enable_wal: true,
+                pitr_repository: Some(repo.clone()),
+                pitr_writer_format: crate::PitrWriterFormat::V8,
+                wal_v8_lane_count: 2,
+                ..LsmStorageOptions::default_for_test()
+            };
+            let engine = match KvEngine::open_with_wal_io_mode(
+                &db,
+                opts.clone(),
+                crate::wal::WalIoMode::Parallel,
+            ) {
+                Ok(engine) => engine,
+                Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                    eprintln!(
+                        "skipping multi-lane rotation unlock-window test (io_uring unavailable): {error:#}"
+                    );
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
+            engine.enable_pitr(crate::pitr::api::PitrOptions {
+                repository: repo,
+                config: crate::pitr::api::PersistedPitrConfig {
+                    archive_interval: std::time::Duration::from_secs(3600),
+                    max_segment_bytes: 256 * 1024,
+                    max_unarchived_bytes: 4 * 1024 * 1024,
+                    max_source_spool_bytes: 8 * 1024 * 1024,
+                },
+                runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+            })?;
+
+            struct ReleaseOnDrop(Arc<(parking_lot::Mutex<bool>, parking_lot::Condvar)>);
+            impl Drop for ReleaseOnDrop {
+                fn drop(&mut self) {
+                    let mut released = self.0.0.lock();
+                    *released = true;
+                    self.0.1.notify_all();
+                }
+            }
+
+            let initial_memtable_id = engine.inner.state.load().memtable.id();
+            let hooked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let entered = Arc::new((parking_lot::Mutex::new(false), parking_lot::Condvar::new()));
+            let release = Arc::new((parking_lot::Mutex::new(false), parking_lot::Condvar::new()));
+            let release_guard = ReleaseOnDrop(Arc::clone(&release));
+            {
+                let hooked = Arc::clone(&hooked);
+                let entered = Arc::clone(&entered);
+                let release = Arc::clone(&release);
+                *engine.inner.v8_multi_lane_after_unlock_hook.lock() =
+                    Some(Arc::new(move || {
+                        if hooked.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                            return;
+                        }
+                        {
+                            let mut flag = entered.0.lock();
+                            *flag = true;
+                            entered.1.notify_all();
+                        }
+                        let mut released = release.0.lock();
+                        if !*released {
+                            let _ = release
+                                .1
+                                .wait_for(&mut released, std::time::Duration::from_secs(10));
+                        }
+                    }));
+            }
+
+            let trigger_value = vec![b't'; 8 * 1024];
+            let trigger_engine = Arc::clone(&engine);
+            let trigger_value_clone = trigger_value.clone();
+            let trigger_handle = std::thread::spawn(move || -> anyhow::Result<u32> {
+                let mut written = 0_u32;
+                for i in 0..128_u32 {
+                    trigger_engine
+                        .put(format!("trigger-{i:04}").as_bytes(), &trigger_value_clone)?;
+                    written = i + 1;
+                    if trigger_engine
+                        .inner
+                        .v8_multi_lane_rotation_count
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        >= 1
+                    {
+                        break;
+                    }
+                }
+                Ok(written)
+            });
+
+            {
+                let mut flag = entered.0.lock();
+                if !*flag {
+                    let _ = entered
+                        .1
+                        .wait_for(&mut flag, std::time::Duration::from_secs(10));
+                }
+                assert!(
+                    *flag,
+                    "rotation coordinator did not reach post-unlock hook within timeout"
+                );
+            }
+
+            assert_ne!(
+                engine.inner.state.load().memtable.id(),
+                initial_memtable_id,
+                "successor memtable must already be installed at post-unlock hook"
+            );
+            assert!(
+                engine.inner.multi_lane_rotation_flight.lock().is_some(),
+                "rotation flight must still be active before flight_guard.complete"
+            );
+            assert!(
+                engine
+                    .inner
+                    .mvcc
+                    .as_ref()
+                    .expect("mvcc")
+                    .commit_admission_is_open(),
+                "commit admission must already be open once active_memtable_guard is released"
+            );
+
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                engine.put_async(b"window-async", b"async-ok"),
+            )
+            .await??;
+
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let blocking_engine = Arc::clone(&engine);
+            let blocking_handle = std::thread::spawn(move || {
+                let res = blocking_engine.put(b"window-blocking", b"blocking-ok");
+                let _ = done_tx.send(res);
+            });
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .map_err(|_| anyhow::anyhow!("blocking put stalled in post-unlock window"))??;
+            blocking_handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("blocking helper thread panicked"))?;
+
+            drop(release_guard);
+            let written_count = trigger_handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("trigger thread panicked"))??;
+            assert!(written_count >= 1, "expected trigger writes to succeed");
+            *engine.inner.v8_multi_lane_after_unlock_hook.lock() = None;
+
+            assert_eq!(
+                engine.get(b"window-async")?.as_deref(),
+                Some(b"async-ok".as_slice())
+            );
+            assert_eq!(
+                engine.get(b"window-blocking")?.as_deref(),
+                Some(b"blocking-ok".as_slice())
+            );
+            for i in 0..written_count {
+                assert_eq!(
+                    engine.get(format!("trigger-{i:04}").as_bytes())?.as_deref(),
+                    Some(trigger_value.as_slice())
+                );
+            }
+
+            engine.close()?;
+            let reopened =
+                KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel)?;
+            assert_eq!(
+                reopened.get(b"window-async")?.as_deref(),
+                Some(b"async-ok".as_slice())
+            );
+            assert_eq!(
+                reopened.get(b"window-blocking")?.as_deref(),
+                Some(b"blocking-ok".as_slice())
+            );
+            for i in 0..written_count {
+                assert_eq!(
+                    reopened
+                        .get(format!("trigger-{i:04}").as_bytes())?
+                        .as_deref(),
+                    Some(trigger_value.as_slice())
+                );
             }
             reopened.close()?;
             Ok(())
