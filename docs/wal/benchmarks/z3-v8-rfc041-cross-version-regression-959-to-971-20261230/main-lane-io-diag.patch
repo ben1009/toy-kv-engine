@@ -1,0 +1,242 @@
+diff --git a/kv-engine/src/lsm_storage.rs b/kv-engine/src/lsm_storage.rs
+index c2013ecbfccb8bb0e15f8a7c94379cfd810453aa..e69eb3ffabeeba2b58b8b2d74f0827b3b12acad8 100644
+--- a/kv-engine/src/lsm_storage.rs
++++ b/kv-engine/src/lsm_storage.rs
+@@ -13289,6 +13289,19 @@ impl KvEngine {
+             .benchmark_wal_placement_gate_diagnostics()
+     }
+ 
++    /// Per-lane I/O flags, inode identity, and worker diagnostics for active V8 WAL handles.
++    #[cfg(feature = "bench")]
++    #[doc(hidden)]
++    pub fn benchmark_wal_lane_io_diagnostics(&self) -> Vec<crate::wal::WalIoDiagnostics> {
++        let _active_memtable = self.inner.active_memtable_lock.read();
++
++        self.inner
++            .state
++            .load()
++            .memtable
++            .benchmark_wal_lane_io_diagnostics()
++    }
++
+     /// Per-call durability progress captured during the last profiled workload.
+     #[cfg(feature = "bench")]
+     pub fn write_profile_sync_observations(&self) -> Vec<crate::mem_table::WalSyncObservation> {
+diff --git a/kv-engine/src/mem_table.rs b/kv-engine/src/mem_table.rs
+index 2b6a2d05f59a4c2d0dea9cb39182e37c0b9d3a1a..636d1205739e0225e77e74e66918ef00f579f2b9 100644
+--- a/kv-engine/src/mem_table.rs
++++ b/kv-engine/src/mem_table.rs
+@@ -7569,6 +7569,14 @@ impl MemTable {
+             .and_then(Wal::benchmark_placement_gate_diagnostics)
+     }
+ 
++    #[cfg(feature = "bench")]
++    pub(crate) fn benchmark_wal_lane_io_diagnostics(&self) -> Vec<crate::wal::WalIoDiagnostics> {
++        self.wal
++            .as_ref()
++            .map(Wal::benchmark_wal_lane_io_diagnostics)
++            .unwrap_or_default()
++    }
++
+     #[cfg(test)]
+     pub(crate) fn set_v8_point_buffer_preallocation_for_test(&self, enabled: bool) -> Result<()> {
+         self.wal
+diff --git a/kv-engine/src/wal.rs b/kv-engine/src/wal.rs
+index 1d1284b877f9a53d31bfc2beb0bf44dbc4d1ee6a..125c658ca098f1f2871d29d4ad8d304f5de210a6 100644
+--- a/kv-engine/src/wal.rs
++++ b/kv-engine/src/wal.rs
+@@ -3038,6 +3038,14 @@ impl Wal {
+             .map(|writer| writer.placement_gate_diagnostics())
+     }
+ 
++    #[cfg(feature = "bench")]
++    pub(crate) fn benchmark_wal_lane_io_diagnostics(&self) -> Vec<WalIoDiagnostics> {
++        if let Some(multi) = &self.v8_multi_lane {
++            return multi.benchmark_wal_lane_io_diagnostics();
++        }
++        self.benchmark_io_diagnostics().into_iter().collect()
++    }
++
+     #[cfg(feature = "bench")]
+     #[doc(hidden)]
+     pub(crate) fn benchmark_adaptive_solo_state(&self) -> Option<(bool, bool)> {
+diff --git a/kv-engine/src/wal/v8/multi_lane.rs b/kv-engine/src/wal/v8/multi_lane.rs
+index 9525a4d6ce18da022e391908f6c5b083e49f0765..dd2af9316c7b255c883b40c2f6fe834e29d408ed 100644
+--- a/kv-engine/src/wal/v8/multi_lane.rs
++++ b/kv-engine/src/wal/v8/multi_lane.rs
+@@ -424,6 +424,14 @@ impl MultiLaneV8Wal {
+         total
+     }
+ 
++    #[cfg(feature = "bench")]
++    pub(crate) fn benchmark_wal_lane_io_diagnostics(&self) -> Vec<crate::wal::WalIoDiagnostics> {
++        self.lanes
++            .iter()
++            .map(|slot| slot.owner.io_diagnostics())
++            .collect()
++    }
++
+     #[cfg(test)]
+     pub(crate) fn admission_locked(&self, lane_id: u8) -> Result<bool> {
+         Ok(self.slot(lane_id)?.admission.is_locked())
+diff --git a/kv-engine/src/bin/write-perf.rs b/kv-engine/src/bin/write-perf.rs
+index 49aa6e4b2aa2e1459abf95593986ec6a1a06ef0f..57fec02d51680e4f580941e44f7c3d9d202b30ac 100644
+--- a/kv-engine/src/bin/write-perf.rs
++++ b/kv-engine/src/bin/write-perf.rs
+@@ -2064,6 +2064,12 @@ struct WalPipelineRecord {
+     wal_io_start: Option<WalIoDiagnosticsRecord>,
+     #[serde(skip_serializing_if = "Option::is_none")]
+     wal_io_end: Option<WalIoDiagnosticsRecord>,
++    #[cfg(feature = "bench")]
++    #[serde(skip_serializing_if = "Vec::is_empty")]
++    wal_lane_io_start: Vec<WalIoDiagnosticsRecord>,
++    #[cfg(feature = "bench")]
++    #[serde(skip_serializing_if = "Vec::is_empty")]
++    wal_lane_io_end: Vec<WalIoDiagnosticsRecord>,
+     #[serde(skip_serializing_if = "Option::is_none")]
+     wal_io_stable: Option<bool>,
+     #[cfg(feature = "bench")]
+@@ -3967,6 +3973,7 @@ fn wal_pipeline_record(
+     durability_cycle_trace_enabled: bool,
+     wal_run_info: WalRunInfo,
+     wal_io_start: Option<WalIoDiagnosticsRecord>,
++    wal_lane_io_start: Vec<WalIoDiagnosticsRecord>,
+     wal_cpu_attribution_sample_every: Option<u64>,
+ ) -> Result<Option<WalPipelineRecord>> {
+     if !wal_run_info.runtime_counters_available() {
+@@ -3979,6 +3986,11 @@ fn wal_pipeline_record(
+     let wal_io_end = engine
+         .benchmark_wal_io_diagnostics()
+         .map(WalIoDiagnosticsRecord::from);
++    let wal_lane_io_end = engine
++        .benchmark_wal_lane_io_diagnostics()
++        .into_iter()
++        .map(WalIoDiagnosticsRecord::from)
++        .collect::<Vec<_>>();
+     let wal_io_stable = wal_io_start
+         .as_ref()
+         .zip(wal_io_end.as_ref())
+@@ -4310,6 +4322,8 @@ fn wal_pipeline_record(
+         ),
+         wal_io_start,
+         wal_io_end,
++        wal_lane_io_start,
++        wal_lane_io_end,
+         wal_io_stable,
+         native_preparation_wait_ns: {
+             if profile.direct_tokio_point_count > 0 {
+@@ -7589,6 +7603,12 @@ fn run_wal_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+     let wal_io_start = engine
+         .benchmark_wal_io_diagnostics()
+         .map(WalIoDiagnosticsRecord::from);
++    #[cfg(feature = "bench")]
++    let wal_lane_io_start = engine
++        .benchmark_wal_lane_io_diagnostics()
++        .into_iter()
++        .map(WalIoDiagnosticsRecord::from)
++        .collect::<Vec<_>>();
+     #[cfg(all(feature = "bench", target_os = "linux"))]
+     let affinity_writer_placements = Arc::new(Mutex::new(Vec::new()));
+     #[cfg(all(feature = "bench", target_os = "linux"))]
+@@ -7800,6 +7820,7 @@ fn run_wal_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+         cfg.wal_durability_cycle_trace,
+         wal_run_info,
+         wal_io_start,
++        wal_lane_io_start,
+         cfg.wal_cpu_attribution_sample_every,
+     )?;
+     #[cfg(not(feature = "bench"))]
+@@ -7951,6 +7972,12 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+     let wal_io_start = engine
+         .benchmark_wal_io_diagnostics()
+         .map(WalIoDiagnosticsRecord::from);
++    #[cfg(feature = "bench")]
++    let wal_lane_io_start = engine
++        .benchmark_wal_lane_io_diagnostics()
++        .into_iter()
++        .map(WalIoDiagnosticsRecord::from)
++        .collect::<Vec<_>>();
+ 
+     let value = vec![b'x'; cfg.value_size];
+     let num_keys = cfg.num;
+@@ -8096,11 +8123,18 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+             }
+             // Prepare diagnostics and baseline while writers are still in Warmup.
+             #[cfg(feature = "bench")]
+-            let wal_io_start = {
++            let (wal_io_start, wal_lane_io_start) = {
+                 engine.reset_write_profile_measurements();
+-                engine
+-                    .benchmark_wal_io_diagnostics()
+-                    .map(WalIoDiagnosticsRecord::from)
++                (
++                    engine
++                        .benchmark_wal_io_diagnostics()
++                        .map(WalIoDiagnosticsRecord::from),
++                    engine
++                        .benchmark_wal_lane_io_diagnostics()
++                        .into_iter()
++                        .map(WalIoDiagnosticsRecord::from)
++                        .collect::<Vec<_>>(),
++                )
+             };
+             baseline = collect_counters(&engine)?;
+             cpu_start = process_cpu_times();
+@@ -8158,6 +8192,7 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+                     cfg.wal_durability_cycle_trace,
+                     wal_run_info,
+                     wal_io_start,
++                    wal_lane_io_start,
+                     cfg.wal_cpu_attribution_sample_every,
+                 )?;
+                 if let Some(pipeline) = wp.as_mut() {
+@@ -8278,6 +8313,7 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+                 cfg.wal_durability_cycle_trace,
+                 wal_run_info,
+                 wal_io_start,
++                wal_lane_io_start,
+                 cfg.wal_cpu_attribution_sample_every,
+             )?;
+             if let Some(pipeline) = wp.as_mut() {
+@@ -8474,6 +8510,12 @@ fn run_wal_batch_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>
+     let wal_io_start = engine
+         .benchmark_wal_io_diagnostics()
+         .map(WalIoDiagnosticsRecord::from);
++    #[cfg(feature = "bench")]
++    let wal_lane_io_start = engine
++        .benchmark_wal_lane_io_diagnostics()
++        .into_iter()
++        .map(WalIoDiagnosticsRecord::from)
++        .collect::<Vec<_>>();
+     let value = vec![b'x'; cfg.value_size];
+     let num_keys = cfg.num;
+     let writer_threads = cfg.threads;
+@@ -8593,6 +8635,7 @@ fn run_wal_batch_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>
+         cfg.wal_durability_cycle_trace,
+         wal_run_info,
+         wal_io_start,
++        wal_lane_io_start,
+         cfg.wal_cpu_attribution_sample_every,
+     )?;
+     #[cfg(not(feature = "bench"))]
+@@ -8787,6 +8830,12 @@ fn run_wal_mixed_point_batch(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement
+     let wal_io_start = engine
+         .benchmark_wal_io_diagnostics()
+         .map(WalIoDiagnosticsRecord::from);
++    #[cfg(feature = "bench")]
++    let wal_lane_io_start = engine
++        .benchmark_wal_lane_io_diagnostics()
++        .into_iter()
++        .map(WalIoDiagnosticsRecord::from)
++        .collect::<Vec<_>>();
+ 
+     let value = vec![b'x'; cfg.value_size];
+     let num_keys = cfg.num;
+@@ -8929,6 +8978,7 @@ fn run_wal_mixed_point_batch(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement
+         cfg.wal_durability_cycle_trace,
+         wal_run_info,
+         wal_io_start,
++        wal_lane_io_start,
+         cfg.wal_cpu_attribution_sample_every,
+     )?;
+     #[cfg(not(feature = "bench"))]
