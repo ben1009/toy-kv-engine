@@ -1,4 +1,4 @@
-# RFC 041 Z3 Shared Multi-Lane Worker & H4 Qualification (2026-12-30)
+# RFC 041 Z3 Shared Multi-Lane Worker & H4 Qualification on c4-standard-16-lssd (2026-12-30)
 
 Productionization PR 3 of 3 for shared multi-lane V8 WAL workers (follows #960 and #961).
 
@@ -23,8 +23,9 @@ This report evaluates the merged shared multi-lane worker and opt-in H4 bounded 
 - Dual independent NVMe Local SSDs (lanes striped round-robin: even lanes on `ssd0`, odd lanes on `ssd1`):
   - `ssd0` (`/dev/nvme0n1`, `st_dev=66309`): `fio` `bs=16k numjobs=4 direct=1 fdatasync=1 sync` -> `185.97 MiB/s`, `11,901.8 IOPS`, write clat mean `98.27 µs` (p99 `350.21 µs`), `fdatasync` mean `236.68 µs` (p99 `432.13 µs`)
   - `ssd1` (`/dev/nvme1n1`, `st_dev=66310`): `184.52 MiB/s`, `11,809.2 IOPS`, write clat mean `95.96 µs` (p99 `346.11 µs`), `fdatasync` mean `241.59 µs` (p99 `432.13 µs`)
-- Note on absolute throughput vs earlier reports (#958/#959): this `us-central1-a` host exhibited higher `fdatasync` latency (`~237–242 µs` vs prior captures), so absolute throughput is ~215k TPS instead of ~415k TPS. All comparisons below are strictly same-host counterbalanced pairs.
-- Common workload flags: `--bench wal_async_point --pitr --pitr-format v8 --wal --wal-io-mode parallel --compaction none --memtable-limit 8 --value-size 1024 --tokio-threads 10`, `W_total=1024` (`512`/lane for 2L, `256`/lane for 4L), `P_total=4`, `v8_header_flags=3` (`PACKED_DATA | MULTI_LANE`), `v8_data_backend="worker"`.
+- Note on hardware/environment scope vs earlier reports (#958/#959): this `c4-standard-16-lssd` capture in `us-central1-a` exhibited higher `fdatasync` latency (`236.68 / 241.59 µs` mean vs prior captures), so absolute throughput is ~215k TPS instead of ~415k TPS. Results cannot be directly compared cross-host against earlier ~415k TPS runs; all comparisons below are strictly same-host counterbalanced pairs.
+- Sampling methodology (estimated per-op rates): `Worker CPU (µs/op)`, `B/op`, and `IOPS/op` are **estimates** computed by dividing each mid-run `/proc` + `/proc/diskstats` sampling-window rate (`sample_dt_s ≈ 1.0 s` inside `2 s` runs, `≈ 2.5 s` inside `4 s` sustained runs) by the full-run `ops_per_sec` reported by `write-perf`. Runs used `--warmup-secs 0` (no warmup window), so mid-window instantaneous rates and full-run averages are not strictly identical.
+- Common workload flags: `--bench wal_async_point --pitr --pitr-format v8 --wal --wal-io-mode parallel --compaction none --memtable-limit 8 --value-size 1024 --tokio-threads 10 --warmup-secs 0`, `W_total=1024` (`512`/lane for 2L, `256`/lane for 4L), `P_total=4`, `v8_header_flags=3` (`PACKED_DATA | MULTI_LANE`), `v8_data_backend="worker"`.
 - Sustained suite note: `--pitr-max-segment-bytes` is bounded to `1 GiB` (`1073741824` bytes) and multi-lane V8 rotation/flush/compaction remain gated on M2 (`lsm_storage.rs:23195, 25165`). At `~1,735 B/op` WAL advance, `2L_2W` fills a 1 GiB lane segment in `< 3 s`, so `c1024_sustained` compares `4L_2W` vs `4L_2W_H4` over `4 s` (3 counterbalanced rounds, `~716 MiB/lane` headroom inside 1 GiB).
 
 ## Arms
@@ -39,6 +40,8 @@ This report evaluates the merged shared multi-lane worker and opt-in H4 bounded 
 | F | `4L_1W_H4` | 4 | 1 | 256 | `6 / 100 / point-target20 / 200` |
 
 ## Results Summary (Means Across Rounds; Median for TPS)
+
+> `Worker CPU (µs/op)`, `B/op`, and `IOPS/op` are mid-run window rates divided by full-run `ops_per_sec` (estimated, `--warmup-secs 0`).
 
 ### `c1024_steady` (`C=1024`, `2 s`, `latency_sample_every=10`, 4 rounds)
 
