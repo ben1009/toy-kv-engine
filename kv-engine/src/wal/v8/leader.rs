@@ -13226,6 +13226,7 @@ impl WalV8DurabilityStateMachine {
         coalesce_policy: WalV8CoalesceTargetPolicy,
         inflight_data_sqes: usize,
         eligible_prefix: Option<super::worker_durability::ValidatedReadyPrefix>,
+        durable_ticket_end: u64,
         prepare: P,
         check_and_consume_extent: E,
         prepare_extent_fallback: F,
@@ -13361,7 +13362,7 @@ impl WalV8DurabilityStateMachine {
                 WalV8CoalesceTargetPolicy::PointOnly(target) => !has_batch && ready_len >= target,
             };
             let lane_inflight =
-                usize::try_from(admitted_ticket_end.saturating_sub(prefix.ticket_start))
+                usize::try_from(admitted_ticket_end.saturating_sub(durable_ticket_end))
                     .unwrap_or(usize::MAX);
             let coalesce_budget = worker_coalesce_mode.budget_with_inflight(
                 last_sync_latency,
@@ -16265,6 +16266,10 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
         }
         #[cfg(feature = "bench")]
         let result = if let Some(eligible_prefix) = worker_local_eligible {
+            let durable_ticket_end = self.worker_local.as_ref().map_or(
+                0,
+                super::worker_durability::WorkerLocalDurabilityState::durable_ticket_end,
+            );
             let poll_res = self.state_machine.poll_schedule_worker_local(
                 now,
                 self.worker_coalesce_mode,
@@ -16272,6 +16277,7 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                 self.coalesce_policy,
                 self.current_inflight_data_sqes,
                 eligible_prefix,
+                durable_ticket_end,
                 |prefix, now| {
                     let previous_snapshot = reserved_previous.unwrap_or_else(|| *frontier.lock());
                     let candidate_t2 = cycle_trace_enabled.then(Instant::now);
@@ -16390,6 +16396,10 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
         };
         #[cfg(not(feature = "bench"))]
         let result = if let Some(eligible_prefix) = worker_local_eligible {
+            let durable_ticket_end = self.worker_local.as_ref().map_or(
+                0,
+                super::worker_durability::WorkerLocalDurabilityState::durable_ticket_end,
+            );
             let mut reserved_cycle_info: Option<(u64, u64, u64)> = None;
             let poll_res = self.state_machine.poll_schedule_worker_local(
                 now,
@@ -16398,6 +16408,7 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                 self.coalesce_policy,
                 0,
                 eligible_prefix,
+                durable_ticket_end,
                 |prefix, now| {
                     let previous_snapshot = reserved_previous.unwrap_or_else(|| *frontier.lock());
                     let outcome = prepare_durability_cycle_with_validated_prefix(
@@ -53917,6 +53928,130 @@ mod tests {
         assert_eq!(
             handler.deferred_tail_hold_deadline,
             Some((3, d0 + Duration::from_micros(DEFAULT_WAL_V8_TAIL_HOLD_US)))
+        );
+        drop(guards);
+        Ok(())
+    }
+
+    #[test]
+    fn worker_local_adaptive_coalesce_counts_reserved_undurable_tickets() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("adaptive-coalesce-window.wal");
+        let installed = install_empty(&path, header())?;
+        let max_file_size = 16 * 1024 * 1024;
+        let coordinator = WalV8ParallelCoordinator::new(
+            header(),
+            WalV8ParallelConfig {
+                next_ticket: 0,
+                next_data_offset: installed.image_len,
+                last_commit_ts: 0,
+                last_recorded_at: None,
+                durable_prefix_digest: installed.frontier.prefix_digest,
+                max_inflight_tickets: 16,
+                max_inflight_bytes: max_file_size,
+                max_file_size,
+                progress_mode: WalV8ProgressMode::Cursor,
+            },
+        )?;
+        coordinator.set_worker_local_execution_mode()?;
+
+        let mut guards = Vec::new();
+        let mut tail_assignment = None;
+        for ticket in 0..10_u64 {
+            let b = batch((ticket + 1) * 10);
+            let p = PreparedWalV8Batch::preflight(&b, LIVE_WAL_V5_LIMITS, |_| Ok(()))?;
+            let (admitted, guard) = coordinator.admit_deferred_with_credit(
+                WalV8AdmissionPlan {
+                    commit_ts: b.commit_ts,
+                    recorded_at: b.recorded_at,
+                    write_class: WalV8WriteClass::Point,
+                    logical_batch_bytes: p.logical_batch_bytes(),
+                    #[cfg(feature = "bench")]
+                    operation_count: 1,
+                    fragment_count: p.fragment_count(),
+                    frame_buffer_bytes: p.frame_buffer_bytes(),
+                    holds_preparation_bytes: false,
+                },
+                None,
+            )?;
+            if ticket == 8 {
+                tail_assignment = Some(admitted);
+            }
+            guards.push(guard);
+        }
+
+        let prefix = super::super::worker_durability::ValidatedReadyPrefix {
+            segment_incarnation: coordinator.segment_incarnation(),
+            ticket_start: 8,
+            ticket_end: 9,
+            prefix_digest: installed.frontier.prefix_digest,
+            tail_assignment: tail_assignment.expect("ticket 8 assignment"),
+            tail_frame_buffer_bytes: WAL_V8_FRAME_LEN,
+            reserved_bytes: WAL_V8_FRAME_LEN as u64,
+            data_bytes: WAL_V8_FRAME_LEN as u64,
+            batch_ticket_count: 0,
+        };
+        let mode = WalV8WorkerCoalesceMode::AdaptiveFixedUs {
+            us: 200,
+            min_inflight: 10,
+        };
+        let now = Instant::now();
+
+        // Overlapping cycle: [0, 8) reserved but not durable, admitted=10, prefix=[8, 9).
+        // Subtracting durable_ticket_end=0 yields inflight=10 >= 10 -> 200 us adaptive budget.
+        let mut sm_full = WalV8DurabilityStateMachine::new(coordinator.clone());
+        let op = sm_full.poll_schedule_worker_local(
+            now,
+            mode,
+            None,
+            WalV8CoalesceTargetPolicy::Disabled,
+            0,
+            Some(prefix),
+            0,
+            |_, _| unreachable!("should coalesce instead of preparing"),
+            |_, _| unreachable!(),
+            |_, _| unreachable!(),
+            #[cfg(feature = "bench")]
+            None,
+        )?;
+        assert!(matches!(op, DurabilityNextOp::None));
+        assert_eq!(
+            sm_full.coalescing_deadline,
+            Some(now + Duration::from_micros(200))
+        );
+        assert_eq!(
+            sm_full
+                .test_adaptive_worker_coalesce_hits
+                .load(Ordering::Relaxed),
+            1
+        );
+
+        // When durable_ticket_end=8, only 2 tickets remain undurable (< 10) -> 10 us short budget.
+        let mut sm_short = WalV8DurabilityStateMachine::new(coordinator);
+        let op = sm_short.poll_schedule_worker_local(
+            now,
+            mode,
+            None,
+            WalV8CoalesceTargetPolicy::Disabled,
+            0,
+            Some(prefix),
+            8,
+            |_, _| unreachable!("should coalesce instead of preparing"),
+            |_, _| unreachable!(),
+            |_, _| unreachable!(),
+            #[cfg(feature = "bench")]
+            None,
+        )?;
+        assert!(matches!(op, DurabilityNextOp::None));
+        assert_eq!(
+            sm_short.coalescing_deadline,
+            Some(now + Duration::from_micros(10))
+        );
+        assert_eq!(
+            sm_short
+                .test_adaptive_worker_coalesce_hits
+                .load(Ordering::Relaxed),
+            0
         );
         drop(guards);
         Ok(())
