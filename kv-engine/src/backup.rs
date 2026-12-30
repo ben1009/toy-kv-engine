@@ -2368,7 +2368,10 @@ impl BackupRepository {
         let replay = self.load_replay()?;
         let backups =
             openat_no_follow(&self.root, "backups", libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
-        let mut intervals = Vec::new();
+        let mut intervals: Vec<(
+            crate::pitr::base::PitrBaseMetadata,
+            crate::pitr::api::RecoveryInterval,
+        )> = Vec::new();
         for committed in replay.committed_backups {
             if selector.is_some_and(|selector| {
                 selector
@@ -2396,7 +2399,8 @@ impl BackupRepository {
             }) {
                 continue;
             }
-            intervals.push(public_pitr_base_interval(&base, committed.backup_id)?);
+            let interval = public_pitr_base_interval(&base, committed.backup_id)?;
+            intervals.push((base, interval));
         }
         let mut segments = segments.to_vec();
         segments.sort_by_key(|metadata| metadata.key.segment_id.0);
@@ -2414,21 +2418,53 @@ impl BackupRepository {
                 }
                 Err(error) => return Err(error),
             };
-        for interval in &mut intervals {
-            let mut predecessor = match interval.boundary {
-                crate::pitr::api::RecoveryChainAnchor::Genesis { archive_epoch_id } => {
-                    crate::pitr::ChainAnchor::Genesis {
-                        archive_epoch_id: crate::pitr::ArchiveEpochId(archive_epoch_id),
-                    }
+        let read_seal_time_bounds = |metadata: &crate::pitr::catalog::SegmentMetadata| -> Result<(
+            Option<crate::pitr::RecordedAt>,
+            Option<crate::pitr::RecordedAt>,
+        )> {
+            let seal_name = crate::pitr::archive::archive_object_name(
+                metadata.key.timeline_id,
+                metadata.key.archive_epoch_id,
+                metadata.key.segment_id,
+                crate::pitr::archive::ArchiveObjectKind::Seal,
+                metadata.seal_digest,
+            );
+            let seal_fd = openat_no_follow(
+                wal_dir
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("PITR WAL object directory is missing"))?,
+                &seal_name,
+                libc::O_RDONLY,
+                0,
+            )?;
+            let (_, seal_bytes) =
+                crate::pitr::seal::read_seal_file(File::from(seal_fd), Some(metadata.wal_bytes))?;
+            match metadata.wal_format_version {
+                crate::wal::format::WAL_FORMAT_VERSION_V7 => {
+                    let seal = crate::pitr::archive::decode_v7_archive_seal(metadata, &seal_bytes)?;
+                    Ok((
+                        seal.entries.first().map(|entry| entry.recorded_at),
+                        seal.entries.last().map(|entry| entry.recorded_at),
+                    ))
                 }
-                crate::pitr::api::RecoveryChainAnchor::Segment(anchor) => {
-                    crate::pitr::ChainAnchor::Segment(crate::pitr::SegmentAnchor {
-                        segment_id: crate::pitr::SegmentId(anchor.segment_id),
-                        wal_digest: anchor.wal_digest,
-                        seal_digest: anchor.seal_digest,
-                    })
+                crate::wal::format::WAL_FORMAT_VERSION_V8 => {
+                    let seal = crate::pitr::archive::decode_v8_archive_seal(metadata, &seal_bytes)?;
+                    Ok((
+                        seal.entries.first().map(|entry| entry.recorded_at),
+                        seal.entries.last().map(|entry| entry.recorded_at),
+                    ))
                 }
-            };
+                _ => {
+                    let seal = crate::pitr::seal::V5Seal::decode(&seal_bytes)?;
+                    Ok((
+                        seal.entries.first().map(|entry| entry.recorded_at),
+                        seal.entries.last().map(|entry| entry.recorded_at),
+                    ))
+                }
+            }
+        };
+        let mut out = Vec::with_capacity(intervals.len());
+        for (base, mut interval) in intervals {
             let mut commit_start = interval
                 .commit_bounds
                 .as_ref()
@@ -2442,80 +2478,112 @@ impl BackupRepository {
                 .recorded_time_bounds
                 .as_ref()
                 .map(|bounds| *bounds.end());
-            while let Some(metadata) = segments.iter().find(|metadata| {
-                metadata.key.repository_id == interval.repository_id
-                    && metadata.key.timeline_id.0 == interval.timeline_id
-                    && metadata.key.archive_epoch_id.0 == interval.archive_epoch_id
-                    && metadata.predecessor == predecessor
-            }) {
-                if let Some(first) = metadata.first_commit_ts {
-                    commit_start = Some(commit_start.map_or(first, |old| old.min(first)));
-                }
-                if let Some(last) = metadata.last_commit_ts {
-                    commit_end = Some(commit_end.map_or(last, |old| old.max(last)));
-                }
-                let seal_name = crate::pitr::archive::archive_object_name(
-                    metadata.key.timeline_id,
-                    metadata.key.archive_epoch_id,
-                    metadata.key.segment_id,
-                    crate::pitr::archive::ArchiveObjectKind::Seal,
-                    metadata.seal_digest,
-                );
-                let seal_fd = openat_no_follow(
-                    wal_dir
-                        .as_ref()
-                        .ok_or_else(|| anyhow!("PITR WAL object directory is missing"))?,
-                    &seal_name,
-                    libc::O_RDONLY,
-                    0,
-                )?;
-                let (_, seal_bytes) = crate::pitr::seal::read_seal_file(
-                    File::from(seal_fd),
-                    Some(metadata.wal_bytes),
-                )?;
-                let (first_recorded_at, last_recorded_at) = match metadata.wal_format_version {
-                    crate::wal::format::WAL_FORMAT_VERSION_V7 => {
-                        let seal =
-                            crate::pitr::archive::decode_v7_archive_seal(metadata, &seal_bytes)?;
-                        (
-                            seal.entries.first().map(|entry| entry.recorded_at),
-                            seal.entries.last().map(|entry| entry.recorded_at),
-                        )
+            if base.lane_count() >= 2 {
+                let lane_count = base.lane_count();
+                let lane_boundaries = base.resolved_lane_boundaries();
+                let mut lane_chains = Vec::with_capacity(usize::from(lane_count));
+                for lane_id in 0..lane_count {
+                    let lb = lane_boundaries[&lane_id];
+                    let mut predecessor = match lb.boundary_anchor {
+                        crate::pitr::manifest::PersistedChainAnchor::Genesis {
+                            archive_epoch_id,
+                        } => crate::pitr::ChainAnchor::Genesis {
+                            archive_epoch_id: crate::pitr::ArchiveEpochId(archive_epoch_id),
+                        },
+                        crate::pitr::manifest::PersistedChainAnchor::Segment {
+                            segment_id,
+                            wal_digest,
+                            seal_digest,
+                        } => crate::pitr::ChainAnchor::Segment(crate::pitr::SegmentAnchor {
+                            segment_id: crate::pitr::SegmentId(segment_id),
+                            wal_digest,
+                            seal_digest,
+                        }),
+                    };
+                    let mut chain = Vec::new();
+                    while let Some(&metadata) = segments.iter().find(|metadata| {
+                        metadata.key.repository_id == interval.repository_id
+                            && metadata.key.timeline_id.0 == interval.timeline_id
+                            && metadata.key.archive_epoch_id.0 == interval.archive_epoch_id
+                            && metadata.lane_count() == lane_count
+                            && metadata.lane_id() == lane_id
+                            && metadata.predecessor == predecessor
+                    }) {
+                        chain.push(metadata);
+                        predecessor = crate::pitr::ChainAnchor::Segment(metadata.anchor);
                     }
-                    crate::wal::format::WAL_FORMAT_VERSION_V8 => {
-                        let seal =
-                            crate::pitr::archive::decode_v8_archive_seal(metadata, &seal_bytes)?;
-                        (
-                            seal.entries.first().map(|entry| entry.recorded_at),
-                            seal.entries.last().map(|entry| entry.recorded_at),
-                        )
+                    lane_chains.push(chain);
+                }
+                let min_complete_gen = lane_chains.iter().map(Vec::len).min().unwrap_or(0);
+                for chain in &lane_chains {
+                    for metadata in chain.iter().take(min_complete_gen) {
+                        if let Some(first) = metadata.first_commit_ts {
+                            commit_start = Some(commit_start.map_or(first, |old| old.min(first)));
+                        }
+                        if let Some(last) = metadata.last_commit_ts {
+                            commit_end = Some(commit_end.map_or(last, |old| old.max(last)));
+                        }
+                        let (first_recorded_at, last_recorded_at) =
+                            read_seal_time_bounds(metadata)?;
+                        if let Some(first) = first_recorded_at {
+                            let first = first.as_system_time()?;
+                            recorded_start =
+                                Some(recorded_start.map_or(first, |old| old.min(first)));
+                        }
+                        if let Some(last) = last_recorded_at {
+                            let last = last.as_system_time()?;
+                            recorded_end = Some(recorded_end.map_or(last, |old| old.max(last)));
+                        }
                     }
-                    _ => {
-                        let seal = crate::pitr::seal::V5Seal::decode(&seal_bytes)?;
-                        (
-                            seal.entries.first().map(|entry| entry.recorded_at),
-                            seal.entries.last().map(|entry| entry.recorded_at),
-                        )
+                }
+            } else {
+                let mut predecessor = match interval.boundary {
+                    crate::pitr::api::RecoveryChainAnchor::Genesis { archive_epoch_id } => {
+                        crate::pitr::ChainAnchor::Genesis {
+                            archive_epoch_id: crate::pitr::ArchiveEpochId(archive_epoch_id),
+                        }
+                    }
+                    crate::pitr::api::RecoveryChainAnchor::Segment(anchor) => {
+                        crate::pitr::ChainAnchor::Segment(crate::pitr::SegmentAnchor {
+                            segment_id: crate::pitr::SegmentId(anchor.segment_id),
+                            wal_digest: anchor.wal_digest,
+                            seal_digest: anchor.seal_digest,
+                        })
                     }
                 };
-                if let Some(first) = first_recorded_at {
-                    let first = first.as_system_time()?;
-                    recorded_start = Some(recorded_start.map_or(first, |old| old.min(first)));
+                while let Some(metadata) = segments.iter().find(|metadata| {
+                    metadata.key.repository_id == interval.repository_id
+                        && metadata.key.timeline_id.0 == interval.timeline_id
+                        && metadata.key.archive_epoch_id.0 == interval.archive_epoch_id
+                        && metadata.predecessor == predecessor
+                }) {
+                    if let Some(first) = metadata.first_commit_ts {
+                        commit_start = Some(commit_start.map_or(first, |old| old.min(first)));
+                    }
+                    if let Some(last) = metadata.last_commit_ts {
+                        commit_end = Some(commit_end.map_or(last, |old| old.max(last)));
+                    }
+                    let (first_recorded_at, last_recorded_at) = read_seal_time_bounds(metadata)?;
+                    if let Some(first) = first_recorded_at {
+                        let first = first.as_system_time()?;
+                        recorded_start = Some(recorded_start.map_or(first, |old| old.min(first)));
+                    }
+                    if let Some(last) = last_recorded_at {
+                        let last = last.as_system_time()?;
+                        recorded_end = Some(recorded_end.map_or(last, |old| old.max(last)));
+                    }
+                    predecessor = crate::pitr::ChainAnchor::Segment(metadata.anchor);
                 }
-                if let Some(last) = last_recorded_at {
-                    let last = last.as_system_time()?;
-                    recorded_end = Some(recorded_end.map_or(last, |old| old.max(last)));
-                }
-                predecessor = crate::pitr::ChainAnchor::Segment(metadata.anchor);
             }
             interval.commit_bounds = commit_start.zip(commit_end).map(|(start, end)| start..=end);
             interval.recorded_time_bounds = recorded_start
                 .zip(recorded_end)
                 .map(|(start, end)| start..=end);
+            out.push(interval);
         }
-        intervals.sort_by_key(|interval| interval.base_backup_id);
+        out.sort_by_key(|interval| interval.base_backup_id);
 
-        Ok(intervals)
+        Ok(out)
     }
 
     #[cfg(target_os = "linux")]
@@ -3517,14 +3585,69 @@ impl BackupRepository {
                 crate::pitr::LIVE_WAL_V5_LIMITS,
             )
         };
+        let read_seal_entries = |metadata: &crate::pitr::catalog::SegmentMetadata| -> Result<
+            Vec<(u64, crate::pitr::RecordedAt)>,
+        > {
+            let seal_name = crate::pitr::archive::archive_object_name(
+                metadata.key.timeline_id,
+                metadata.key.archive_epoch_id,
+                metadata.key.segment_id,
+                crate::pitr::archive::ArchiveObjectKind::Seal,
+                metadata.seal_digest,
+            );
+            let seal_fd = openat_no_follow(&wal_dir, &seal_name, libc::O_RDONLY, 0)?;
+            let (_, seal_bytes) =
+                crate::pitr::seal::read_seal_file(File::from(seal_fd), Some(metadata.wal_bytes))?;
+            ensure!(
+                Sha256::digest(&seal_bytes).as_slice() == metadata.seal_digest,
+                "PITR restore seal digest mismatch"
+            );
+            match metadata.wal_format_version {
+                crate::wal::format::WAL_FORMAT_VERSION_V7 => {
+                    let seal = crate::pitr::archive::decode_v7_archive_seal(metadata, &seal_bytes)?;
+                    Ok(seal
+                        .entries
+                        .into_iter()
+                        .map(|entry| (entry.commit_ts, entry.recorded_at))
+                        .collect())
+                }
+                crate::wal::format::WAL_FORMAT_VERSION_V8 => {
+                    let seal = crate::pitr::archive::decode_v8_archive_seal(metadata, &seal_bytes)?;
+                    Ok(seal
+                        .entries
+                        .into_iter()
+                        .map(|entry| (entry.commit_ts, entry.recorded_at))
+                        .collect())
+                }
+                _ => {
+                    let seal = crate::pitr::seal::V5Seal::decode(&seal_bytes)?;
+                    ensure!(
+                        seal.entries.len() as u64 == metadata.batch_count
+                            && seal.entries.first().map(|entry| entry.commit_ts)
+                                == metadata.first_commit_ts
+                            && seal.entries.last().map(|entry| entry.commit_ts)
+                                == metadata.last_commit_ts,
+                        "v5 archive seal commit range mismatch"
+                    );
+                    Ok(seal
+                        .entries
+                        .into_iter()
+                        .map(|entry| (entry.commit_ts, entry.recorded_at))
+                        .collect())
+                }
+            }
+        };
+        let lane_chains =
+            crate::pitr::restore::partition_post_base_lane_segments(&base, &segments)?;
+        let safe_max_commit_ts =
+            crate::pitr::restore::multi_lane_safe_covered_commit_ts(&base, &lane_chains);
         let target = match requested_target {
-            crate::pitr::api::RecoveryTarget::Latest => segments
-                .iter()
-                .filter(|metadata| metadata.key.segment_id.0 >= base.boundary_segment_id)
-                .filter_map(|metadata| metadata.last_commit_ts)
-                .max()
-                .map(crate::pitr::restore::PitrRestoreTarget::CommitTs)
-                .unwrap_or(crate::pitr::restore::PitrRestoreTarget::Base),
+            crate::pitr::api::RecoveryTarget::Latest => match safe_max_commit_ts {
+                Some(ts) if base.included_commit_ts != Some(ts) => {
+                    crate::pitr::restore::PitrRestoreTarget::CommitTs(ts)
+                }
+                _ => crate::pitr::restore::PitrRestoreTarget::Base,
+            },
             crate::pitr::api::RecoveryTarget::CommitTs(commit_ts) => {
                 crate::pitr::restore::PitrRestoreTarget::CommitTs(commit_ts)
             }
@@ -3535,18 +3658,29 @@ impl BackupRepository {
                 }
                 .as_system_time()?;
                 let mut resolved = base.included_commit_ts.filter(|_| base_time <= time);
-                for metadata in segments
-                    .iter()
-                    .filter(|metadata| metadata.key.segment_id.0 >= base.boundary_segment_id)
-                {
-                    check_pitr_cancellation(cancellation)?;
-                    for batch in read_batches(metadata)? {
+                let complete_gen_count = lane_chains.values().map(Vec::len).min().unwrap_or(0);
+                // Scan coordinated generations in order using only seal indices.
+                // Each seal enforces non-decreasing `recorded_at`, and coordinated
+                // rotation drains all lanes with a globally non-decreasing clock,
+                // so once any entry exceeds `time` no later generation can match.
+                for gen_idx in 0..complete_gen_count {
+                    let mut gen_exceeded_target = false;
+                    for chain in lane_chains.values() {
                         check_pitr_cancellation(cancellation)?;
-                        if batch.recorded_at.as_system_time()? <= time {
-                            resolved = Some(
-                                resolved.map_or(batch.commit_ts, |old| old.max(batch.commit_ts)),
-                            );
+                        let metadata = &chain[gen_idx];
+                        for (commit_ts, recorded_at) in read_seal_entries(metadata)? {
+                            check_pitr_cancellation(cancellation)?;
+                            if recorded_at.as_system_time()? <= time {
+                                resolved =
+                                    Some(resolved.map_or(commit_ts, |old| old.max(commit_ts)));
+                            } else {
+                                gen_exceeded_target = true;
+                                break;
+                            }
                         }
+                    }
+                    if gen_exceeded_target {
+                        break;
                     }
                 }
                 crate::pitr::restore::PitrRestoreTarget::CommitTs(
@@ -3627,22 +3761,83 @@ impl BackupRepository {
             crate::pitr::restore::PitrRestoreTarget::CommitTs(commit_ts) => commit_ts,
             crate::pitr::restore::PitrRestoreTarget::Base => unreachable!(),
         };
-        for metadata in plan
-            .segment_metadata
-            .iter()
-            .chain(plan.proof_metadata.iter())
-        {
-            check_pitr_cancellation(cancellation)?;
-            let batches = read_batches(metadata)?;
-            for batch in batches {
+        if base.lane_count() >= 2 {
+            for metadata in &plan.proof_metadata {
                 check_pitr_cancellation(cancellation)?;
-                if batch.commit_ts > target_commit_ts {
-                    continue;
+                for batch in read_batches(metadata)? {
+                    check_pitr_cancellation(cancellation)?;
+                    ensure!(
+                        batch.commit_ts > target_commit_ts,
+                        "PITR restore proof segment {} contains commit_ts {} <= target {}",
+                        metadata.key.segment_id.0,
+                        batch.commit_ts,
+                        target_commit_ts
+                    );
                 }
-                engine.apply_pitr_restore_batch_exact(&batch)?;
-                replayed_batches = replayed_batches.saturating_add(1);
-                replayed_bytes = replayed_bytes.saturating_add(metadata.wal_bytes);
-                last_commit_ts = Some(batch.commit_ts);
+            }
+            let min_replay_ts = base.included_commit_ts.unwrap_or(0);
+            for gen_segments in &plan.segment_generations {
+                let mut gen_batches = Vec::new();
+                let mut gen_replayed_bytes = 0_u64;
+                for metadata in gen_segments {
+                    check_pitr_cancellation(cancellation)?;
+                    let batches = read_batches(metadata)?;
+                    let mut prev_ts: Option<u64> = None;
+                    let mut seg_contributed = false;
+                    for batch in batches {
+                        check_pitr_cancellation(cancellation)?;
+                        ensure!(
+                            prev_ts.is_none_or(|prev| batch.commit_ts > prev),
+                            "PITR restore segment {} batches are not strictly ordered",
+                            metadata.key.segment_id.0
+                        );
+                        prev_ts = Some(batch.commit_ts);
+                        if batch.commit_ts > target_commit_ts || batch.commit_ts <= min_replay_ts {
+                            continue;
+                        }
+                        seg_contributed = true;
+                        gen_batches.push(batch);
+                    }
+                    if seg_contributed {
+                        gen_replayed_bytes = gen_replayed_bytes.saturating_add(metadata.wal_bytes);
+                    }
+                }
+                gen_batches.sort_by_key(|batch| batch.commit_ts);
+                for batch in gen_batches {
+                    check_pitr_cancellation(cancellation)?;
+                    ensure!(
+                        last_commit_ts.is_none_or(|last| batch.commit_ts > last),
+                        "PITR restore batches across lanes are not strictly ordered at commit_ts {}",
+                        batch.commit_ts
+                    );
+                    engine.apply_pitr_restore_batch_exact(&batch)?;
+                    replayed_batches = replayed_batches.saturating_add(1);
+                    last_commit_ts = Some(batch.commit_ts);
+                }
+                replayed_bytes = replayed_bytes.saturating_add(gen_replayed_bytes);
+            }
+        } else {
+            for metadata in plan
+                .segment_metadata
+                .iter()
+                .chain(plan.proof_metadata.iter())
+            {
+                check_pitr_cancellation(cancellation)?;
+                let batches = read_batches(metadata)?;
+                let mut applied_any = false;
+                for batch in batches {
+                    check_pitr_cancellation(cancellation)?;
+                    if batch.commit_ts > target_commit_ts {
+                        continue;
+                    }
+                    engine.apply_pitr_restore_batch_exact(&batch)?;
+                    applied_any = true;
+                    replayed_batches = replayed_batches.saturating_add(1);
+                    last_commit_ts = Some(batch.commit_ts);
+                }
+                if applied_any {
+                    replayed_bytes = replayed_bytes.saturating_add(metadata.wal_bytes);
+                }
             }
         }
         // Cancellation is no longer observed once finalization begins: the
@@ -5348,6 +5543,10 @@ impl crate::lsm_storage::LsmStorageInner {
                 "PITR base metadata identity does not match the engine state"
             );
             ensure!(
+                state.wal_lane_count == base.lane_count(),
+                "PITR base lane count does not match the engine state"
+            );
+            ensure!(
                 base.boundary_segment_id < state.next_segment_id,
                 "PITR base boundary is beyond the engine publication frontier"
             );
@@ -5356,6 +5555,19 @@ impl crate::lsm_storage::LsmStorageInner {
                     base.boundary_anchor == anchor,
                     "PITR base boundary anchor does not match the engine state"
                 );
+            }
+            if base.lane_count() >= 2 {
+                for (&lane_id, &lb) in &base.lane_boundaries {
+                    ensure!(
+                        lb.boundary_segment_id < state.next_segment_id,
+                        "PITR base lane {lane_id} boundary is beyond the engine publication frontier"
+                    );
+                    ensure!(
+                        state.lane_predecessor_anchors.get(&lane_id).copied()
+                            == Some(lb.boundary_anchor),
+                        "PITR base lane {lane_id} boundary anchor does not match the engine state"
+                    );
+                }
             }
             if let Some(included) = base.included_commit_ts {
                 // The epoch's `last_commit_anchor` only advances on seal
@@ -7515,6 +7727,7 @@ mod tests {
             boundary_anchor: crate::pitr::manifest::PersistedChainAnchor::Genesis {
                 archive_epoch_id: [3; 16],
             },
+            lane_boundaries: std::collections::BTreeMap::new(),
             base_recorded_at: crate::pitr::manifest::PersistedRecordedAt { secs: 1, nanos: 0 },
             time_anchor: crate::pitr::base::PitrBaseTimeAnchor::Observed {
                 commit_ts: None,
@@ -7646,6 +7859,7 @@ mod tests {
             boundary_anchor: crate::pitr::manifest::PersistedChainAnchor::Genesis {
                 archive_epoch_id: archive_epoch_id.0,
             },
+            lane_boundaries: std::collections::BTreeMap::new(),
             base_recorded_at,
             time_anchor: crate::pitr::base::PitrBaseTimeAnchor::Observed {
                 commit_ts: None,
@@ -7770,6 +7984,7 @@ mod tests {
             boundary_anchor: crate::pitr::manifest::PersistedChainAnchor::Genesis {
                 archive_epoch_id: [3; 16],
             },
+            lane_boundaries: std::collections::BTreeMap::new(),
             base_recorded_at: crate::pitr::manifest::PersistedRecordedAt { secs: 1, nanos: 0 },
             time_anchor: crate::pitr::base::PitrBaseTimeAnchor::Observed {
                 commit_ts: None,
@@ -7906,6 +8121,7 @@ mod tests {
                 boundary_anchor: crate::pitr::manifest::PersistedChainAnchor::Genesis {
                     archive_epoch_id: [3; 16],
                 },
+                lane_boundaries: std::collections::BTreeMap::new(),
                 base_recorded_at: crate::pitr::manifest::PersistedRecordedAt { secs: 1, nanos: 0 },
                 time_anchor: crate::pitr::base::PitrBaseTimeAnchor::Observed {
                     commit_ts: None,
