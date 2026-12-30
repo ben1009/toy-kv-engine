@@ -5439,6 +5439,11 @@ pub struct MemTable {
     /// is flushed and dropped (instead of accumulating until WAL reclamation).
     #[cfg(target_os = "linux")]
     wal_v8_seal_index_reservations: Mutex<Vec<crate::wal::v7::admission::WalV7Reservation>>,
+    /// Per-lane read-only sealing reservation owners retained when a multi-lane
+    /// V8 active MemTable is recovered in durable `Sealing` or active `Abandoned`
+    /// state so `resume_pitr` can validate and transfer each lane's reservations.
+    #[cfg(target_os = "linux")]
+    wal_v8_sealing_lane_owners: Vec<Arc<crate::wal::v8::resource::WalV8ReservationOwner>>,
     /// Physical length and ticket count of a read-only sealed v8 source.
     wal_v8_sealed_boundary: Option<crate::pitr::manifest::ImmutableBoundary>,
     /// Terminal cursor retained while a durable Sealing source is recovered
@@ -5520,6 +5525,8 @@ impl MemTable {
             v8_incremental_seal: Mutex::new(None),
             #[cfg(target_os = "linux")]
             wal_v8_seal_index_reservations: Mutex::new(Vec::new()),
+            #[cfg(target_os = "linux")]
+            wal_v8_sealing_lane_owners: Vec::new(),
             wal_v8_sealed_boundary: None,
             wal_v7_sealing_frontier: None,
             wal_v7_reservation_owner: None,
@@ -6454,6 +6461,32 @@ impl MemTable {
         self.wal_v8_reservation_owner = Some(owner);
 
         Ok(())
+    }
+
+    pub(crate) fn is_read_only_v8_source(&self) -> bool {
+        self.wal_v8_source && self.wal.is_none()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn attach_v8_multi_lane_sealing_owners(
+        &mut self,
+        owners: Vec<Arc<crate::wal::v8::resource::WalV8ReservationOwner>>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            !owners.is_empty(),
+            "multi-lane v8 sealing recovery requires at least one lane owner"
+        );
+        self.attach_v8_reservation_owner(Arc::clone(&owners[0]))?;
+        self.wal_v8_sealing_lane_owners = owners;
+
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn wal_v8_sealing_lane_owners(
+        &self,
+    ) -> &[Arc<crate::wal::v8::resource::WalV8ReservationOwner>] {
+        &self.wal_v8_sealing_lane_owners
     }
 
     #[allow(dead_code)]

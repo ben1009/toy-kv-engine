@@ -1919,6 +1919,267 @@ mod v8_compatibility_guard_tests {
             assert!(Manifest::recover(&path).is_err());
         }
     }
+
+    #[test]
+    fn multi_lane_segment_sealed_torn_tail_recovery_truncates_authorized_and_rejects_unauthorized()
+    {
+        use std::io::Write as _;
+
+        use crate::pitr::manifest::{
+            ActiveBoundary, ImmutableBoundary, MultiLaneSealStartEntry,
+            MultiLaneSegmentSealedEntry, PersistedChainAnchor, PersistedCommitAnchor,
+            PersistedPitrConfig, PersistedRecordedAt, PitrManifestRecord, PitrWalFormat,
+        };
+
+        let state_lock = parking_lot::Mutex::new(());
+        let repo_id = [11; 16];
+        let timeline_id = [12; 16];
+        let epoch_id = [13; 16];
+
+        let mut base_records = vec![
+            ManifestRecord::Pitr(PitrManifestRecord::EnableIntentMultiLane {
+                repository_id: repo_id,
+                timeline_id,
+                archive_epoch_id: epoch_id,
+                config: PersistedPitrConfig {
+                    archive_interval_ms: 1000,
+                    max_segment_bytes: 256 * 1024,
+                    max_unarchived_bytes: 4 * 1024 * 1024,
+                    max_source_spool_bytes: 8 * 1024 * 1024,
+                },
+                wal_lane_count: 2,
+            }),
+            ManifestRecord::NewPitrMemtable {
+                id: 1,
+                segment_id: 0,
+            },
+        ];
+        let lane_boundaries = (0_u8..2_u8)
+            .map(|lane_id| {
+                let seg_id = u64::from(lane_id);
+                let genesis_header = crate::wal::v8::codec::WalV8Header {
+                    timeline_id: crate::pitr::TimelineId(timeline_id),
+                    archive_epoch_id: crate::pitr::ArchiveEpochId(epoch_id),
+                    segment_id: crate::pitr::SegmentId(seg_id),
+                    predecessor: crate::pitr::ChainAnchor::Genesis {
+                        archive_epoch_id: crate::pitr::ArchiveEpochId(epoch_id),
+                    },
+                    incarnation: [20 + lane_id; 16],
+                    flags: crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE,
+                    lane_id,
+                    lane_count: 2,
+                };
+                (
+                    lane_id,
+                    ActiveBoundary {
+                        timeline_id,
+                        archive_epoch_id: epoch_id,
+                        segment_id: seg_id,
+                        incarnation: [20 + lane_id; 16],
+                        wal_format: PitrWalFormat::V8,
+                        wal_header_flags: crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE,
+                        lane_id,
+                        lane_count: 2,
+                        ticket_end: 0,
+                        durable_end: 4096,
+                        last_commit_ts: 0,
+                        prefix_digest: genesis_header.initial_prefix_digest().unwrap(),
+                    },
+                )
+            })
+            .collect();
+        base_records.push(ManifestRecord::Pitr(
+            PitrManifestRecord::EnableCompleteMultiLane { lane_boundaries },
+        ));
+        for lane_id in 0_u8..2_u8 {
+            let seg_id = u64::from(lane_id);
+            base_records.push(ManifestRecord::Pitr(
+                PitrManifestRecord::LaneActiveBoundaryAdvanced {
+                    boundary: ActiveBoundary {
+                        timeline_id,
+                        archive_epoch_id: epoch_id,
+                        segment_id: seg_id,
+                        incarnation: [20 + lane_id; 16],
+                        wal_format: PitrWalFormat::V8,
+                        wal_header_flags: crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE,
+                        lane_id,
+                        lane_count: 2,
+                        ticket_end: 1,
+                        durable_end: 12288,
+                        last_commit_ts: 20 + u64::from(lane_id),
+                        prefix_digest: [30 + lane_id; 32],
+                    },
+                },
+            ));
+        }
+
+        let seal_start = (0_u8..2_u8)
+            .map(|lane_id| {
+                let seg_id = u64::from(lane_id);
+                let imm = ImmutableBoundary {
+                    active: ActiveBoundary {
+                        timeline_id,
+                        archive_epoch_id: epoch_id,
+                        segment_id: seg_id,
+                        incarnation: [20 + lane_id; 16],
+                        wal_format: PitrWalFormat::V8,
+                        wal_header_flags: crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE,
+                        lane_id,
+                        lane_count: 2,
+                        ticket_end: 1,
+                        durable_end: 12288,
+                        last_commit_ts: 20 + u64::from(lane_id),
+                        prefix_digest: [30 + lane_id; 32],
+                    },
+                    sealed_end: 16384,
+                    terminal_frontier_digest: [40 + lane_id; 32],
+                    wal_digest: [50 + lane_id; 32],
+                };
+                (
+                    lane_id,
+                    MultiLaneSealStartEntry {
+                        segment_id: seg_id,
+                        successor_segment_id: 2 + u64::from(lane_id),
+                        immutable_boundary: imm,
+                    },
+                )
+            })
+            .collect();
+        let seal_start_record =
+            ManifestRecord::Pitr(PitrManifestRecord::MultiLaneSealStarted { lanes: seal_start });
+
+        let sealed_lanes = (0_u8..2_u8)
+            .map(|lane_id| {
+                let seg_id = u64::from(lane_id);
+                let succ_id = 2 + u64::from(lane_id);
+                let anchor = PersistedChainAnchor::Segment {
+                    segment_id: seg_id,
+                    wal_digest: [50 + lane_id; 32],
+                    seal_digest: [60 + lane_id; 32],
+                };
+                let header = crate::wal::v8::codec::WalV8Header {
+                    timeline_id: crate::pitr::TimelineId(timeline_id),
+                    archive_epoch_id: crate::pitr::ArchiveEpochId(epoch_id),
+                    segment_id: crate::pitr::SegmentId(succ_id),
+                    predecessor: crate::pitr::ChainAnchor::Segment(crate::pitr::SegmentAnchor {
+                        segment_id: crate::pitr::SegmentId(seg_id),
+                        wal_digest: [50 + lane_id; 32],
+                        seal_digest: [60 + lane_id; 32],
+                    }),
+                    incarnation: [70 + lane_id; 16],
+                    flags: crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE,
+                    lane_id,
+                    lane_count: 2,
+                };
+                let succ = ActiveBoundary {
+                    timeline_id,
+                    archive_epoch_id: epoch_id,
+                    segment_id: succ_id,
+                    incarnation: [70 + lane_id; 16],
+                    wal_format: PitrWalFormat::V8,
+                    wal_header_flags: crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE,
+                    lane_id,
+                    lane_count: 2,
+                    ticket_end: 0,
+                    durable_end: 4096,
+                    last_commit_ts: 0,
+                    prefix_digest: header.initial_prefix_digest().unwrap(),
+                };
+                (
+                    lane_id,
+                    MultiLaneSegmentSealedEntry {
+                        segment_id: seg_id,
+                        segment_anchor: anchor,
+                        successor_active_boundary: succ,
+                    },
+                )
+            })
+            .collect();
+        let rec_at = PersistedRecordedAt {
+            secs: 200,
+            nanos: 0,
+        };
+        let entry_digest =
+            crate::pitr::commit_time_entry_digest(crate::pitr::CommitTimeHighWater {
+                archive_epoch_id: crate::pitr::ArchiveEpochId(epoch_id),
+                segment_id: crate::pitr::SegmentId(1),
+                commit_ts: 21,
+                recorded_at: crate::pitr::RecordedAt {
+                    secs: 200,
+                    nanos: 0,
+                },
+                entry_digest: [0; 32],
+            });
+        let sealed_record = ManifestRecord::Pitr(PitrManifestRecord::MultiLaneSegmentSealed {
+            lanes: sealed_lanes,
+            last_recorded_at: Some(rec_at),
+            last_commit_anchor: Some(PersistedCommitAnchor {
+                segment_id: 1,
+                commit_ts: 21,
+                recorded_at: rec_at,
+                entry_digest,
+            }),
+        });
+        let sealed_encoded = serde_json::to_vec(&sealed_record).unwrap();
+
+        let write_and_append_tail = |records: &[ManifestRecord], tail: &[u8]| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("MANIFEST");
+            let manifest = Manifest::create(&path).unwrap();
+            manifest
+                .publish_multi_lane_compatibility_guard(snapshot(1))
+                .unwrap();
+            manifest.add_records(&state_lock.lock(), records).unwrap();
+            {
+                let mut file = manifest.file.lock();
+                file.write_all(tail).unwrap();
+                file.sync_all().unwrap();
+            }
+            drop(manifest);
+            (dir, path)
+        };
+
+        // Unauthorized: no MultiLaneSealStarted yet.
+        const DISC_LEN: usize = b"{\"Pitr\":{\"MultiLaneSegmentSealed\"".len();
+        const LANES_LEN: usize = b"{\"Pitr\":{\"MultiLaneSegmentSealed\":{\"lanes\":{".len();
+        let (_dir, path) = write_and_append_tail(&base_records, &sealed_encoded[..LANES_LEN]);
+        assert!(Manifest::recover(&path).is_err());
+
+        // Authorized cuts when all lanes are in Sealing.
+        let mut sealing_records = base_records;
+        sealing_records.push(seal_start_record);
+        for cut in [
+            DISC_LEN,
+            LANES_LEN,
+            sealed_encoded.len() / 2,
+            sealed_encoded.len() - 1,
+        ] {
+            let (_dir, path) = write_and_append_tail(&sealing_records, &sealed_encoded[..cut]);
+            let (_, recovered) = Manifest::recover(&path).unwrap();
+            assert!(matches!(
+                recovered.last(),
+                Some(ManifestRecord::Pitr(
+                    PitrManifestRecord::MultiLaneSealStarted { .. }
+                ))
+            ));
+        }
+
+        // Unauthorized: malformed field key and ambiguous short prefixes.
+        for bad_tail in [
+            b"{\"Pitr\":{\"MultiLaneSegmentSealed\":{\"bogus\":".as_slice(),
+            b"{".as_slice(),
+            b"{\"Pitr\":{\"MultiLane".as_slice(),
+        ] {
+            let (_dir, path) = write_and_append_tail(&sealing_records, bad_tail);
+            assert!(Manifest::recover(&path).is_err());
+        }
+
+        // Unauthorized: already MultiLaneSegmentSealed.
+        let mut already_sealed = sealing_records;
+        already_sealed.push(sealed_record);
+        let (_dir, path) = write_and_append_tail(&already_sealed, &sealed_encoded[..LANES_LEN]);
+        assert!(Manifest::recover(&path).is_err());
+    }
 }
 
 #[cfg(test)]
@@ -2831,11 +3092,15 @@ impl Manifest {
                                 records,
                                 &buf[valid_len..],
                             )
+                            || Self::is_recoverable_multi_lane_segment_sealed_tail(
+                                records,
+                                &buf[valid_len..],
+                            )
                             || Self::is_recoverable_multi_lane_reclaimed_tail(
                                 records,
                                 &buf[valid_len..],
                             ),
-                        "manifest ends in an incomplete record outside an authorized SegmentSealed, multi-lane enable, or multi-lane reclamation transition"
+                        "manifest ends in an incomplete record outside an authorized SegmentSealed, multi-lane enable, multi-lane seal, or multi-lane reclamation transition"
                     );
                     // SegmentSealed is reconstructible from its preceding
                     // durable sealing intent and the frozen source/seal files.
@@ -3005,19 +3270,15 @@ impl Manifest {
         false
     }
 
-    fn is_recoverable_multi_lane_reclaimed_tail(records: &[ManifestRecord], tail: &[u8]) -> bool {
-        use std::collections::{BTreeMap, BTreeSet};
+    fn replay_pitr_state_and_memtables_for_tail(
+        records: &[ManifestRecord],
+    ) -> Option<(
+        crate::pitr::manifest::PitrState,
+        std::collections::BTreeMap<usize, u64>,
+    )> {
+        use std::collections::BTreeMap;
 
-        use crate::pitr::manifest::{
-            ObligationState, PitrState, replay_pitr_records_for_engine_recovery,
-        };
-
-        const DISCRIMINATOR: &[u8] = b"{\"Pitr\":{\"MultiLaneSegmentsReclaimed\"";
-
-        let tail = tail.trim_ascii_start();
-        if !tail.starts_with(DISCRIMINATOR) {
-            return false;
-        }
+        use crate::pitr::manifest::{PitrState, replay_pitr_records_for_engine_recovery};
 
         let start_idx = records
             .iter()
@@ -3075,13 +3336,80 @@ impl Manifest {
                     let std::result::Result::Ok(next_state) =
                         replay_pitr_records_for_engine_recovery(replay_iter)
                     else {
-                        return false;
+                        return None;
                     };
                     pitr_state = next_state;
                 }
                 _ => {}
             }
         }
+
+        Some((pitr_state, pitr_memtable_segments))
+    }
+
+    fn is_recoverable_multi_lane_segment_sealed_tail(
+        records: &[ManifestRecord],
+        tail: &[u8],
+    ) -> bool {
+        use crate::pitr::manifest::{ObligationState, PitrMode, PitrWalFormat};
+
+        const DISCRIMINATOR: &[u8] = b"{\"Pitr\":{\"MultiLaneSegmentSealed\"";
+        const LANES_PREFIX: &[u8] = b"{\"Pitr\":{\"MultiLaneSegmentSealed\":{\"lanes\":{";
+
+        let tail = tail.trim_ascii_start();
+        if !tail.starts_with(DISCRIMINATOR)
+            || (!LANES_PREFIX.starts_with(tail) && !tail.starts_with(LANES_PREFIX))
+        {
+            return false;
+        }
+
+        let Some((pitr_state, _)) = Self::replay_pitr_state_and_memtables_for_tail(records) else {
+            return false;
+        };
+        let lane_count = pitr_state.wal_lane_count;
+        if lane_count < 2
+            || pitr_state.lane_boundaries.len() != usize::from(lane_count)
+            || !matches!(
+                pitr_state.mode,
+                PitrMode::Enabled | PitrMode::ReconciliationRequired
+            )
+        {
+            return false;
+        }
+
+        (0..lane_count).all(|lane_id| {
+            let Some(boundary) = pitr_state.lane_boundaries.get(&lane_id) else {
+                return false;
+            };
+            pitr_state
+                .obligations
+                .get(&boundary.segment_id)
+                .is_some_and(|ob| {
+                    ob.state == ObligationState::Sealing
+                        && ob.lane_id == lane_id
+                        && ob.wal_format == PitrWalFormat::V8
+                        && ob.immutable_boundary.is_some()
+                })
+        })
+    }
+
+    fn is_recoverable_multi_lane_reclaimed_tail(records: &[ManifestRecord], tail: &[u8]) -> bool {
+        use std::collections::BTreeSet;
+
+        use crate::pitr::manifest::ObligationState;
+
+        const DISCRIMINATOR: &[u8] = b"{\"Pitr\":{\"MultiLaneSegmentsReclaimed\"";
+
+        let tail = tail.trim_ascii_start();
+        if !tail.starts_with(DISCRIMINATOR) {
+            return false;
+        }
+
+        let Some((pitr_state, pitr_memtable_segments)) =
+            Self::replay_pitr_state_and_memtables_for_tail(records)
+        else {
+            return false;
+        };
 
         let lane_count = pitr_state.wal_lane_count;
         if lane_count < 2
@@ -3242,6 +3570,16 @@ impl Manifest {
         });
 
         #[cfg(feature = "chaos-testing")]
+        let multi_lane_segment_sealed_batch = records.iter().any(|record| {
+            matches!(
+                record,
+                ManifestRecord::Pitr(
+                    crate::pitr::manifest::PitrManifestRecord::MultiLaneSegmentSealed { .. }
+                )
+            )
+        });
+
+        #[cfg(feature = "chaos-testing")]
         let append_bytes = if segment_sealed_batch
             && std::env::var(crate::chaos::failpoint::PARALLEL_WAL_CRASH_POINT_ENV).is_ok_and(
                 |configured| configured == "pitr.manifest.after_segment_sealed_partial_append",
@@ -3254,6 +3592,23 @@ impl Manifest {
             );
             // Earlier occurrences return normally. Complete their suffix
             // without appending the already-written prefix a second time.
+            &append_bytes[partial_len..]
+        } else if multi_lane_segment_sealed_batch
+            && std::env::var(crate::chaos::failpoint::PARALLEL_WAL_CRASH_POINT_ENV).is_ok_and(
+                |configured| {
+                    configured == "pitr.manifest.after_multi_lane_segment_sealed_partial_append"
+                },
+            )
+        {
+            const SEALED_DISC: usize = b"{\"Pitr\":{\"MultiLaneSegmentSealed\"".len();
+            let partial_len = (append_bytes.len() / 2)
+                .max(SEALED_DISC)
+                .min(append_bytes.len().saturating_sub(1));
+            file.write_all(&append_bytes[..partial_len])?;
+            file.sync_all()?;
+            crate::chaos::failpoint::wal_crash_point(
+                "pitr.manifest.after_multi_lane_segment_sealed_partial_append",
+            );
             &append_bytes[partial_len..]
         } else if multi_lane_reclaimed_batch
             && std::env::var(crate::chaos::failpoint::PARALLEL_WAL_CRASH_POINT_ENV).is_ok_and(
