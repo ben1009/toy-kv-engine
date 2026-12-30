@@ -1,0 +1,29 @@
+{
+  "ssd0": {
+    "label": "ssd0",
+    "write_mib_s": 183.55,
+    "write_iops": 11747.1,
+    "write_clat_mean_us": 106.79,
+    "write_clat_p99_us": 407.55,
+    "fdatasync_mean_us": 232.54,
+    "fdatasync_p99_us": 440.32
+  },
+  "ssd1": {
+    "label": "ssd1",
+    "write_mib_s": 186.99,
+    "write_iops": 11967.6,
+    "write_clat_mean_us": 100.96,
+    "write_clat_p99_us": 346.11,
+    "fdatasync_mean_us": 232.11,
+    "fdatasync_p99_us": 501.76
+  },
+  "bw_diff_ratio": 0.0184,
+  "fsync_diff_ratio": 0.0018,
+  "thresholds": {
+    "min_bw_mib_s": 120.0,
+    "max_bw_diff_ratio": 0.2,
+    "max_fsync_diff_ratio": 0.25,
+    "max_fdatasync_mean_us": 350.0
+  },
+  "symmetric": true
+}
