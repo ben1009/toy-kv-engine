@@ -27,6 +27,7 @@ Same-host symmetric dual-SSD acceptance for PR #968 (`feat(wal): add per-lane du
 - `ssd1` (`/dev/nvme1n1`, `st_dev=66309`): `191.79 MiB/s`, `12274.3 IOPS`, write clat mean `103.41 µs` (p99 `370.69 µs`), `fdatasync` mean **`221.35 µs`** (p99 `428.03 µs`)
 - Upfront `fio` symmetry gate (`bs=16k numjobs=4 direct=1 fdatasync=1 sync runtime=5s`): `bw_diff_ratio = 0.0078` (**0.78%**, limit `<= 20%`), `fsync_diff_ratio = 0.0251` (**2.51%**, limit `<= 25%`), `symmetric = true`
 - Sampling methodology (estimated per-op rates): `Worker CPU (µs/op)`, `B/op`, and `IOPS/op` are **estimates** computed by dividing each mid-run `/proc` + `/proc/diskstats` sampling-window rate (`sample_dt_s ≈ 1.0 s`) by the full-run `ops_per_sec` reported by `write-perf`. Runs used `--warmup-secs 0`.
+- Sampling-window RSS scope: `RSS (MiB)` (`peak_rss_mib`) is the **maximum RSS observed during the ~1 s mid-run telemetry sampling window**, not the full process lifetime peak RSS. In dynamic runs, telemetry sampling typically stops around ~1.85 s, before the final phase begins.
 - Counterbalanced round orders (all 10 suites): `r1=(A,B,C,D,E,F,G)`, `r2=(G,E,C,A,F,D,B)`, `r3=(D,G,B,E,A,C,F)`, `r4=(C,F,E,G,B,A,D)`.
 - Steady outlier disclosure: zero rounds deviated `>10%` below the median of the other 3 rounds.
 
@@ -96,9 +97,13 @@ Same-host symmetric dual-SSD acceptance for PR #968 (`feat(wal): add per-lane du
 
 Each dynamic run keeps a single `KvEngine` open and switches active client concurrency instantaneously via `tokio::sync::watch`. For every phase, `first_16` and `first_64` latencies are **unconditionally sampled** regardless of `latency_sample_every`.
 
+> **Latency aggregation & cross-phase accounting note:** In all three dynamic tables below, `Phase P99`, `first_16 P50 / P99 / Max`, and `first_64 P50 / P99 / Max` are **medians of per-run statistics** across the 4 rounds (not the overall observed maximum across rounds; see Key Findings item 2 for worst observed post-drop maxima). Additionally, in the archived harness patch `write-perf-hysteresis-bench.patch`, `if finished_phase == p_idx { slot.ops_in_phase += 1; }` excluded operations that started in phase `p` and completed in phase `p+1` (internal phase boundaries) from `ops_in_phase` and therefore from run-wide `ops` (**`38,994` internal cross-phase completions across all `84/84` formal dynamic runs**; steady suites are unaffected). See **Notes** for provenance details.
+
 ### `dyn_c1_c1024_c1` (C1 -> C1024 -> C1, `1:500,1024:1500,1:1000`, `latency_sample_every=1`)
 
-| Phase | Clients | Arm | Med TPS | TPS vs `A` (wins) | Phase P99 (ms) | `first_16` P50 / P99 / Max (ms) | `first_64` P50 / P99 / Max (ms) | Diag `enter` / `exit` | Diag `hold_starts` / `inf_drop` |
+*Latency columns below report medians of per-run statistics across 4 rounds.*
+
+| Phase | Clients | Arm | Med TPS | TPS vs `A` (wins) | Med Phase P99 (ms) | Med `first_16` P50 / P99 / Max (ms) | Med `first_64` P50 / P99 / Max (ms) | Diag `enter` / `exit` | Diag `hold_starts` / `inf_drop` |
 | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | p0 | 1 | A | 5,787.9 | baseline | 0.733 | 0.869 / 2.053 / 2.053 | 0.586 / 1.672 / 2.053 | — | — |
 | p0 | 1 | B | 2,794.1 | `-52.39%` (0/4) | 1.043 | 1.100 / 2.186 / 2.186 | 0.787 / 1.882 / 2.186 | 0 / 0 | 1,443 / 0 |
@@ -124,7 +129,9 @@ Each dynamic run keeps a single `KvEngine` open and switches active client concu
 
 ### `dyn_c16_c128_c16` (C16 -> C128 -> C16, `16:500,128:1500,16:1000`, `latency_sample_every=1`)
 
-| Phase | Clients | Arm | Med TPS | TPS vs `A` (wins) | Phase P99 (ms) | `first_16` P50 / P99 / Max (ms) | `first_64` P50 / P99 / Max (ms) | Diag `enter` / `exit` | Diag `hold_starts` / `inf_drop` |
+*Latency columns below report medians of per-run statistics across 4 rounds.*
+
+| Phase | Clients | Arm | Med TPS | TPS vs `A` (wins) | Med Phase P99 (ms) | Med `first_16` P50 / P99 / Max (ms) | Med `first_64` P50 / P99 / Max (ms) | Diag `enter` / `exit` | Diag `hold_starts` / `inf_drop` |
 | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | p0 | 16 | A | 61,721.1 | baseline | 0.957 | 2.194 / 2.506 / 2.506 | 2.220 / 3.089 / 3.276 | — | — |
 | p0 | 16 | B | 40,130.7 | `-36.97%` (0/4) | 0.987 | 2.422 / 2.447 / 2.447 | 2.290 / 3.139 / 3.141 | 0 / 0 | 5,088 / 0 |
@@ -150,7 +157,9 @@ Each dynamic run keeps a single `KvEngine` open and switches active client concu
 
 ### `dyn_c32_c64_cycle` (C32 <-> C64 (×3), `32:500,64:500,32:500,64:500,32:500,64:500`, `latency_sample_every=10`)
 
-| Phase | Clients | Arm | Med TPS | TPS vs `A` (wins) | Phase P99 (ms) | `first_16` P50 / P99 / Max (ms) | `first_64` P50 / P99 / Max (ms) | Diag `enter` / `exit` | Diag `hold_starts` / `inf_drop` |
+*Latency columns below report medians of per-run statistics across 4 rounds.*
+
+| Phase | Clients | Arm | Med TPS | TPS vs `A` (wins) | Med Phase P99 (ms) | Med `first_16` P50 / P99 / Max (ms) | Med `first_64` P50 / P99 / Max (ms) | Diag `enter` / `exit` | Diag `hold_starts` / `inf_drop` |
 | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | p0 | 32 | A | 92,365.5 | baseline | 2.048 | 2.840 / 2.876 / 2.876 | 2.520 / 2.906 / 2.916 | — | — |
 | p0 | 32 | B | 76,236.6 | `-18.90%` (0/4) | 0.949 | 2.378 / 2.421 / 2.421 | 2.359 / 3.032 / 3.088 | 0 / 0 | 7,317 / 0 |
@@ -352,7 +361,7 @@ Each dynamic run keeps a single `KvEngine` open and switches active client concu
 ## Key Findings & Takeaways
 
 1. **Dual-threshold hysteresis beats single-threshold `C` (`p16_c16`) with zero low-concurrency regression:** Both `E` (`h16_4`: `c1=-0.06%`, `c16=+1.69%`, `c32=+1.59%`, `c64=+11.28%`, `c128=+17.16%`, `c512=+26.46%`, `c1024=+26.19%`) and `G` (`h12_4`: `c1=-0.78%`, `c16=+1.45%`, `c32=+3.09%`, `c64=+16.09%`, `c128=+20.21%`, `c512=+29.30%`, `c1024=+28.15%`) kept all low-concurrency levels flat/positive — completely avoiding `D` (`p4_c8`)'s `-21.28%` `c16` and `-12.02%` `c32` drops — while lifting `c1024` retention from `58.6%` (`C`) to **`68.1%` (`E`)** and **`73.7%` (`G`)**.
-2. **Clean, fast recovery on sudden load drop:** In `dyn_c1_c1024_c1` phase `p2` (`C=1`), post-drop `first_16` P50/P99/Max was `0.143 / 0.243 / 0.243 ms` for `E` (`enter=0 / exit=3`) and `0.129 / 0.270 / 0.270 ms` for `G` (`enter=0 / exit=4`, `0` holds), versus `0.317 / 1.197 / 1.197 ms` for static `B` and `0.112 / 0.172 / 0.172 ms` for off `A`. `finish_publish` exited `High` cleanly with no stuck state.
+2. **Clean, fast recovery on sudden load drop:** In `dyn_c1_c1024_c1` phase `p2` (`C=1`), the **medians of per-run `first_16` P50 / P99 / Max** across the 4 rounds were `0.143 / 0.243 / 0.243 ms` for `E` (`enter=0 / exit=3`) and `0.129 / 0.270 / 0.270 ms` for `G` (`enter=0 / exit=4`, `0` holds), versus `0.317 / 1.197 / 1.197 ms` for static `B` and `0.112 / 0.172 / 0.172 ms` for off `A`. The **worst observed post-drop `first_16_max_ms`** across all 4 rounds (from `dynamic_phases.csv`) were `A`: `3.193 ms` (`3.192715 ms`), `B`: `2.049 ms` (`2.049438 ms`), `E`: `4.051 ms` (`4.051023 ms`, round 2), and `G`: `0.760 ms` (`0.759596 ms`). `finish_publish` exited `High` cleanly with no stuck state; these results do not establish the root cause of `E`'s slower round-2 operation.
 3. **Lowering `exit` from `8` (`F`) to `4` (`E`) helps, but batch retirement still drains lanes below `exit=4`:** At steady `c1024`, `E` (`h16_4`) recorded `1,253` enter/exit cycles (`292` `inflight_dropped`) vs `1,504` (`400` `inflight_dropped`) for `F` (`h16_8`), lifting `c1024` retention from `64.0%` to `68.1%` and `c128` retention from `36.2%` to `43.8%`. However, under `dyn_c16_c128_c16` `p1` (`C=128`), `E` still toggled `4,906 / 4,904` times (and `5,999` across `dyn_c32_c64_cycle`, `G`: `12,953`), confirming that durability batch retirement frequently drains instantaneous `lane_inflight` to `<= 4` even during sustained high load.
 4. **Default recommendation & next step:** Keep production defaults unchanged. Pure inflight hysteresis (`G`: `h12_4`) is the best balanced candidate tested so far (`73.7%` `c1024` retention, zero low-concurrency regression, clean drop recovery). Reaching `85%–90%+` retention without `D`'s `c16` penalty likely requires preventing transient batch-retirement drains from immediately resetting `High` (e.g., a short minimum `High` hold duration or consecutive low-inflight exit count).
 
@@ -361,3 +370,5 @@ Each dynamic run keeps a single `KvEngine` open and switches active client concu
 1. All 340 runs passed strict WAL metadata validation (`v8_header_flags=3`, `v8_data_backend="worker"`, distinct `st_dev` placement for even/odd lanes).
 2. All 60 diagnostic runs closed `hold_starts - sum(releases) == 0`.
 3. `v8_placement_gate_diagnostics` uses active-memtable counters; all runs used multi-lane `1 GiB` non-rotating segments with `--warmup-secs 0`.
+4. **Archived dynamic cross-phase completion caveat (provenance):** In the archived `write-perf-hysteresis-bench.patch` (kept byte-identical to match `builds.json` SHA-256 `5c84b092d546b5fc352230fd7a9bc69028d7b554c3027f5d0b944f1b5fc64e32`), `if finished_phase == p_idx { slot.ops_in_phase += 1; }` excluded operations crossing internal phase boundaries from `ops_in_phase`, and therefore from run-wide `ops` (and classified them under post-deadline drain accounting). Across all `84/84` formal dynamic runs, `sum(ops_total - ops)` over non-final phases in `dynamic_phases.csv` totals **`38,994` internal cross-phase completions**. Steady suites (`196` runs) are unaffected. Future harness patches will track a separate run-wide completion count against the final stop phase while preserving start-phase attribution for phase latency samples.
+5. **Archived runner RSS scope & `proc.wait()` caveat (provenance):** Archived `run_hysteresis_ab.py` is preserved verbatim to match the executed matrix. Its `peak_rss_mib` field records only the maximum RSS observed during the ~1 s mid-run sampling window (ending around ~1.85 s in dynamic runs, before the final phase), not the full process lifetime peak RSS. It also called `proc.wait()` without a timeout; all 340 runs completed cleanly without stalls. Future runners will continue RSS sampling until process exit (or rename the field to `sample_window_peak_rss_mib`) and pass a bounded timeout covering measurement + 30 s `TIMED_DRAIN_TIMEOUT` + engine shutdown so `TimeoutExpired` triggers child termination in `finally`.
