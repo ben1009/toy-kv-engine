@@ -3585,15 +3585,62 @@ impl BackupRepository {
                 crate::pitr::LIVE_WAL_V5_LIMITS,
             )
         };
+        let read_seal_entries = |metadata: &crate::pitr::catalog::SegmentMetadata| -> Result<
+            Vec<(u64, crate::pitr::RecordedAt)>,
+        > {
+            let seal_name = crate::pitr::archive::archive_object_name(
+                metadata.key.timeline_id,
+                metadata.key.archive_epoch_id,
+                metadata.key.segment_id,
+                crate::pitr::archive::ArchiveObjectKind::Seal,
+                metadata.seal_digest,
+            );
+            let seal_fd = openat_no_follow(&wal_dir, &seal_name, libc::O_RDONLY, 0)?;
+            let (_, seal_bytes) =
+                crate::pitr::seal::read_seal_file(File::from(seal_fd), Some(metadata.wal_bytes))?;
+            ensure!(
+                Sha256::digest(&seal_bytes).as_slice() == metadata.seal_digest,
+                "PITR restore seal digest mismatch"
+            );
+            match metadata.wal_format_version {
+                crate::wal::format::WAL_FORMAT_VERSION_V7 => {
+                    let seal = crate::pitr::archive::decode_v7_archive_seal(metadata, &seal_bytes)?;
+                    Ok(seal
+                        .entries
+                        .into_iter()
+                        .map(|entry| (entry.commit_ts, entry.recorded_at))
+                        .collect())
+                }
+                crate::wal::format::WAL_FORMAT_VERSION_V8 => {
+                    let seal = crate::pitr::archive::decode_v8_archive_seal(metadata, &seal_bytes)?;
+                    Ok(seal
+                        .entries
+                        .into_iter()
+                        .map(|entry| (entry.commit_ts, entry.recorded_at))
+                        .collect())
+                }
+                _ => {
+                    let seal = crate::pitr::seal::V5Seal::decode(&seal_bytes)?;
+                    ensure!(
+                        seal.entries.len() as u64 == metadata.batch_count
+                            && seal.entries.first().map(|entry| entry.commit_ts)
+                                == metadata.first_commit_ts
+                            && seal.entries.last().map(|entry| entry.commit_ts)
+                                == metadata.last_commit_ts,
+                        "v5 archive seal commit range mismatch"
+                    );
+                    Ok(seal
+                        .entries
+                        .into_iter()
+                        .map(|entry| (entry.commit_ts, entry.recorded_at))
+                        .collect())
+                }
+            }
+        };
         let lane_chains =
             crate::pitr::restore::partition_post_base_lane_segments(&base, &segments)?;
         let safe_max_commit_ts =
             crate::pitr::restore::multi_lane_safe_covered_commit_ts(&base, &lane_chains);
-        let min_complete_gen = if base.lane_count() >= 2 {
-            lane_chains.values().map(Vec::len).min().unwrap_or(0)
-        } else {
-            usize::MAX
-        };
         let target = match requested_target {
             crate::pitr::api::RecoveryTarget::Latest => match safe_max_commit_ts {
                 Some(ts) if base.included_commit_ts != Some(ts) => {
@@ -3611,18 +3658,29 @@ impl BackupRepository {
                 }
                 .as_system_time()?;
                 let mut resolved = base.included_commit_ts.filter(|_| base_time <= time);
-                for chain in lane_chains.values() {
-                    for metadata in chain.iter().take(min_complete_gen) {
+                let complete_gen_count = lane_chains.values().map(Vec::len).min().unwrap_or(0);
+                // Scan coordinated generations in order using only seal indices.
+                // Each seal enforces non-decreasing `recorded_at`, and coordinated
+                // rotation drains all lanes with a globally non-decreasing clock,
+                // so once any entry exceeds `time` no later generation can match.
+                for gen_idx in 0..complete_gen_count {
+                    let mut gen_exceeded_target = false;
+                    for chain in lane_chains.values() {
                         check_pitr_cancellation(cancellation)?;
-                        for batch in read_batches(metadata)? {
+                        let metadata = &chain[gen_idx];
+                        for (commit_ts, recorded_at) in read_seal_entries(metadata)? {
                             check_pitr_cancellation(cancellation)?;
-                            if batch.recorded_at.as_system_time()? <= time {
-                                resolved = Some(
-                                    resolved
-                                        .map_or(batch.commit_ts, |old| old.max(batch.commit_ts)),
-                                );
+                            if recorded_at.as_system_time()? <= time {
+                                resolved =
+                                    Some(resolved.map_or(commit_ts, |old| old.max(commit_ts)));
+                            } else {
+                                gen_exceeded_target = true;
+                                break;
                             }
                         }
+                    }
+                    if gen_exceeded_target {
+                        break;
                     }
                 }
                 crate::pitr::restore::PitrRestoreTarget::CommitTs(

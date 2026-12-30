@@ -64442,15 +64442,23 @@ mod tests {
         })?;
         suspend_pitr_maintenance_for_test(&engine);
 
-        // G0: 4 sequential puts (sticky lane 0 leaves lane 1 idle).
-        for i in 0..4_u32 {
-            engine.put(format!("g0-{i}").as_bytes(), format!("v0-{i}").as_bytes())?;
-        }
+        // G0: 4 sequential puts (sticky lane 0 leaves lane 1 idle), with a
+        // wall-clock timestamp between put 1 and put 2.
+        engine.put(b"g0-0", b"v0-0")?;
+        engine.put(b"g0-1", b"v0-1")?;
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let g0_mid_wall = std::time::SystemTime::now();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        engine.put(b"g0-2", b"v0-2")?;
+        engine.put(b"g0-3", b"v0-3")?;
         let g0_ts = engine.inner.mvcc.as_ref().expect("mvcc").latest_commit_ts();
         assert!(matches!(
             engine.create_recovery_point()?,
             crate::pitr::api::RecoveryPointOutcome::Durable(_)
         ));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let g0_end_wall = std::time::SystemTime::now();
+        std::thread::sleep(std::time::Duration::from_millis(20));
         let status_g0 = engine.pitr_status(crate::pitr::api::PitrStatusOptions {
             cursor: None,
             page_size: std::num::NonZeroUsize::new(16).unwrap(),
@@ -64473,6 +64481,15 @@ mod tests {
         for t in tasks {
             t.await??;
         }
+        let g1_ts = engine.inner.mvcc.as_ref().expect("mvcc").latest_commit_ts();
+        assert!(matches!(
+            engine.create_recovery_point()?,
+            crate::pitr::api::RecoveryPointOutcome::Durable(_)
+        ));
+
+        // G2: future generation whose WAL and Seal files will both be corrupted.
+        engine.put(b"g2-0", b"v2-0")?;
+        engine.put(b"g2-1", b"v2-1")?;
         assert!(matches!(
             engine.create_recovery_point()?,
             crate::pitr::api::RecoveryPointOutcome::Durable(_)
@@ -64507,16 +64524,22 @@ mod tests {
         );
         let g1_segs = archived
             .iter()
-            .filter(|m| m.first_commit_ts.is_some_and(|f| f > g0_ts))
+            .filter(|m| m.first_commit_ts.is_some_and(|f| f > g0_ts && f <= g1_ts))
             .collect::<Vec<_>>();
         assert!(!g1_segs.is_empty(), "expected non-empty G1 segment(s)");
+        let g2_segs = archived
+            .iter()
+            .filter(|m| m.first_commit_ts.is_some_and(|f| f > g1_ts))
+            .collect::<Vec<_>>();
+        assert!(!g2_segs.is_empty(), "expected non-empty G2 segment(s)");
         let expected_latest_bytes: u64 = g0_active
             .iter()
             .chain(g1_segs.iter())
+            .chain(g2_segs.iter())
             .map(|m| m.wal_bytes)
             .sum();
 
-        // Restore Latest across G0 + G1 and confirm replayed_bytes counts each segment once.
+        // Restore Latest across G0 + G1 + G2 and confirm replayed_bytes counts each segment once.
         let latest_dest = dir.path().join("latest");
         let latest_outcome = crate::backup::BackupRepository::open(&repo)?.restore_to(
             crate::pitr::api::RecoveryTarget::Latest,
@@ -64532,7 +64555,7 @@ mod tests {
         let crate::pitr::api::RestoreToOutcome::Restored(latest_info) = latest_outcome else {
             anyhow::bail!("expected Restored outcome for Latest, got {latest_outcome:?}");
         };
-        assert_eq!(latest_info.replayed_batches, 20);
+        assert_eq!(latest_info.replayed_batches, 22);
         assert_eq!(latest_info.replayed_bytes, expected_latest_bytes);
         let restored_latest = KvEngine::open(&latest_dest, LsmStorageOptions::default_for_test())?;
         assert_eq!(
@@ -64543,24 +64566,52 @@ mod tests {
             restored_latest.get(b"g1-00")?.as_deref(),
             Some(b"v1-00".as_slice())
         );
+        assert_eq!(
+            restored_latest.get(b"g2-0")?.as_deref(),
+            Some(b"v2-0".as_slice())
+        );
         restored_latest.close()?;
 
-        // Corrupt every G1 archived WAL file in the repository.
-        for seg in &g1_segs {
-            let wal_name = crate::pitr::archive::archive_object_name(
+        // Corrupt every G1 archived WAL file (leaving G1 seals intact),
+        // and corrupt every G2 archived WAL AND Seal file.
+        let corrupt_object = |seg: &crate::pitr::catalog::SegmentMetadata,
+                              kind: crate::pitr::archive::ArchiveObjectKind,
+                              digest: [u8; 32]|
+         -> anyhow::Result<()> {
+            let name = crate::pitr::archive::archive_object_name(
                 seg.key.timeline_id,
                 seg.key.archive_epoch_id,
                 seg.key.segment_id,
-                crate::pitr::archive::ArchiveObjectKind::Wal,
-                seg.wal_digest,
+                kind,
+                digest,
             );
-            let path = repo.join("wal").join(wal_name);
+            let path = repo.join("wal").join(name);
             let mut bytes = std::fs::read(&path)?;
             bytes[0] ^= 0xFF;
             std::fs::write(&path, bytes)?;
+            Ok(())
+        };
+        for seg in &g1_segs {
+            corrupt_object(
+                seg,
+                crate::pitr::archive::ArchiveObjectKind::Wal,
+                seg.wal_digest,
+            )?;
+        }
+        for seg in &g2_segs {
+            corrupt_object(
+                seg,
+                crate::pitr::archive::ArchiveObjectKind::Wal,
+                seg.wal_digest,
+            )?;
+            corrupt_object(
+                seg,
+                crate::pitr::archive::ArchiveObjectKind::Seal,
+                seg.seal_digest,
+            )?;
         }
 
-        // Restoring to g0_ts must ignore corrupted G1 completely and count G0 wal_bytes once.
+        // 1. Restoring to g0_ts ignores corrupted G1/G2 completely and counts G0 wal_bytes once.
         let g0_dest = dir.path().join("g0_only");
         let g0_outcome = crate::backup::BackupRepository::open(&repo)?.restore_to(
             crate::pitr::api::RecoveryTarget::CommitTs(g0_ts),
@@ -64587,7 +64638,75 @@ mod tests {
             );
         }
         assert_eq!(restored_g0.get(b"g1-00")?, None);
+        assert_eq!(restored_g0.get(b"g2-0")?, None);
         restored_g0.close()?;
+
+        // 2. AtOrBeforeSystemTime(g0_mid_wall) resolves from G0 seal and stops before G1/G2.
+        let mid_wall_dest = dir.path().join("g0_mid_wall");
+        let mid_wall_outcome = crate::backup::BackupRepository::open(&repo)?.restore_to(
+            crate::pitr::api::RecoveryTarget::AtOrBeforeSystemTime(g0_mid_wall),
+            &mid_wall_dest,
+            crate::pitr::api::PitrRestoreOptions {
+                selector,
+                implementations: crate::pitr::api::ImplementationRegistry,
+                executor_threads: std::num::NonZeroUsize::new(1).unwrap(),
+                cache_capacity: 4096,
+                storage: LsmStorageOptions::default_for_test(),
+            },
+        )?;
+        let crate::pitr::api::RestoreToOutcome::Restored(mid_wall_info) = mid_wall_outcome else {
+            anyhow::bail!("expected Restored outcome for g0_mid_wall, got {mid_wall_outcome:?}");
+        };
+        assert_eq!(mid_wall_info.replayed_batches, 2);
+        assert_eq!(mid_wall_info.replayed_bytes, g0_active[0].wal_bytes);
+        let restored_mid_wall =
+            KvEngine::open(&mid_wall_dest, LsmStorageOptions::default_for_test())?;
+        assert_eq!(
+            restored_mid_wall.get(b"g0-0")?.as_deref(),
+            Some(b"v0-0".as_slice())
+        );
+        assert_eq!(
+            restored_mid_wall.get(b"g0-1")?.as_deref(),
+            Some(b"v0-1".as_slice())
+        );
+        assert_eq!(restored_mid_wall.get(b"g0-2")?, None);
+        assert_eq!(restored_mid_wall.get(b"g1-00")?, None);
+        assert_eq!(restored_mid_wall.get(b"g2-0")?, None);
+        restored_mid_wall.close()?;
+
+        // 3. AtOrBeforeSystemTime(g0_end_wall) inspects G1 seals (never G1 WALs or G2 WAL/Seal) and
+        //    stops before G2.
+        let end_wall_dest = dir.path().join("g0_end_wall");
+        let end_wall_outcome = crate::backup::BackupRepository::open(&repo)?.restore_to(
+            crate::pitr::api::RecoveryTarget::AtOrBeforeSystemTime(g0_end_wall),
+            &end_wall_dest,
+            crate::pitr::api::PitrRestoreOptions {
+                selector,
+                implementations: crate::pitr::api::ImplementationRegistry,
+                executor_threads: std::num::NonZeroUsize::new(1).unwrap(),
+                cache_capacity: 4096,
+                storage: LsmStorageOptions::default_for_test(),
+            },
+        )?;
+        let crate::pitr::api::RestoreToOutcome::Restored(end_wall_info) = end_wall_outcome else {
+            anyhow::bail!("expected Restored outcome for g0_end_wall, got {end_wall_outcome:?}");
+        };
+        assert_eq!(end_wall_info.replayed_segments, 1);
+        assert_eq!(end_wall_info.replayed_batches, 4);
+        assert_eq!(end_wall_info.replayed_bytes, g0_active[0].wal_bytes);
+        let restored_end_wall =
+            KvEngine::open(&end_wall_dest, LsmStorageOptions::default_for_test())?;
+        for i in 0..4_u32 {
+            assert_eq!(
+                restored_end_wall
+                    .get(format!("g0-{i}").as_bytes())?
+                    .as_deref(),
+                Some(format!("v0-{i}").as_bytes())
+            );
+        }
+        assert_eq!(restored_end_wall.get(b"g1-00")?, None);
+        assert_eq!(restored_end_wall.get(b"g2-0")?, None);
+        restored_end_wall.close()?;
         Ok(())
     }
 
