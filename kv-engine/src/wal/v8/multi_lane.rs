@@ -167,6 +167,30 @@ pub(crate) fn lane_dir_for_lane<'a>(
     &lane_dirs[usize::from(lane_id) % lane_dirs.len()]
 }
 
+pub(crate) fn lane_wal_path(
+    db_path: &Path,
+    lane_dirs: &[PathBuf],
+    lane_id: u8,
+    segment_id: u64,
+) -> PathBuf {
+    lane_dir_for_lane(db_path, lane_dirs, lane_id).join(crate::pitr::segment::pitr_wal_filename(
+        segment_id,
+        Some(lane_id),
+    ))
+}
+
+pub(crate) fn lane_seal_path(
+    db_path: &Path,
+    lane_dirs: &[PathBuf],
+    lane_id: u8,
+    segment_id: u64,
+) -> PathBuf {
+    lane_dir_for_lane(db_path, lane_dirs, lane_id).join(crate::pitr::segment::pitr_seal_filename(
+        segment_id,
+        Some(lane_id),
+    ))
+}
+
 /// Routing availability state for a single lane slot.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -698,6 +722,26 @@ impl MultiLaneV8Wal {
         Ok(boundaries)
     }
 
+    pub(crate) fn active_boundary_pairs(
+        &self,
+    ) -> Result<BTreeMap<u8, (ActiveBoundary, ActiveBoundary)>> {
+        self.drain_admissions();
+        let mut pairs = BTreeMap::new();
+        for slot in &self.lanes {
+            pairs.insert(slot.lane_id, slot.owner.active_boundaries()?);
+        }
+
+        Ok(pairs)
+    }
+
+    pub(crate) fn release_all_recovery_workspaces(&self) {
+        for slot in &self.lanes {
+            if let Some(owner) = slot.owner.reservation_owner() {
+                owner.release_recovery_workspace();
+            }
+        }
+    }
+
     pub(crate) fn quiesce_extent_preparation(&self) {
         self.drain_admissions();
         for slot in &self.lanes {
@@ -737,6 +781,14 @@ impl MultiLaneV8Wal {
         }
 
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn all_lanes_closed(&self) -> bool {
+        self.lanes.iter().all(|slot| {
+            LaneAvailability::from_u8(slot.availability.load(Ordering::Acquire))
+                == LaneAvailability::Closed
+        })
     }
 
     fn slot(&self, lane_id: u8) -> Result<&LaneSlot> {

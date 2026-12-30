@@ -2184,6 +2184,8 @@ pub(crate) struct LsmStorageInner {
     pitr_source_reclaims_in_flight: AtomicUsize,
     pitr_proactive_flush_watermark_pct: AtomicU8,
     v8_rotation_singleflight: Mutex<Option<Arc<V8RotationFlight>>>,
+    #[cfg(test)]
+    v8_multi_lane_rotation_count: AtomicU64,
     flush_pressure_requested: AtomicBool,
     flush_post_publish_snapshot_pending: AtomicBool,
     flush_wakeup_notify: Arc<tokio::sync::Notify>,
@@ -10123,6 +10125,740 @@ impl KvEngine {
     }
 
     #[cfg(target_os = "linux")]
+    fn can_resume_v8_multi_lane_commit_admission_after_rotation_error(
+        &self,
+        expected_lane0_segment_id: u64,
+        active_memtable: &Arc<MemTable>,
+        sequencer: &LsmMvccInner,
+    ) -> bool {
+        let post_state = self.pitr_manifest_state.lock().clone();
+        let current_active = self.inner.state.load().memtable.clone();
+        !self.pitr_publication_unknown.load(Ordering::Acquire)
+            && sequencer.ensure_publication_healthy().is_ok()
+            && self
+                .inner
+                .manifest
+                .as_ref()
+                .is_some_and(|manifest| manifest.ensure_durability_certain().is_ok())
+            && Arc::ptr_eq(&current_active, active_memtable)
+            && current_active.is_v8_multi_lane()
+            && !current_active
+                .v8_multi_lane()
+                .is_none_or(|multi_lane| multi_lane.any_poisoned())
+            && post_state.mode == crate::pitr::manifest::PitrMode::Enabled
+            && post_state.wal_lane_count >= 2
+            && post_state.active_segment_id == Some(expected_lane0_segment_id)
+            && !post_state.obligations.values().any(|obligation| {
+                obligation.state == crate::pitr::manifest::ObligationState::Sealing
+            })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn rotate_v8_multi_lane_active_segment(
+        &self,
+        expected_memtable: Option<&Arc<MemTable>>,
+        allow_lifecycle_closing: bool,
+    ) -> Result<bool> {
+        use crate::pitr::manifest::{
+            ActiveBoundary, MultiLaneSealStartEntry, MultiLaneSegmentSealedEntry, ObligationState,
+            PersistedChainAnchor, PersistedCommitAnchor, PersistedRecordedAt, PitrManifestRecord,
+            PitrMode, PitrWalFormat,
+        };
+        use crate::pitr::{ArchiveEpochId, ChainAnchor, SegmentAnchor, SegmentId, TimelineId};
+        use crate::wal::v7::admission::{
+            WalV7OwnedPreparationReservation, WalV7ResourceCharge, WalV7SuccessorReservation,
+        };
+        use crate::wal::v8::codec::{WAL_V8_FRAME_LEN, WAL_V8_HEADER_FLAG_MULTI_LANE, WalV8Header};
+        use crate::wal::v8::install::{create_empty_active_image, recover_and_install_active};
+        use crate::wal::v8::leader::v8_new_segment_header_flags_for_requested;
+        use crate::wal::v8::multi_lane::{lane_dir_for_lane, lane_seal_path, lane_wal_path};
+        use std::os::unix::fs::MetadataExt;
+
+        struct PreparedMultiLaneSeal {
+            lane_id: u8,
+            segment_id: u64,
+            successor_segment_id: u64,
+            wal_path: PathBuf,
+            seal_path: PathBuf,
+            seal: crate::pitr::seal::V8Seal,
+            bytes: Vec<u8>,
+            seal_digest: [u8; 32],
+            reservation: Option<WalV7OwnedPreparationReservation>,
+            successor_reservation: Option<WalV7SuccessorReservation>,
+            staged_sidecar: Option<crate::pitr::segment::StagedPitrFile>,
+            successor_header: WalV8Header,
+            successor_active_boundary: ActiveBoundary,
+        }
+
+        if let Some(exp) = expected_memtable
+            && !Arc::ptr_eq(&self.inner.state.load().memtable, exp)
+        {
+            return Ok(false);
+        }
+
+        let _barrier = self.pitr_barrier_lock.lock();
+        if !allow_lifecycle_closing {
+            self.inner.lifecycle.ensure_open()?;
+        }
+        if let Some(exp) = expected_memtable
+            && !Arc::ptr_eq(&self.inner.state.load().memtable, exp)
+        {
+            return Ok(false);
+        }
+        ensure!(
+            !self.pitr_publication_unknown.load(Ordering::Acquire),
+            "multi-lane PITR rotation cannot resume an unknown manifest transition; reopen the database first"
+        );
+        let initial_state = self.pitr_manifest_state.lock().clone();
+        ensure!(
+            initial_state.mode == PitrMode::Enabled && initial_state.wal_lane_count >= 2,
+            "coordinated multi-lane rotation requires enabled multi-lane PITR"
+        );
+        ensure!(
+            !initial_state
+                .obligations
+                .values()
+                .any(|obligation| obligation.state == ObligationState::Sealing),
+            "multi-lane PITR rotation cannot start while a Sealing obligation is pending"
+        );
+        let sequencer = self
+            .inner
+            .mvcc
+            .as_ref()
+            .ok_or_else(|| anyhow!("multi-lane PITR rotation requires MVCC"))?;
+        ensure!(
+            sequencer.commit_admission_is_open(),
+            "multi-lane PITR rotation requires open commit admission"
+        );
+        let active_memtable = self.inner.state.load().memtable.clone();
+        if expected_memtable.is_some_and(|exp| !Arc::ptr_eq(&active_memtable, exp)) {
+            return Ok(false);
+        }
+        ensure!(
+            active_memtable.is_v8_multi_lane(),
+            "active memtable no longer uses a multi-lane V8 WAL"
+        );
+        let lane0_segment_id = initial_state
+            .lane_boundaries
+            .get(&0)
+            .ok_or_else(|| anyhow!("multi-lane PITR state is missing lane 0 boundary"))?
+            .segment_id;
+
+        sequencer.stop_commit_admission_and_capture()?;
+
+        let result = (|| -> Result<Vec<DeferredV8SealDrop>> {
+            #[cfg(test)]
+            self.inner
+                .v8_multi_lane_rotation_count
+                .fetch_add(1, Ordering::Relaxed);
+
+            let multi_lane = active_memtable
+                .v8_multi_lane()
+                .ok_or_else(|| anyhow!("active memtable is missing MultiLaneV8Wal"))?;
+            multi_lane.sync_all()?;
+            let boundary_pairs = multi_lane.active_boundary_pairs()?;
+            let current_boundaries: BTreeMap<u8, ActiveBoundary> = boundary_pairs
+                .iter()
+                .map(|(&lane_id, &(_, active))| (lane_id, active))
+                .collect();
+            Self::persist_multi_lane_active_boundaries(
+                &self.inner,
+                &self.pitr_manifest_state,
+                &self.pitr_publication_unknown,
+                &current_boundaries,
+            )?;
+
+            let state_lock = self.inner.state_lock.lock();
+            let active_memtable_guard = self.inner.active_memtable_lock.write();
+            ensure!(
+                Arc::ptr_eq(&self.inner.state.load().memtable, &active_memtable),
+                "multi-lane sealing source changed before sealing"
+            );
+            let state = self.pitr_manifest_state.lock().clone();
+            let lane_count = state.wal_lane_count;
+            ensure!(
+                lane_count >= 2 && lane_count == multi_lane.lane_count(),
+                "multi-lane PITR lane count mismatch during coordinated rotation"
+            );
+            let max_segment_bytes = state
+                .config
+                .as_ref()
+                .ok_or_else(|| anyhow!("multi-lane PITR state is missing configuration"))?
+                .max_segment_bytes;
+            let successor_base = state.next_segment_id;
+            let next_segment_id_after = successor_base
+                .checked_add(u64::from(lane_count))
+                .ok_or_else(|| anyhow!("multi-lane PITR segment ID exhausted"))?;
+            let lane0_res_owner = multi_lane
+                .lane(0)?
+                .reservation_owner()
+                .ok_or_else(|| anyhow!("lane 0 is missing its reservation owner"))?;
+            let retained_resources = lane0_res_owner
+                .image_owner()
+                .retained_resources()
+                .ok_or_else(|| anyhow!("lane 0 is missing its retained resource ledger"))?;
+            for lane_id in 0..lane_count {
+                let res_owner = multi_lane
+                    .lane(lane_id)?
+                    .reservation_owner()
+                    .ok_or_else(|| anyhow!("lane {lane_id} is missing its reservation owner"))?;
+                let lane_resources =
+                    res_owner
+                        .image_owner()
+                        .retained_resources()
+                        .ok_or_else(|| {
+                            anyhow!("lane {lane_id} is missing its retained resource ledger")
+                        })?;
+                ensure!(
+                    Arc::ptr_eq(&retained_resources, &lane_resources),
+                    "lane {lane_id} does not share the multi-lane retained resource ledger"
+                );
+            }
+            let wal_v8_config = match self.inner.wal_io_mode {
+                crate::wal::WalIoMode::Parallel => self.inner.wal_v8_requested_config()?,
+                crate::wal::WalIoMode::Leader => {
+                    crate::wal::v8::leader::WalV8RequestedConfig::default()
+                }
+            };
+            let successor_image_len =
+                u64::try_from(crate::wal::v8::WAL_V8_HEADER_LEN + WAL_V8_FRAME_LEN)?;
+            ensure!(
+                successor_image_len <= max_segment_bytes,
+                "v8 segment limit cannot hold an empty multi-lane successor image"
+            );
+
+            // Step 1: Prepare and stage ALL lanes before mutating the manifest
+            // or truncating any source file.
+            let mut prepared_lanes = Vec::with_capacity(usize::from(lane_count));
+            for lane_id in 0..lane_count {
+                let owner = multi_lane.lane(lane_id)?;
+                let res_owner = owner
+                    .reservation_owner()
+                    .ok_or_else(|| anyhow!("lane {lane_id} is missing its reservation owner"))?;
+                let image_owner = res_owner.image_owner();
+                let (empty_boundary, active_boundary) = *boundary_pairs
+                    .get(&lane_id)
+                    .ok_or_else(|| anyhow!("missing boundary pair for lane {lane_id}"))?;
+                ensure!(
+                    state.lane_boundaries.get(&lane_id) == Some(&active_boundary),
+                    "persisted Active boundary for lane {lane_id} differs from stopped source"
+                );
+                let segment_id = active_boundary.segment_id;
+                let successor_segment_id = successor_base
+                    .checked_add(u64::from(lane_id))
+                    .ok_or_else(|| anyhow!("multi-lane successor segment ID overflow"))?;
+                let predecessor = pitr_chain_anchor_from_persisted(
+                    *state
+                        .lane_predecessor_anchors
+                        .get(&lane_id)
+                        .ok_or_else(|| {
+                            anyhow!("multi-lane PITR state is missing lane {lane_id} predecessor")
+                        })?,
+                );
+                let lane_dir = lane_dir_for_lane(
+                    &self.inner.path,
+                    &self.inner.options.wal_v8_lane_dirs,
+                    lane_id,
+                );
+                let wal_path = lane_wal_path(
+                    &self.inner.path,
+                    &self.inner.options.wal_v8_lane_dirs,
+                    lane_id,
+                    segment_id,
+                );
+                let seal_path = lane_seal_path(
+                    &self.inner.path,
+                    &self.inner.options.wal_v8_lane_dirs,
+                    lane_id,
+                    segment_id,
+                );
+                let successor_wal_path = lane_wal_path(
+                    &self.inner.path,
+                    &self.inner.options.wal_v8_lane_dirs,
+                    lane_id,
+                    successor_segment_id,
+                );
+                ensure!(
+                    !successor_wal_path.try_exists()?,
+                    "multi-lane v8 successor WAL already exists for lane {lane_id}: {}",
+                    successor_wal_path.display()
+                );
+                ensure!(
+                    !seal_path.try_exists()?,
+                    "multi-lane v8 seal sidecar already exists for lane {lane_id}: {}",
+                    seal_path.display()
+                );
+
+                let metadata = fs::symlink_metadata(&wal_path).with_context(|| {
+                    format!(
+                        "inspect Active multi-lane v8 WAL lane {lane_id} at {}",
+                        wal_path.display()
+                    )
+                })?;
+                ensure!(
+                    metadata.file_type().is_file(),
+                    "Active multi-lane v8 WAL lane {lane_id} path is not a regular file"
+                );
+                image_owner.validate_image(metadata.dev(), metadata.ino())?;
+                let mut wal = File::open(&wal_path).with_context(|| {
+                    format!(
+                        "open Active multi-lane v8 WAL lane {lane_id} at {}",
+                        wal_path.display()
+                    )
+                })?;
+                let mut header_bytes = [0; crate::wal::v8::WAL_V8_HEADER_LEN];
+                std::io::Read::read_exact(&mut wal, &mut header_bytes).with_context(|| {
+                    format!(
+                        "read Active multi-lane v8 WAL header for lane {lane_id} at {}",
+                        wal_path.display()
+                    )
+                })?;
+                let header = WalV8Header::decode(&header_bytes)?;
+                ensure!(
+                    header.encode()?.as_slice() == header_bytes
+                        && header.segment_id.0 == segment_id
+                        && header.predecessor == predecessor
+                        && active_boundary.matches_v8_header_identity(&header),
+                    "Active multi-lane v8 WAL header differs from persisted identity on lane {lane_id}"
+                );
+                ensure!(
+                    empty_boundary.prefix_digest == header.initial_prefix_digest()?,
+                    "Active multi-lane v8 empty boundary disagrees with header prefix on lane {lane_id}"
+                );
+                let sealed_end = active_boundary
+                    .durable_end
+                    .checked_add(WAL_V8_FRAME_LEN as u64)
+                    .ok_or_else(|| anyhow!("multi-lane v8 sealed image length overflows"))?;
+                ensure!(
+                    owner.image_len()? == sealed_end,
+                    "multi-lane v8 lane {lane_id} image does not end after terminal FRONTIER"
+                );
+                ensure!(
+                    sealed_end <= max_segment_bytes,
+                    "multi-lane v8 lane {lane_id} sealed image exceeds segment limit"
+                );
+                let physical_len = wal.metadata()?.len();
+                ensure!(
+                    physical_len >= sealed_end,
+                    "multi-lane v8 lane {lane_id} WAL is shorter than persisted terminal FRONTIER"
+                );
+
+                let sidecar_bytes = crate::pitr::seal::V8Seal::encoded_len_for_entry_count(
+                    active_boundary.ticket_end,
+                )?;
+                let sidecar_spool_reservation =
+                    crate::pitr::segment::filesystem_allocation_reservation(
+                        lane_dir,
+                        sidecar_bytes,
+                    )?;
+                let successor_spool_reservation =
+                    crate::pitr::segment::filesystem_allocation_reservation(
+                        lane_dir,
+                        successor_image_len,
+                    )?;
+                let preparation_memory =
+                    crate::pitr::seal::V8Seal::preparation_memory_bytes_for_flags(
+                        sealed_end,
+                        active_boundary.ticket_end,
+                        header.flags,
+                    )?;
+                let successor_reservation = retained_resources
+                    .reserve_successor(successor_segment_id, successor_spool_reservation)?;
+                let reservation = image_owner
+                    .reserve_maintenance_preparation_resources(WalV7ResourceCharge {
+                        source_spool_bytes: sidecar_spool_reservation,
+                        buffer_memory_bytes: preparation_memory,
+                        ..WalV7ResourceCharge::default()
+                    })?
+                    .ok_or_else(|| {
+                        anyhow!("multi-lane v8 seal reservation for lane {lane_id} was empty")
+                    })?;
+
+                let mut wal_reader = std::io::BufReader::with_capacity(
+                    crate::pitr::seal::V8Seal::seal_read_buf_bytes(sealed_end),
+                    wal,
+                );
+                let (seal, bytes) = crate::pitr::seal::build_v8_seal_from_reader(
+                    &mut wal_reader,
+                    sealed_end,
+                    active_boundary,
+                    predecessor,
+                )?;
+                let seal_digest: [u8; 32] = sha2::Sha256::digest(&bytes).into();
+                let staged_sidecar =
+                    crate::pitr::segment::StagedPitrFile::stage_if_missing(&seal_path, &bytes)?;
+
+                let mut incarnation = [0_u8; 16];
+                rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut incarnation);
+                ensure!(
+                    incarnation != [0; 16] && incarnation != active_boundary.incarnation,
+                    "generated multi-lane v8 successor incarnation is invalid"
+                );
+                let flags = v8_new_segment_header_flags_for_requested(
+                    crate::wal::WalIoMode::Parallel,
+                    &wal_v8_config,
+                    lane_dir,
+                ) | WAL_V8_HEADER_FLAG_MULTI_LANE;
+                let successor_header = WalV8Header {
+                    timeline_id: TimelineId(seal.boundary.active.timeline_id),
+                    archive_epoch_id: ArchiveEpochId(seal.boundary.active.archive_epoch_id),
+                    segment_id: SegmentId(successor_segment_id),
+                    predecessor: ChainAnchor::Segment(SegmentAnchor {
+                        segment_id: SegmentId(segment_id),
+                        wal_digest: seal.boundary.wal_digest,
+                        seal_digest,
+                    }),
+                    incarnation,
+                    flags,
+                    lane_id,
+                    lane_count,
+                };
+                let successor_active_boundary = ActiveBoundary {
+                    timeline_id: successor_header.timeline_id.0,
+                    archive_epoch_id: successor_header.archive_epoch_id.0,
+                    segment_id: successor_header.segment_id.0,
+                    incarnation: successor_header.incarnation,
+                    wal_format: PitrWalFormat::V8,
+                    ticket_end: 0,
+                    durable_end: crate::wal::v8::WAL_V8_HEADER_LEN as u64,
+                    last_commit_ts: 0,
+                    prefix_digest: successor_header.initial_prefix_digest()?,
+                    wal_header_flags: successor_header.flags,
+                    lane_id: successor_header.lane_id,
+                    lane_count: successor_header.lane_count,
+                };
+
+                prepared_lanes.push(PreparedMultiLaneSeal {
+                    lane_id,
+                    segment_id,
+                    successor_segment_id,
+                    wal_path,
+                    seal_path,
+                    seal,
+                    bytes,
+                    seal_digest,
+                    reservation: Some(reservation),
+                    successor_reservation: Some(successor_reservation),
+                    staged_sidecar,
+                    successor_header,
+                    successor_active_boundary,
+                });
+            }
+
+            // Step 2: Persist coordinated MultiLaneSealStarted.
+            let seal_start_entries: BTreeMap<u8, MultiLaneSealStartEntry> = prepared_lanes
+                .iter()
+                .map(|lane| {
+                    (
+                        lane.lane_id,
+                        MultiLaneSealStartEntry {
+                            segment_id: lane.segment_id,
+                            successor_segment_id: lane.successor_segment_id,
+                            immutable_boundary: lane.seal.boundary,
+                        },
+                    )
+                })
+                .collect();
+            let seal_started = PitrManifestRecord::MultiLaneSealStarted {
+                lanes: seal_start_entries,
+            };
+            let sealing_state = crate::pitr::manifest::replay_pitr_records([
+                PitrManifestRecord::Snapshot(Box::new(state.clone())),
+                seal_started.clone(),
+            ])?;
+            self.persist_pitr_lifecycle_with_state_guard(
+                std::slice::from_ref(&seal_started),
+                sealing_state.clone(),
+                &state_lock,
+            )?;
+            #[cfg(feature = "chaos-testing")]
+            crate::chaos::failpoint::fail_point!("pitr.multi_lane_after_seal_started", |_| Err(
+                anyhow!("injected multi-lane failure after MultiLaneSealStarted")
+            ));
+
+            // Step 3: Retain pending successor reservations, quiesce extent prep,
+            // truncate/sync all sealed WALs, and publish all .seal sidecars.
+            for lane in &mut prepared_lanes {
+                let res = lane
+                    .successor_reservation
+                    .take()
+                    .ok_or_else(|| anyhow!("missing successor reservation"))?;
+                retained_resources.retain_pending_successor(lane.successor_segment_id, res)?;
+            }
+            active_memtable.quiesce_v8_wal_extent_preparation();
+
+            let mut deferred_drops = Vec::with_capacity(prepared_lanes.len());
+            for lane in &mut prepared_lanes {
+                let sealed_end = lane.seal.boundary.sealed_end;
+                let wal = fs::OpenOptions::new()
+                    .write(true)
+                    .open(&lane.wal_path)
+                    .with_context(|| {
+                        format!(
+                            "open multi-lane v8 WAL {} to finish durable seal",
+                            lane.wal_path.display()
+                        )
+                    })?;
+                let physical_len = wal.metadata()?.len();
+                ensure!(
+                    physical_len >= sealed_end,
+                    "multi-lane v8 WAL lane {} is shorter than durable Sealing boundary",
+                    lane.lane_id
+                );
+                if physical_len != sealed_end {
+                    wal.set_len(sealed_end).with_context(|| {
+                        format!(
+                            "truncate multi-lane v8 WAL lane {} after SealStarted",
+                            lane.lane_id
+                        )
+                    })?;
+                }
+                wal.sync_all().with_context(|| {
+                    format!(
+                        "sync frozen multi-lane v8 WAL lane {} after SealStarted",
+                        lane.lane_id
+                    )
+                })?;
+                if let Some(staged) = lane.staged_sidecar.take() {
+                    staged.publish_no_replace(&lane.bytes)?;
+                } else {
+                    crate::pitr::segment::install_pitr_file_no_replace(
+                        &lane.seal_path,
+                        &lane.bytes,
+                    )?;
+                }
+
+                let wal_fd_meta = wal.metadata()?;
+                let wal_path_meta = fs::symlink_metadata(&lane.wal_path)?;
+                ensure!(
+                    wal_fd_meta.file_type().is_file()
+                        && wal_path_meta.file_type().is_file()
+                        && wal_fd_meta.dev() == wal_path_meta.dev()
+                        && wal_fd_meta.ino() == wal_path_meta.ino()
+                        && wal_fd_meta.len() == sealed_end
+                        && wal_path_meta.len() == sealed_end,
+                    "frozen multi-lane v8 WAL lane {} identity changed after seal install",
+                    lane.lane_id
+                );
+                let lane_owner = multi_lane
+                    .lane(lane.lane_id)?
+                    .reservation_owner()
+                    .ok_or_else(|| {
+                        anyhow!("lane {} is missing its reservation owner", lane.lane_id)
+                    })?;
+                lane_owner
+                    .image_owner()
+                    .validate_image(wal_fd_meta.dev(), wal_fd_meta.ino())?;
+
+                let seal_meta = fs::symlink_metadata(&lane.seal_path)?;
+                ensure!(
+                    seal_meta.file_type().is_file()
+                        && seal_meta.len() == u64::try_from(lane.bytes.len())?,
+                    "installed multi-lane v8 seal sidecar lane {} identity mismatch",
+                    lane.lane_id
+                );
+
+                let mut seal_reservation = lane
+                    .reservation
+                    .take()
+                    .ok_or_else(|| anyhow!("missing seal preparation reservation"))?;
+                let buffer_guard = seal_reservation.split_buffer_memory()?;
+                retained_resources
+                    .retain_preparation_reservation(lane.segment_id, seal_reservation)?;
+                deferred_drops.push(DeferredV8SealDrop {
+                    _seal: lane.seal.clone(),
+                    _bytes: std::mem::take(&mut lane.bytes),
+                    _buffer_reservation: buffer_guard,
+                });
+            }
+            self.inner.sync_multi_lane_dirs(lane_count)?;
+            #[cfg(feature = "chaos-testing")]
+            crate::chaos::failpoint::fail_point!("pitr.multi_lane_after_seals_installed", |_| Err(
+                anyhow!("injected multi-lane failure after seals installed")
+            ));
+
+            // Step 4: Persist coordinated MultiLaneSegmentSealed.
+            let archive_epoch_id = state
+                .archive_epoch_id
+                .ok_or_else(|| anyhow!("multi-lane PITR state is missing archive_epoch_id"))?;
+            let mut max_entry: Option<(u64, u64, crate::pitr::RecordedAt)> = None;
+            let mut sealed_entries = BTreeMap::new();
+            for lane in &prepared_lanes {
+                if let Some(last) = lane.seal.entries.last()
+                    && max_entry.is_none_or(|(_, max_ts, _)| last.commit_ts > max_ts)
+                {
+                    max_entry = Some((lane.segment_id, last.commit_ts, last.recorded_at));
+                }
+                sealed_entries.insert(
+                    lane.lane_id,
+                    MultiLaneSegmentSealedEntry {
+                        segment_id: lane.segment_id,
+                        segment_anchor: PersistedChainAnchor::Segment {
+                            segment_id: lane.segment_id,
+                            wal_digest: lane.seal.boundary.wal_digest,
+                            seal_digest: lane.seal_digest,
+                        },
+                        successor_active_boundary: lane.successor_active_boundary,
+                    },
+                );
+            }
+            let last_recorded_at = max_entry.map(|(_, _, recorded_at)| PersistedRecordedAt {
+                secs: recorded_at.secs,
+                nanos: recorded_at.nanos,
+            });
+            let last_commit_anchor =
+                max_entry.map(
+                    |(segment_id, commit_ts, recorded_at)| PersistedCommitAnchor {
+                        segment_id,
+                        commit_ts,
+                        recorded_at: PersistedRecordedAt {
+                            secs: recorded_at.secs,
+                            nanos: recorded_at.nanos,
+                        },
+                        entry_digest: crate::pitr::commit_time_entry_digest(
+                            crate::pitr::CommitTimeHighWater {
+                                archive_epoch_id: ArchiveEpochId(archive_epoch_id),
+                                segment_id: SegmentId(segment_id),
+                                commit_ts,
+                                recorded_at,
+                                entry_digest: [0; 32],
+                            },
+                        ),
+                    },
+                );
+            let sealed_record = PitrManifestRecord::MultiLaneSegmentSealed {
+                lanes: sealed_entries,
+                last_recorded_at,
+                last_commit_anchor,
+            };
+            let sealed_state = crate::pitr::manifest::replay_pitr_records([
+                PitrManifestRecord::Snapshot(Box::new(sealing_state)),
+                sealed_record.clone(),
+            ])?;
+            self.persist_pitr_lifecycle_with_state_guard(
+                std::slice::from_ref(&sealed_record),
+                sealed_state,
+                &state_lock,
+            )?;
+            #[cfg(feature = "chaos-testing")]
+            crate::chaos::failpoint::fail_point!(
+                "pitr.multi_lane_before_successor_install",
+                |_| Err(anyhow!(
+                    "injected multi-lane failure before successor installation"
+                ))
+            );
+
+            // Step 5: Release old recovery workspaces, create empty successor
+            // WAL files, record NewPitrMemtable, and swap the active MemTable.
+            multi_lane.release_all_recovery_workspaces();
+            let mut successor_lanes = Vec::with_capacity(prepared_lanes.len());
+            for lane in &prepared_lanes {
+                let successor_wal_path = lane_wal_path(
+                    &self.inner.path,
+                    &self.inner.options.wal_v8_lane_dirs,
+                    lane.lane_id,
+                    lane.successor_segment_id,
+                );
+                let created_boundary =
+                    create_empty_active_image(&successor_wal_path, lane.successor_header)?;
+                ensure!(
+                    created_boundary == lane.successor_active_boundary,
+                    "created multi-lane successor boundary mismatch on lane {}",
+                    lane.lane_id
+                );
+                let installed = recover_and_install_active(
+                    &successor_wal_path,
+                    &[created_boundary],
+                    lane.successor_header.predecessor,
+                    crate::pitr::LIVE_WAL_V5_LIMITS,
+                    max_segment_bytes,
+                )?;
+                ensure!(
+                    installed.image_len == successor_image_len && installed.next_ticket == 0,
+                    "installed multi-lane successor image is not empty on lane {}",
+                    lane.lane_id
+                );
+                successor_lanes.push((successor_wal_path, installed));
+            }
+            self.inner.sync_multi_lane_dirs(lane_count)?;
+
+            let workspace_bytes = crate::pitr::segment::filesystem_allocation_reservation(
+                &self.inner.path,
+                max_segment_bytes,
+            )?;
+            let allocation_unit =
+                crate::pitr::segment::filesystem_allocation_reservation(&self.inner.path, 1)?;
+            let (new_memtable, recovered_commit_ts) =
+                mem_table::MemTable::recover_from_v8_multi_lane_active(
+                    self.inner.next_sst_id(),
+                    self.inner.vlog.is_some(),
+                    successor_lanes,
+                    max_segment_bytes,
+                    wal_v8_config,
+                    |wal_path, installed| {
+                        let metadata = fs::metadata(wal_path)?;
+                        let allocated = LsmStorageInner::filesystem_allocated_bytes(&metadata)?;
+                        Ok(Arc::new(
+                            crate::wal::v8::resource::WalV8ReservationOwner::new_with_retained_resources(
+                                Arc::clone(&retained_resources),
+                                installed,
+                                allocated,
+                                workspace_bytes,
+                                allocation_unit,
+                            )?,
+                        ))
+                    },
+                )?;
+            ensure!(
+                recovered_commit_ts == 0,
+                "new empty multi-lane v8 successor unexpectedly contains committed batches"
+            );
+            for lane in &prepared_lanes {
+                retained_resources.activate_pending_successor(lane.successor_segment_id)?;
+            }
+            new_memtable.set_write_profile(self.inner.write_profile.clone())?;
+            self.inner
+                .manifest
+                .as_ref()
+                .ok_or_else(|| anyhow!("manifest is not initialized"))?
+                .add_record(
+                    &state_lock,
+                    ManifestRecord::NewPitrMemtable {
+                        id: new_memtable.id(),
+                        segment_id: successor_base,
+                    },
+                )?;
+            self.inner.install_memtable_successor_locked(new_memtable)?;
+            self.inner
+                .pitr_next_segment_id
+                .fetch_max(next_segment_id_after, Ordering::AcqRel);
+            *self.inner.pitr_active_started_at.lock() = None;
+            drop(active_memtable_guard);
+            drop(state_lock);
+
+            Ok(deferred_drops)
+        })();
+
+        let deferred_drops = match result {
+            Ok(drops) => drops,
+            Err(error) => {
+                if self.can_resume_v8_multi_lane_commit_admission_after_rotation_error(
+                    lane0_segment_id,
+                    &active_memtable,
+                    sequencer,
+                ) {
+                    sequencer.resume_commit_admission();
+                }
+                return Err(error);
+            }
+        };
+
+        sequencer.resume_commit_admission();
+        drop(deferred_drops);
+        Ok(true)
+    }
+
+    #[cfg(target_os = "linux")]
     fn rotate_v8_active_segment_async(
         &self,
         expected_memtable: Option<&Arc<MemTable>>,
@@ -13856,7 +14592,7 @@ impl KvEngine {
             return blocking
                 .run_result(move || {
                     let _guard = guard;
-                    inner.write_multi_lane_wal_entries(entries, write_set)
+                    inner.write_multi_lane_wal_entries(entries, write_set, true)
                 })
                 .await;
         }
@@ -18538,6 +19274,8 @@ impl LsmStorageInner {
                 pitr_proactive_flush_watermark_pct().min(100) as u8,
             ),
             v8_rotation_singleflight: Mutex::new(None),
+            #[cfg(test)]
+            v8_multi_lane_rotation_count: AtomicU64::new(0),
             flush_pressure_requested: AtomicBool::new(false),
             flush_post_publish_snapshot_pending: AtomicBool::new(false),
             flush_wakeup_notify: Arc::new(tokio::sync::Notify::new()),
@@ -20630,16 +21368,28 @@ impl LsmStorageInner {
     ) -> Result<MvccWriteBatchOutcome> {
         let mvcc = self.mvcc.as_ref().expect("mvcc_write_batch requires MVCC");
         if self.state.load().memtable.is_v8_multi_lane() {
-            let _active_guard = self.active_memtable_lock.read();
-            let memtable = self.state.load().memtable.clone();
-            ensure!(
-                memtable.is_v8_multi_lane(),
-                "active memtable no longer uses a multi-lane V8 WAL"
-            );
             let wal_entries = Self::wal_entries_from_mvcc_batch(entries);
-            mvcc.write_v8_multi_lane_batch_blocking(wal_entries, &memtable)
-                .map_err(Self::map_multi_lane_capacity_error)?;
-            return Ok(MvccWriteBatchOutcome::Complete);
+            let mut retries = 0;
+            loop {
+                let active_guard = self.active_memtable_lock.read();
+                let memtable = self.state.load().memtable.clone();
+                ensure!(
+                    memtable.is_v8_multi_lane(),
+                    "active memtable no longer uses a multi-lane V8 WAL"
+                );
+                match mvcc.write_v8_multi_lane_batch_blocking(wal_entries.clone(), &memtable) {
+                    Ok(_) => return Ok(MvccWriteBatchOutcome::Complete),
+                    Err(error) => {
+                        drop(active_guard);
+                        self.retry_after_capacity_error_with_admission(
+                            error,
+                            &memtable,
+                            &mut retries,
+                            allow_lifecycle_closing,
+                        )?;
+                    }
+                }
+            }
         }
         let mut retries = 0;
         loop {
@@ -20967,7 +21717,7 @@ impl LsmStorageInner {
         self.validate_range_batch_entries(&entries)?;
         if self.state.load().memtable.is_v8_multi_lane() {
             let wal_entries = Self::collect_multi_lane_wal_entries(batch, None)?;
-            return self.write_multi_lane_wal_entries(wal_entries, None);
+            return self.write_multi_lane_wal_entries(wal_entries, None, allow_lifecycle_closing);
         }
 
         let mut retries = 0;
@@ -21315,9 +22065,7 @@ impl LsmStorageInner {
                 "active memtable no longer uses a multi-lane V8 WAL"
             );
             let wal_entries = Self::wal_entries_from_mvcc_batch(entries);
-            return mvcc
-                .write_v8_multi_lane_batch_blocking(wal_entries, &memtable)
-                .map_err(Self::map_multi_lane_capacity_error);
+            return mvcc.write_v8_multi_lane_batch_blocking(wal_entries, &memtable);
         }
         let commit_ts = self.with_v8_execution_guard(
             crate::wal::v8::prepare::WalV8WriteClass::Batch,
@@ -22262,7 +23010,7 @@ impl LsmStorageInner {
                 .options
                 .serializable
                 .then(|| Self::build_serializable_write_set(batch, dedup_indices.as_deref()));
-            self.write_multi_lane_wal_entries(entries, write_set)?;
+            self.write_multi_lane_wal_entries(entries, write_set, allow_lifecycle_closing)?;
         } else {
             let mut retries = 0;
             loop {
@@ -23206,9 +23954,24 @@ impl LsmStorageInner {
         let active = self.state.load();
         if Arc::ptr_eq(&active.memtable, expected_memtable) {
             if active.memtable.is_v8_multi_lane() {
-                return Err(error.context(
-                    "multi-lane V8 WAL segment is full; multi-lane rotation requires M2",
-                ));
+                drop(active);
+                #[cfg(target_os = "linux")]
+                {
+                    let engine = self
+                        .weak_engine
+                        .get()
+                        .and_then(std::sync::Weak::upgrade)
+                        .ok_or_else(|| anyhow!("PITR engine owner is not installed"))?;
+                    engine
+                        .rotate_v8_multi_lane_active_segment(
+                            Some(expected_memtable),
+                            allow_lifecycle_closing,
+                        )
+                        .context("failed to perform coordinated multi-lane v8 WAL rotation")?;
+                    return Ok(());
+                }
+                #[cfg(not(target_os = "linux"))]
+                anyhow::bail!("multi-lane v8 PITR WAL rotation requires Linux");
             }
             if active.memtable.uses_v8_wal() {
                 drop(active);
@@ -23561,9 +24324,8 @@ impl LsmStorageInner {
                         .mvcc
                         .as_ref()
                         .ok_or_else(|| anyhow!("multi-lane V8 WAL requires MVCC"))?;
-                    let commit_ts = mvcc
-                        .write_v8_multi_lane_point_blocking(key, value, &state.memtable)
-                        .map_err(Self::map_multi_lane_capacity_error)?;
+                    let commit_ts =
+                        mvcc.write_v8_multi_lane_point_blocking(key, value, &state.memtable)?;
                     #[cfg(feature = "bench")]
                     {
                         ack_timing.commit_ts = Some(commit_ts);
@@ -23802,7 +24564,7 @@ impl LsmStorageInner {
                 set.insert(Bytes::copy_from_slice(key));
                 set
             });
-            return self.write_multi_lane_wal_entries(entries, write_set);
+            return self.write_multi_lane_wal_entries(entries, write_set, false);
         }
         // Hold commit_lock through record_write to prevent concurrent serializable
         // transactions from passing conflict checks before our write set is visible.
@@ -23943,7 +24705,7 @@ impl LsmStorageInner {
                 set.insert(Bytes::copy_from_slice(key));
                 set
             });
-            return self.write_multi_lane_wal_entries(entries, write_set);
+            return self.write_multi_lane_wal_entries(entries, write_set, false);
         }
         // Hold commit_lock through record_write to prevent concurrent serializable
         // transactions from passing conflict checks before our write set is visible.
@@ -24079,6 +24841,7 @@ impl LsmStorageInner {
                     end: end.to_vec(),
                 }],
                 None,
+                false,
             );
         }
         self.range_batch_write_attempt(&[(start, end)])?;
@@ -24111,6 +24874,26 @@ impl LsmStorageInner {
         File::open(&self.path)?
             .sync_all()
             .context("failed to sync dir")
+    }
+
+    #[cfg(target_os = "linux")]
+    fn sync_multi_lane_dirs(&self, lane_count: u8) -> Result<()> {
+        let mut unique_dirs = BTreeSet::new();
+        unique_dirs.insert(self.path.as_path());
+        for lane_id in 0..lane_count {
+            unique_dirs.insert(crate::wal::v8::multi_lane::lane_dir_for_lane(
+                &self.path,
+                &self.options.wal_v8_lane_dirs,
+                lane_id,
+            ));
+        }
+        for dir in unique_dirs {
+            File::open(dir)
+                .with_context(|| format!("failed to open lane directory {}", dir.display()))?
+                .sync_all()
+                .with_context(|| format!("failed to sync lane directory {}", dir.display()))?;
+        }
+        Ok(())
     }
 
     /// Check if the manifest file exceeds the snapshot threshold and, if so, take a
@@ -24805,21 +25588,11 @@ impl LsmStorageInner {
         Ok(entries)
     }
 
-    pub(super) fn map_multi_lane_capacity_error(error: anyhow::Error) -> anyhow::Error {
-        if crate::wal::Wal::v7_capacity_failure(&error)
-            == Some(crate::wal::WalV7CapacityFailure::SegmentRotation)
-            || crate::wal::Wal::is_retryable_full_error(&error)
-        {
-            error.context("multi-lane V8 WAL segment is full; multi-lane rotation requires M2")
-        } else {
-            error
-        }
-    }
-
     fn write_multi_lane_wal_entries(
         &self,
         entries: Vec<crate::pitr::WalEntry>,
         write_set: Option<std::collections::HashSet<Bytes>>,
+        allow_lifecycle_closing: bool,
     ) -> Result<()> {
         if entries.is_empty() {
             return Ok(());
@@ -24828,21 +25601,34 @@ impl LsmStorageInner {
             .mvcc
             .as_ref()
             .ok_or_else(|| anyhow!("multi-lane V8 WAL requires MVCC"))?;
-        let _commit_guard = self.options.serializable.then(|| mvcc.commit_lock.lock());
-        let _active_guard = self.active_memtable_lock.read();
-        let memtable = self.state.load().memtable.clone();
-        ensure!(
-            memtable.is_v8_multi_lane(),
-            "active memtable no longer uses a multi-lane V8 WAL"
-        );
-        let commit_ts = mvcc
-            .write_v8_multi_lane_batch_blocking(entries, &memtable)
-            .map_err(Self::map_multi_lane_capacity_error)?;
-        if let Some(write_set) = write_set {
-            mvcc.record_committed_txn(commit_ts, write_set, 0);
+        let mut retries = 0;
+        loop {
+            let commit_guard = self.options.serializable.then(|| mvcc.commit_lock.lock());
+            let active_guard = self.active_memtable_lock.read();
+            let memtable = self.state.load().memtable.clone();
+            ensure!(
+                memtable.is_v8_multi_lane(),
+                "active memtable no longer uses a multi-lane V8 WAL"
+            );
+            match mvcc.write_v8_multi_lane_batch_blocking(entries.clone(), &memtable) {
+                Ok(commit_ts) => {
+                    if let Some(ref ws) = write_set {
+                        mvcc.record_committed_txn(commit_ts, ws.clone(), 0);
+                    }
+                    return Ok(());
+                }
+                Err(error) => {
+                    drop(active_guard);
+                    drop(commit_guard);
+                    self.retry_after_capacity_error_with_admission(
+                        error,
+                        &memtable,
+                        &mut retries,
+                        allow_lifecycle_closing,
+                    )?;
+                }
+            }
         }
-
-        Ok(())
     }
 
     #[cfg(target_os = "linux")]
@@ -25177,7 +25963,7 @@ impl LsmStorageInner {
             let has_data = !active.memtable.is_empty();
             ensure!(
                 !active.memtable.is_v8_multi_lane(),
-                "multi-lane V8 WAL rotation and flush require M2"
+                "multi-lane V8 MemTable flush requires M2 PR 3"
             );
             ensure!(
                 !active.memtable.uses_v8_wal() || !has_data,
@@ -56556,7 +57342,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn multi_lane_v8_segment_full_returns_explicit_capacity_error_and_gates_flush()
+    fn multi_lane_v8_segment_full_triggers_coordinated_rotation_and_gates_flush()
     -> anyhow::Result<()> {
         let dir = tempdir()?;
         let db = dir.path().join("db");
@@ -56569,17 +57355,542 @@ mod tests {
             wal_v8_lane_count: 2,
             ..LsmStorageOptions::default_for_test()
         };
-        let engine =
-            match KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel) {
+        let engine = match KvEngine::open_with_wal_io_mode(
+            &db,
+            opts,
+            crate::wal::WalIoMode::Parallel,
+        ) {
+            Ok(engine) => engine,
+            Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                eprintln!(
+                    "skipping multi-lane coordinated-rotation test (io_uring unavailable): {error:#}"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        engine.enable_pitr(crate::pitr::api::PitrOptions {
+            repository: repo,
+            config: crate::pitr::api::PersistedPitrConfig {
+                archive_interval: std::time::Duration::from_secs(3600),
+                max_segment_bytes: 256 * 1024,
+                max_unarchived_bytes: 4 * 1024 * 1024,
+                max_source_spool_bytes: 8 * 1024 * 1024,
+            },
+            runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+        })?;
+        let imm_before = engine.inner.state.load().imm_memtables.len();
+
+        let flush_err = engine
+            .force_flush()
+            .expect_err("multi-lane force_flush must be gated until M2 PR 3");
+        assert!(
+            flush_err.to_string().contains("M2"),
+            "unexpected force_flush error: {flush_err:#}"
+        );
+
+        let value = vec![b'x'; 8 * 1024];
+        for i in 0..128_u32 {
+            engine.put(format!("fill-{i:04}").as_bytes(), &value)?;
+        }
+        for i in 0..128_u32 {
+            assert_eq!(
+                engine.get(format!("fill-{i:04}").as_bytes())?.as_deref(),
+                Some(value.as_slice()),
+                "key fill-{i:04} must remain readable after coordinated rotations"
+            );
+        }
+
+        let imm_after = engine.inner.state.load().imm_memtables.len();
+        let rotated_count = imm_after - imm_before;
+        assert!(
+            rotated_count >= 2,
+            "writing 1 MiB into 256 KiB 2-lane WAL must trigger >= 2 rotations, got {rotated_count}"
+        );
+        for imm in engine
+            .inner
+            .state
+            .load()
+            .imm_memtables
+            .iter()
+            .take(rotated_count)
+        {
+            assert_eq!(
+                imm.parallel_wal_is_closed(),
+                Some(true),
+                "rotated multi-lane memtable {} must close its parallel WAL workers",
+                imm.id()
+            );
+        }
+
+        let state = engine.pitr_manifest_state.lock().clone();
+        state.validate_for_status()?;
+        assert_eq!(state.wal_lane_count, 2);
+        assert_eq!(
+            state.obligations.len(),
+            rotated_count * 2,
+            "each coordinated rotation must record Sealed obligations for both lanes"
+        );
+        for (&seg_id, obligation) in &state.obligations {
+            assert_eq!(
+                obligation.state,
+                crate::pitr::manifest::ObligationState::Sealed
+            );
+            let seal_path =
+                crate::wal::v8::multi_lane::lane_seal_path(&db, &[], obligation.lane_id, seg_id);
+            assert!(
+                seal_path.exists(),
+                "expected .seal sidecar for lane {} segment {seg_id} at {}",
+                obligation.lane_id,
+                seal_path.display()
+            );
+        }
+        for lane_id in 0..2_u8 {
+            assert!(
+                matches!(
+                    state.lane_predecessor_anchors.get(&lane_id),
+                    Some(crate::pitr::manifest::PersistedChainAnchor::Segment { .. })
+                ),
+                "lane {lane_id} predecessor anchor must advance to a sealed segment"
+            );
+        }
+
+        let _ = engine.close();
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn multi_lane_v8_coordinated_rotation_works_across_4l2w_shared_workers_and_lane_dirs()
+    -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let lane_dir0 = dir.path().join("lane_dir0");
+        let lane_dir1 = dir.path().join("lane_dir1");
+        let lane_dirs = vec![lane_dir0.clone(), lane_dir1.clone()];
+
+        let opts = LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo.clone()),
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            wal_v8_lane_count: 4,
+            wal_v8_lane_dirs: lane_dirs.clone(),
+            ..LsmStorageOptions::default_for_test()
+        };
+        let engine = crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+            KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel)
+        });
+        let engine = match engine {
+            Ok(engine) => engine,
+            Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                eprintln!(
+                    "skipping 4L2W coordinated-rotation test (io_uring unavailable): {error:#}"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+            engine.enable_pitr(crate::pitr::api::PitrOptions {
+                repository: repo,
+                config: crate::pitr::api::PersistedPitrConfig {
+                    archive_interval: std::time::Duration::from_secs(3600),
+                    max_segment_bytes: 256 * 1024,
+                    max_unarchived_bytes: 8 * 1024 * 1024,
+                    max_source_spool_bytes: 16 * 1024 * 1024,
+                },
+                runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+            })
+        })?;
+
+        let value = vec![b'w'; 8 * 1024];
+        let mut expected = std::collections::BTreeMap::new();
+        crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || -> anyhow::Result<()> {
+            for i in 0..220_u32 {
+                let key = format!("k-{i:04}").into_bytes();
+                if i % 11 == 0 {
+                    engine.write_batch(&[
+                        WriteBatchRecord::Put(key.as_slice(), value.as_slice()),
+                        WriteBatchRecord::Del(format!("del-{i:04}").as_bytes()),
+                    ])?;
+                    expected.insert(key, Some(value.clone()));
+                } else if i % 13 == 0 {
+                    engine.delete(&key)?;
+                    expected.insert(key, None);
+                } else {
+                    engine.put(&key, &value)?;
+                    expected.insert(key, Some(value.clone()));
+                }
+            }
+            Ok(())
+        })?;
+
+        for (key, exp) in &expected {
+            assert_eq!(engine.get(key)?.as_deref(), exp.as_deref());
+        }
+        let imm_count = engine.inner.state.load().imm_memtables.len();
+        assert!(
+            imm_count >= 2,
+            "expected >= 2 coordinated 4L2W rotations, got {imm_count}"
+        );
+
+        let state = engine.pitr_manifest_state.lock().clone();
+        state.validate_for_status()?;
+        let mut max_sealed: Option<(u64, u64)> = None;
+        for (&seg_id, obligation) in &state.obligations {
+            assert_eq!(
+                obligation.state,
+                crate::pitr::manifest::ObligationState::Sealed
+            );
+            let wal_path = crate::wal::v8::multi_lane::lane_wal_path(
+                &db,
+                &lane_dirs,
+                obligation.lane_id,
+                seg_id,
+            );
+            let seal_path = crate::wal::v8::multi_lane::lane_seal_path(
+                &db,
+                &lane_dirs,
+                obligation.lane_id,
+                seg_id,
+            );
+            let imm = obligation.immutable_boundary.expect("immutable boundary");
+            assert_eq!(
+                std::fs::metadata(&wal_path)?.len(),
+                imm.sealed_end,
+                "sealed WAL {} must be truncated to sealed_end",
+                wal_path.display()
+            );
+            assert!(
+                seal_path.exists(),
+                "expected .seal sidecar at {}",
+                seal_path.display()
+            );
+            if imm.active.ticket_end != 0
+                && max_sealed.is_none_or(|(_, max_ts)| imm.active.last_commit_ts > max_ts)
+            {
+                max_sealed = Some((seg_id, imm.active.last_commit_ts));
+            }
+        }
+        for (&lane_id, &boundary) in &state.lane_boundaries {
+            let active_path = crate::wal::v8::multi_lane::lane_wal_path(
+                &db,
+                &lane_dirs,
+                lane_id,
+                boundary.segment_id,
+            );
+            assert!(
+                active_path.exists(),
+                "expected active lane {lane_id} WAL at {}",
+                active_path.display()
+            );
+        }
+        let anchor = state
+            .last_commit_anchor
+            .expect("non-empty 4L2W rotations must persist last_commit_anchor");
+        assert_eq!(
+            Some((anchor.segment_id, anchor.commit_ts)),
+            max_sealed,
+            "last_commit_anchor must match the highest sealed commit across all 4 lanes"
+        );
+
+        let _ = engine.close();
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn multi_lane_v8_concurrent_async_and_blocking_writers_coalesce_single_coordinator()
+    -> anyhow::Result<()> {
+        use std::time::Duration;
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            let dir = tempdir()?;
+            let db = dir.path().join("db");
+            let repo = dir.path().join("repo");
+            let opts = LsmStorageOptions {
+                enable_wal: true,
+                pitr_repository: Some(repo.clone()),
+                pitr_writer_format: crate::PitrWriterFormat::V8,
+                wal_v8_lane_count: 2,
+                ..LsmStorageOptions::default_for_test()
+            };
+            let engine = match KvEngine::open_with_wal_io_mode(
+                &db,
+                opts,
+                crate::wal::WalIoMode::Parallel,
+            ) {
                 Ok(engine) => engine,
                 Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
                     eprintln!(
-                        "skipping multi-lane capacity-gate test (io_uring unavailable): {error:#}"
+                        "skipping concurrent multi-lane rotation test (io_uring unavailable): {error:#}"
                     );
                     return Ok(());
                 }
                 Err(error) => return Err(error),
             };
+            engine.enable_pitr(crate::pitr::api::PitrOptions {
+                repository: repo,
+                config: crate::pitr::api::PersistedPitrConfig {
+                    archive_interval: std::time::Duration::from_secs(3600),
+                    max_segment_bytes: 256 * 1024,
+                    max_unarchived_bytes: 8 * 1024 * 1024,
+                    max_source_spool_bytes: 16 * 1024 * 1024,
+                },
+                runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+            })?;
+            let imm_before = engine.inner.state.load().imm_memtables.len() as u64;
+
+            let value = vec![b'c'; 16 * 1024];
+            let ready = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let go = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let async_go = Arc::new(tokio::sync::Notify::new());
+            let mut async_tasks = Vec::with_capacity(16);
+            for i in 0..16_usize {
+                let eng = Arc::clone(&engine);
+                let v = value.clone();
+                let ready = Arc::clone(&ready);
+                let go = Arc::clone(&go);
+                let async_go = Arc::clone(&async_go);
+                async_tasks.push(tokio::spawn(async move {
+                    let key = format!("a-{i:03}").into_bytes();
+                    let notified = async_go.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    ready.fetch_add(1, std::sync::atomic::Ordering::Release);
+                    if !go.load(std::sync::atomic::Ordering::Acquire) {
+                        notified.await;
+                    }
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+                    for round in 0..4_u32 {
+                        let k = if round == 0 {
+                            key.clone()
+                        } else {
+                            format!("a-{i:03}-{round}").into_bytes()
+                        };
+                        loop {
+                            match eng.put_async(&k, &v).await {
+                                Ok(()) => break,
+                                Err(e)
+                                    if format!("{e:#}")
+                                        .contains("commit admission is stopped at a PITR barrier")
+                                        && tokio::time::Instant::now() < deadline =>
+                                {
+                                    tokio::time::sleep(Duration::from_millis(2)).await;
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        }
+                    }
+                    Ok::<_, anyhow::Error>(i)
+                }));
+            }
+            let mut blocking_handles = Vec::with_capacity(4);
+            for i in 0..4_usize {
+                let eng = Arc::clone(&engine);
+                let v = value.clone();
+                let ready = Arc::clone(&ready);
+                let go = Arc::clone(&go);
+                blocking_handles.push(std::thread::spawn(move || -> anyhow::Result<()> {
+                    ready.fetch_add(1, std::sync::atomic::Ordering::Release);
+                    while !go.load(std::sync::atomic::Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                    for round in 0..4_u32 {
+                        let k = format!("b-{i:03}-{round}").into_bytes();
+                        loop {
+                            match eng.put(&k, &v) {
+                                Ok(()) => break,
+                                Err(e)
+                                    if format!("{e:#}")
+                                        .contains("commit admission is stopped at a PITR barrier")
+                                        && std::time::Instant::now() < deadline =>
+                                {
+                                    std::thread::sleep(Duration::from_millis(2));
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        }
+                    }
+                    Ok(())
+                }));
+            }
+            while ready.load(std::sync::atomic::Ordering::Acquire) < 20 {
+                tokio::task::yield_now().await;
+            }
+            go.store(true, std::sync::atomic::Ordering::Release);
+            async_go.notify_waiters();
+            for task in async_tasks {
+                task.await??;
+            }
+            for handle in blocking_handles {
+                handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("blocking writer panicked"))??;
+            }
+
+            let rotated_count = engine.inner.state.load().imm_memtables.len() as u64 - imm_before;
+            let rotation_count = engine
+                .inner
+                .v8_multi_lane_rotation_count
+                .load(std::sync::atomic::Ordering::Relaxed);
+            assert!(
+                rotated_count >= 1,
+                "expected at least one coordinated rotation"
+            );
+            assert_eq!(
+                rotation_count, rotated_count,
+                "exactly one coordinator must rotate per generation"
+            );
+            for i in 0..16_usize {
+                for round in 0..4_u32 {
+                    let k = if round == 0 {
+                        format!("a-{i:03}")
+                    } else {
+                        format!("a-{i:03}-{round}")
+                    };
+                    assert_eq!(engine.get(k.as_bytes())?.as_deref(), Some(value.as_slice()));
+                }
+            }
+            for i in 0..4_usize {
+                for round in 0..4_u32 {
+                    let k = format!("b-{i:03}-{round}");
+                    assert_eq!(engine.get(k.as_bytes())?.as_deref(), Some(value.as_slice()));
+                }
+            }
+            let _ = engine.close();
+            Ok(())
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn multi_lane_v8_rotation_preparation_failure_reopens_admission_cleanly() -> anyhow::Result<()>
+    {
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let opts = LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo.clone()),
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            wal_v8_lane_count: 2,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let engine =
+            match KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel) {
+                Ok(engine) => engine,
+                Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                    eprintln!(
+                        "skipping multi-lane prep-failure test (io_uring unavailable): {error:#}"
+                    );
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
+        // Pre-create lane 1's expected successor WAL path so rotation enters
+        // coordinated preparation deterministically and fails before
+        // `MultiLaneSealStarted`, independent of filesystem allocation units.
+        engine.enable_pitr(crate::pitr::api::PitrOptions {
+            repository: repo,
+            config: crate::pitr::api::PersistedPitrConfig {
+                archive_interval: std::time::Duration::from_secs(3600),
+                max_segment_bytes: 256 * 1024,
+                max_unarchived_bytes: 4 * 1024 * 1024,
+                max_source_spool_bytes: 8 * 1024 * 1024,
+            },
+            runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+        })?;
+        let conflicting_successor = crate::wal::v8::multi_lane::lane_wal_path(&db, &[], 1, 3);
+        std::fs::write(&conflicting_successor, b"conflict")?;
+
+        let value = vec![b'p'; 8 * 1024];
+        let mut saw_error = None;
+        for i in 0..128_u32 {
+            if let Err(err) = engine.put(format!("prep-{i:04}").as_bytes(), &value) {
+                saw_error = Some(err);
+                break;
+            }
+        }
+        let err = saw_error.expect("conflicting successor WAL must fail rotation preparation");
+        assert!(
+            format!("{err:#}").contains("successor WAL already exists"),
+            "unexpected preparation failure error: {err:#}"
+        );
+        assert!(
+            engine
+                .inner
+                .v8_multi_lane_rotation_count
+                .load(std::sync::atomic::Ordering::Relaxed)
+                >= 1,
+            "expected coordinated rotation to be entered and fail during preparation, got err: {err:#}"
+        );
+        let sequencer = engine.inner.mvcc.as_ref().expect("mvcc");
+        assert!(
+            sequencer.commit_admission_is_open(),
+            "failed preparation before MultiLaneSealStarted must reopen commit admission"
+        );
+        let state = engine.pitr_manifest_state.lock().clone();
+        assert!(
+            state.obligations.is_empty(),
+            "no Sealing or Sealed obligations may exist after preparation failure"
+        );
+        for entry in std::fs::read_dir(&db)? {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.ends_with(".seal"),
+                "no .seal sidecar should exist after preparation failure: {name}"
+            );
+            if name.starts_with("pitr-l") && name.ends_with(".wal") {
+                let (_, seg_id) =
+                    crate::pitr::segment::parse_pitr_wal_filename(&name).expect("parsed lane wal");
+                assert!(
+                    seg_id < 2 || name == "pitr-l01-00000000000000000003.wal",
+                    "no rotation-created successor WAL should exist after preparation failure: {name}"
+                );
+            }
+        }
+        let _ = engine.close();
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "chaos-testing"))]
+    #[test]
+    fn failpoint_multi_lane_rotation_after_seal_started_leaves_deterministic_sealing_manifest()
+    -> anyhow::Result<()> {
+        use crate::manifest::ManifestRecord;
+
+        let _scenario = crate::chaos::failpoint::FailScenario::setup();
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let opts = LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo.clone()),
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            wal_v8_lane_count: 2,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let engine = match KvEngine::open_with_wal_io_mode(
+            &db,
+            opts,
+            crate::wal::WalIoMode::Parallel,
+        ) {
+            Ok(engine) => engine,
+            Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                eprintln!(
+                    "skipping failpoint multi-lane SealStarted test (io_uring unavailable): {error:#}"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
         engine.enable_pitr(crate::pitr::api::PitrOptions {
             repository: repo,
             config: crate::pitr::api::PersistedPitrConfig {
@@ -56591,29 +57902,194 @@ mod tests {
             runtime: crate::pitr::api::PitrRuntimeOptions::default(),
         })?;
 
-        let flush_err = engine
-            .force_flush()
-            .expect_err("multi-lane force_flush must be gated until M2");
-        assert!(
-            flush_err.to_string().contains("M2"),
-            "unexpected force_flush error: {flush_err:#}"
-        );
-
-        let value = vec![b'x'; 8 * 1024];
-        let mut saw_full = None;
+        fail::cfg("pitr.multi_lane_after_seal_started", "return").map_err(anyhow::Error::msg)?;
+        let value = vec![b'f'; 8 * 1024];
+        let mut hit_failpoint = false;
         for i in 0..128_u32 {
-            if let Err(err) = engine.put(format!("fill-{i:04}").as_bytes(), &value) {
-                saw_full = Some(err);
+            if let Err(err) = engine.put(format!("fp1-{i:04}").as_bytes(), &value) {
+                fail::remove("pitr.multi_lane_after_seal_started");
+                assert!(
+                    format!("{err:#}").contains("MultiLaneSealStarted"),
+                    "unexpected rotation failure: {err:#}"
+                );
+                hit_failpoint = true;
                 break;
             }
         }
-        let full_err = saw_full.expect("filling a 256 KiB lane must return a capacity error");
+        fail::remove("pitr.multi_lane_after_seal_started");
+        assert!(hit_failpoint, "rotation must hit injected failpoint");
         assert!(
-            format!("{full_err:#}").contains("multi-lane V8 WAL segment is full"),
-            "unexpected capacity error: {full_err:#}"
+            !engine
+                .inner
+                .mvcc
+                .as_ref()
+                .expect("mvcc")
+                .commit_admission_is_open(),
+            "failure after MultiLaneSealStarted must keep commit admission closed"
         );
 
-        let _ = engine.close();
+        let (_, records) = crate::manifest::Manifest::recover(db.join("MANIFEST"))?;
+        let pitr_records = records.into_iter().filter_map(|rec| match rec {
+            ManifestRecord::Pitr(pitr) => Some(pitr),
+            ManifestRecord::Snapshot {
+                pitr_state: Some(state),
+                ..
+            } => Some(crate::pitr::manifest::PitrManifestRecord::Snapshot(
+                Box::new(state),
+            )),
+            _ => None,
+        });
+        let recovered = crate::pitr::manifest::replay_pitr_records(pitr_records)?;
+        recovered.validate_for_status()?;
+        assert_eq!(recovered.wal_lane_count, 2);
+        assert_eq!(recovered.obligations.len(), 2);
+        for (&seg_id, obligation) in &recovered.obligations {
+            assert_eq!(
+                obligation.state,
+                crate::pitr::manifest::ObligationState::Sealing
+            );
+            assert!(obligation.immutable_boundary.is_some());
+            assert!(seg_id < 2);
+            assert!(obligation.successor_segment_id >= 2);
+        }
+        for (&lane_id, &boundary) in &recovered.lane_boundaries {
+            assert!(
+                boundary.segment_id < 2,
+                "lane {lane_id} must remain on generation 0"
+            );
+        }
+        for entry in std::fs::read_dir(&db)? {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            if name.starts_with("pitr-l") && name.ends_with(".wal") {
+                let (_, seg_id) =
+                    crate::pitr::segment::parse_pitr_wal_filename(&name).expect("parsed lane wal");
+                assert!(
+                    seg_id < 2,
+                    "no successor WAL should exist on disk after SealStarted crash: {name}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "chaos-testing"))]
+    #[test]
+    fn failpoint_multi_lane_rotation_before_successor_install_leaves_deterministic_sealed_manifest()
+    -> anyhow::Result<()> {
+        use crate::manifest::ManifestRecord;
+
+        let _scenario = crate::chaos::failpoint::FailScenario::setup();
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let opts = LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo.clone()),
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            wal_v8_lane_count: 2,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let engine = match KvEngine::open_with_wal_io_mode(
+            &db,
+            opts,
+            crate::wal::WalIoMode::Parallel,
+        ) {
+            Ok(engine) => engine,
+            Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                eprintln!(
+                    "skipping failpoint multi-lane Sealed test (io_uring unavailable): {error:#}"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        engine.enable_pitr(crate::pitr::api::PitrOptions {
+            repository: repo,
+            config: crate::pitr::api::PersistedPitrConfig {
+                archive_interval: std::time::Duration::from_secs(3600),
+                max_segment_bytes: 256 * 1024,
+                max_unarchived_bytes: 4 * 1024 * 1024,
+                max_source_spool_bytes: 8 * 1024 * 1024,
+            },
+            runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+        })?;
+
+        fail::cfg("pitr.multi_lane_before_successor_install", "return")
+            .map_err(anyhow::Error::msg)?;
+        let value = vec![b's'; 8 * 1024];
+        let mut hit_failpoint = false;
+        for i in 0..128_u32 {
+            if let Err(err) = engine.put(format!("fp2-{i:04}").as_bytes(), &value) {
+                fail::remove("pitr.multi_lane_before_successor_install");
+                assert!(
+                    format!("{err:#}").contains("before successor installation"),
+                    "unexpected rotation failure: {err:#}"
+                );
+                hit_failpoint = true;
+                break;
+            }
+        }
+        fail::remove("pitr.multi_lane_before_successor_install");
+        assert!(hit_failpoint, "rotation must hit injected failpoint");
+        assert!(
+            !engine
+                .inner
+                .mvcc
+                .as_ref()
+                .expect("mvcc")
+                .commit_admission_is_open(),
+            "failure after MultiLaneSegmentSealed must keep commit admission closed"
+        );
+
+        let (_, records) = crate::manifest::Manifest::recover(db.join("MANIFEST"))?;
+        let mut has_successor_new_memtable = false;
+        let pitr_records = records
+            .into_iter()
+            .filter_map(|rec| match rec {
+                ManifestRecord::NewPitrMemtable { segment_id, .. } if segment_id >= 2 => {
+                    has_successor_new_memtable = true;
+                    None
+                }
+                ManifestRecord::Pitr(pitr) => Some(pitr),
+                ManifestRecord::Snapshot {
+                    pitr_state: Some(state),
+                    ..
+                } => Some(crate::pitr::manifest::PitrManifestRecord::Snapshot(
+                    Box::new(state),
+                )),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            !has_successor_new_memtable,
+            "NewPitrMemtable for successor base must not be persisted before successor install"
+        );
+        let recovered = crate::pitr::manifest::replay_pitr_records(pitr_records)?;
+        recovered.validate_for_status()?;
+        assert_eq!(recovered.wal_lane_count, 2);
+        assert_eq!(recovered.obligations.len(), 2);
+        for (&seg_id, obligation) in &recovered.obligations {
+            assert_eq!(
+                obligation.state,
+                crate::pitr::manifest::ObligationState::Sealed
+            );
+            let seal_path =
+                crate::wal::v8::multi_lane::lane_seal_path(&db, &[], obligation.lane_id, seg_id);
+            assert!(
+                seal_path.exists(),
+                "expected .seal sidecar at {}",
+                seal_path.display()
+            );
+        }
+        for lane_id in 0..2_u8 {
+            assert!(matches!(
+                recovered.lane_predecessor_anchors.get(&lane_id),
+                Some(crate::pitr::manifest::PersistedChainAnchor::Segment { .. })
+            ));
+            let boundary = recovered.lane_boundaries[&lane_id];
+            assert_eq!(boundary.ticket_end, 0);
+            assert!(boundary.segment_id >= 2);
+        }
         Ok(())
     }
 

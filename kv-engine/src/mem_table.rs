@@ -8002,10 +8002,11 @@ impl MemTable {
     // without a live WAL. Cache negative lookups for ordinary WALs as well.
     pub(crate) fn pitr_segment_id(&self) -> Option<u64> {
         *self.pitr_segment_id.get_or_init(|| {
-            self.wal_path()?
-                .file_name()?
-                .to_str()?
-                .strip_prefix("pitr-")?
+            let name = self.wal_path()?.file_name()?.to_str()?;
+            if let Some((_, seg)) = crate::pitr::segment::parse_pitr_wal_filename(name) {
+                return Some(seg);
+            }
+            name.strip_prefix("pitr-")?
                 .strip_suffix(".wal")?
                 .parse()
                 .ok()
@@ -9432,6 +9433,8 @@ mod tests {
         for (path, expected) in [
             ("db/pitr-00042.wal", Some(42)),
             ("db/pitr-43.wal", Some(43)),
+            ("db/pitr-l00-00000000000000000007.wal", Some(7)),
+            ("db/pitr-l03-00000000000000000042.wal", Some(42)),
             ("db/42.wal", None),
             ("db/pitr-42.wal.tmp", None),
             ("db/pitr-18446744073709551616.wal", None),
