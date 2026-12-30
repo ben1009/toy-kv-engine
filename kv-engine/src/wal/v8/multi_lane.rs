@@ -399,6 +399,16 @@ impl MultiLaneV8Wal {
     }
 
     #[cfg(test)]
+    pub(crate) fn adaptive_hysteresis_transitions_for_test(&self) -> (u64, u64) {
+        self.lanes
+            .iter()
+            .fold((0_u64, 0_u64), |(enter, exit), slot| {
+                let (le, lx) = slot.owner.test_adaptive_hysteresis_transitions();
+                (enter.saturating_add(le), exit.saturating_add(lx))
+            })
+    }
+
+    #[cfg(test)]
     pub(crate) fn all_lanes_support_packed_data_for_test(&self) -> bool {
         self.lanes
             .iter()

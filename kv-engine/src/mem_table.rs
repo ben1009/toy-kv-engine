@@ -7694,6 +7694,14 @@ impl MemTable {
     }
 
     #[cfg(test)]
+    pub(crate) fn v8_adaptive_hysteresis_transitions_for_test(&self) -> Option<(u64, u64)> {
+        self.wal
+            .as_ref()
+            .and_then(Wal::v8_multi_lane)
+            .map(|multi| multi.adaptive_hysteresis_transitions_for_test())
+    }
+
+    #[cfg(test)]
     pub(crate) fn v8_all_lanes_support_packed_data_for_test(&self) -> Option<bool> {
         self.wal
             .as_ref()

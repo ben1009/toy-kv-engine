@@ -58536,6 +58536,255 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn multi_lane_v8_shared_workers_adaptive_h4_hysteresis_low_high_drop_and_reopen()
+    -> anyhow::Result<()> {
+        use crate::wal::v8::leader::{
+            WalV8AdaptiveHysteresisConfig, WalV8CoalesceTargetPolicy,
+            with_test_wal_v8_adaptive_hysteresis_h4_overrides,
+        };
+        use crate::wal::v8::multi_lane::with_test_wal_v8_worker_count;
+        use std::time::Duration;
+
+        let parent =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
+        std::fs::create_dir_all(&parent)?;
+        let parent = parent.canonicalize()?;
+        let dir = tempfile::tempdir_in(parent)?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let lane_dirs: Vec<_> = (0..4)
+            .map(|i| dir.path().join(format!("lane{i}")))
+            .collect();
+
+        let opts = LsmStorageOptions {
+            enable_wal: true,
+            target_sst_size: 1 << 30,
+            pitr_repository: Some(repo.clone()),
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            wal_v8_lane_count: 4,
+            wal_v8_lane_dirs: lane_dirs,
+            ..LsmStorageOptions::default_for_test()
+        };
+
+        let engine = match with_test_wal_v8_worker_count(2, || {
+            with_test_wal_v8_adaptive_hysteresis_h4_overrides(
+                Some((6, 100, 0)),
+                Some(WalV8CoalesceTargetPolicy::PointOnly(20)),
+                Some(200),
+                None,
+                Some(WalV8AdaptiveHysteresisConfig {
+                    enter_inflight: 4,
+                    exit_inflight: 1,
+                }),
+                || {
+                    let engine = KvEngine::open_with_wal_io_mode(
+                        &db,
+                        opts.clone(),
+                        crate::wal::WalIoMode::Parallel,
+                    )?;
+                    engine.enable_pitr(crate::pitr::api::PitrOptions {
+                        repository: repo.clone(),
+                        config: crate::pitr::api::PersistedPitrConfig {
+                            archive_interval: Duration::from_secs(3600),
+                            max_segment_bytes: 4 * 1024 * 1024,
+                            max_unarchived_bytes: 16 * 1024 * 1024,
+                            max_source_spool_bytes: 32 * 1024 * 1024,
+                        },
+                        runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+                    })?;
+                    Ok::<_, anyhow::Error>(engine)
+                },
+            )
+        }) {
+            Ok(engine) => Arc::new(engine),
+            Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                eprintln!(
+                    "skipping shared multi-lane adaptive H4 hysteresis E2E test (io_uring unavailable): {error:#}"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+
+        let put_with_timeout =
+            |engine: Arc<KvEngine>, key: String, val: String| -> anyhow::Result<()> {
+                let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+                let handle = std::thread::spawn(move || {
+                    let result = engine.put(key.as_bytes(), val.as_bytes());
+                    let _ = done_tx.send(result);
+                });
+                let put_result = done_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .map_err(|_| anyhow::anyhow!("adaptive H4 hysteresis put timed out"))?;
+                handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("adaptive H4 hysteresis put thread panicked"))?;
+                put_result
+            };
+
+        // Phase 1 (Low): 5 staggered serial puts must stay in Low.
+        for idx in 0..5_usize {
+            std::thread::sleep(Duration::from_millis(2));
+            put_with_timeout(
+                Arc::clone(&engine),
+                format!("hyst-low-{idx}"),
+                format!("hyst-low-v{idx}"),
+            )?;
+        }
+        let (low_p, low_c) = engine
+            .inner
+            .state
+            .load()
+            .memtable
+            .v8_adaptive_h4_hit_counts_for_test()
+            .expect("multi-lane V8 WAL must expose adaptive H4 hit counts");
+        let (low_enter, low_exit) = engine
+            .inner
+            .state
+            .load()
+            .memtable
+            .v8_adaptive_hysteresis_transitions_for_test()
+            .expect("multi-lane V8 WAL must expose adaptive hysteresis transitions");
+        assert_eq!((low_p, low_c, low_enter, low_exit), (0, 0, 0, 0));
+
+        // Phase 2 (High): 64 concurrent async writers x 8 puts across 4 lanes trigger High state.
+        const BURST_TASKS: usize = 64;
+        const PUTS_PER_TASK: usize = 8;
+        let barrier = Arc::new(tokio::sync::Barrier::new(BURST_TASKS));
+        let mut tasks = Vec::with_capacity(BURST_TASKS);
+        for task_idx in 0..BURST_TASKS {
+            let engine = Arc::clone(&engine);
+            let barrier = Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                barrier.wait().await;
+                for seq in 0..PUTS_PER_TASK {
+                    let key = format!("hyst-burst-{task_idx:02}-{seq:02}");
+                    let val = format!("hyst-burst-v{task_idx:02}-{seq:02}");
+                    engine.put_async(key.as_bytes(), val.as_bytes()).await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            }));
+        }
+        tokio::time::timeout(Duration::from_secs(30), async {
+            for task in tasks {
+                task.await
+                    .map_err(|e| anyhow::anyhow!("hysteresis burst task panicked: {e}"))??;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("adaptive H4 hysteresis burst timed out"))??;
+        let (high_p, high_c) = engine
+            .inner
+            .state
+            .load()
+            .memtable
+            .v8_adaptive_h4_hit_counts_for_test()
+            .expect("multi-lane V8 WAL must expose adaptive H4 hit counts");
+        // Phase 3 (Sudden load drop): poll test and bench transition counters together because
+        // `mark_durable` wakes callers just before `finish_publish` updates them sequentially.
+        let exit_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        #[cfg(feature = "bench")]
+        let (high_enter, high_exit, gate) = loop {
+            let (enter, exit) = engine
+                .inner
+                .state
+                .load()
+                .memtable
+                .v8_adaptive_hysteresis_transitions_for_test()
+                .expect("multi-lane V8 WAL must expose adaptive hysteresis transitions");
+            let gate = engine
+                .benchmark_wal_placement_gate_diagnostics()
+                .expect("multi-lane V8 WAL must expose placement gate diagnostics");
+            let test_closed = enter > 0 && exit >= enter;
+            let bench_closed = gate.hysteresis_enter_high > 0
+                && gate.hysteresis_exit_high >= gate.hysteresis_enter_high;
+            if (test_closed && bench_closed) || std::time::Instant::now() >= exit_deadline {
+                break (enter, exit, gate);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        #[cfg(not(feature = "bench"))]
+        let (high_enter, high_exit) = loop {
+            let (enter, exit) = engine
+                .inner
+                .state
+                .load()
+                .memtable
+                .v8_adaptive_hysteresis_transitions_for_test()
+                .expect("multi-lane V8 WAL must expose adaptive hysteresis transitions");
+            if (enter > 0 && exit >= enter) || std::time::Instant::now() >= exit_deadline {
+                break (enter, exit);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(high_enter > 0, "burst must enter High load state");
+        assert!(
+            high_p > 0 && high_c > 0,
+            "burst must trigger hysteresis-gated placement hold and worker coalescing (p={high_p}, c={high_c})"
+        );
+        assert!(
+            high_exit >= high_enter,
+            "drained lanes must exit High back to Low (enter={high_enter}, exit={high_exit})"
+        );
+        #[cfg(feature = "bench")]
+        {
+            assert!(
+                gate.hysteresis_enter_high > 0,
+                "bench gate must record hysteresis enter: {gate:?}"
+            );
+            assert!(
+                gate.hysteresis_exit_high >= gate.hysteresis_enter_high,
+                "bench gate must record hysteresis exit >= enter: {gate:?}"
+            );
+        }
+
+        for idx in 0..5_usize {
+            std::thread::sleep(Duration::from_millis(2));
+            put_with_timeout(
+                Arc::clone(&engine),
+                format!("hyst-after-{idx}"),
+                format!("hyst-after-v{idx}"),
+            )?;
+        }
+        let (after_p, after_c) = engine
+            .inner
+            .state
+            .load()
+            .memtable
+            .v8_adaptive_h4_hit_counts_for_test()
+            .expect("multi-lane V8 WAL must expose adaptive H4 hit counts");
+        assert_eq!(after_p, high_p, "post-drop serial puts must not hold");
+        assert_eq!(after_c, high_c, "post-drop serial puts must not coalesce");
+
+        // Phase 4 (Reopen): confirm all 522 keys recover exactly.
+        engine.close()?;
+        drop(engine);
+        let reopened = KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel)?;
+        for idx in 0..5_usize {
+            assert_eq!(
+                reopened.get(format!("hyst-low-{idx}").as_bytes())?,
+                Some(Bytes::from(format!("hyst-low-v{idx}")))
+            );
+            assert_eq!(
+                reopened.get(format!("hyst-after-{idx}").as_bytes())?,
+                Some(Bytes::from(format!("hyst-after-v{idx}")))
+            );
+        }
+        for task_idx in 0..BURST_TASKS {
+            for seq in 0..PUTS_PER_TASK {
+                assert_eq!(
+                    reopened.get(format!("hyst-burst-{task_idx:02}-{seq:02}").as_bytes())?,
+                    Some(Bytes::from(format!("hyst-burst-v{task_idx:02}-{seq:02}")))
+                );
+            }
+        }
+        reopened.close()?;
+        Ok(())
+    }
+
     #[cfg(all(feature = "bench", target_os = "linux"))]
     #[test]
     fn wal_cpu_attribution_records_sequencer_substages_for_single_and_multi_lane_async()

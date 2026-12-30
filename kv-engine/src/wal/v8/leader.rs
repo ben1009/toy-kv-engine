@@ -354,6 +354,10 @@ pub(crate) struct WalV8ParallelWriter {
     test_adaptive_placement_hold_hits: Arc<AtomicU64>,
     #[cfg(test)]
     test_adaptive_worker_coalesce_hits: Arc<AtomicU64>,
+    #[cfg(test)]
+    test_adaptive_hysteresis_enter_high: Arc<AtomicU64>,
+    #[cfg(test)]
+    test_adaptive_hysteresis_exit_high: Arc<AtomicU64>,
     #[cfg(all(feature = "bench", test))]
     worker_sync_fdatasync_fail_once: Arc<AtomicBool>,
     #[cfg(all(feature = "bench", test))]
@@ -441,6 +445,12 @@ impl WalV8ParallelOwner {
             reject_outer_blocked: counters
                 .placement_batch_reject_outer_blocked
                 .load(Ordering::Relaxed),
+            hysteresis_enter_high: counters
+                .adaptive_hysteresis_enter_high
+                .load(Ordering::Relaxed),
+            hysteresis_exit_high: counters
+                .adaptive_hysteresis_exit_high
+                .load(Ordering::Relaxed),
         }
     }
 
@@ -450,6 +460,16 @@ impl WalV8ParallelOwner {
             self.test_adaptive_placement_hold_hits
                 .load(Ordering::Relaxed),
             self.test_adaptive_worker_coalesce_hits
+                .load(Ordering::Relaxed),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_adaptive_hysteresis_transitions(&self) -> (u64, u64) {
+        (
+            self.test_adaptive_hysteresis_enter_high
+                .load(Ordering::Relaxed),
+            self.test_adaptive_hysteresis_exit_high
                 .load(Ordering::Relaxed),
         )
     }
@@ -2165,6 +2185,17 @@ const WAL_V8_PLACEMENT_BATCH_ADAPTIVE_MIN_INFLIGHT_ENV: &str =
 const WAL_V8_WORKER_COALESCE_US_ENV: &str = "TOYKV_WAL_V8_WORKER_COALESCE_US";
 const WAL_V8_WORKER_COALESCE_ADAPTIVE_MIN_INFLIGHT_ENV: &str =
     "TOYKV_WAL_V8_WORKER_COALESCE_ADAPTIVE_MIN_INFLIGHT";
+const WAL_V8_ADAPTIVE_HYSTERESIS_ENTER_INFLIGHT_ENV: &str =
+    "TOYKV_WAL_V8_ADAPTIVE_HYSTERESIS_ENTER_INFLIGHT";
+const WAL_V8_ADAPTIVE_HYSTERESIS_EXIT_INFLIGHT_ENV: &str =
+    "TOYKV_WAL_V8_ADAPTIVE_HYSTERESIS_EXIT_INFLIGHT";
+
+/// Validated per-lane dual-threshold hysteresis bounds for adaptive H4 gating.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct WalV8AdaptiveHysteresisConfig {
+    pub(crate) enter_inflight: usize,
+    pub(crate) exit_inflight: usize,
+}
 
 #[cfg(test)]
 thread_local! {
@@ -2176,6 +2207,8 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     static TEST_WAL_V8_WORKER_COALESCE_ADAPTIVE_MIN_INFLIGHT_OVERRIDE:
         std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static TEST_WAL_V8_ADAPTIVE_HYSTERESIS_OVERRIDE:
+        std::cell::Cell<Option<WalV8AdaptiveHysteresisConfig>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -2184,6 +2217,7 @@ struct TestH4OverridesReset {
     coalesce_target: Option<WalV8CoalesceTargetPolicy>,
     worker_coalesce_us: Option<u64>,
     worker_coalesce_adaptive_min_inflight: Option<usize>,
+    adaptive_hysteresis: Option<WalV8AdaptiveHysteresisConfig>,
 }
 
 #[cfg(test)]
@@ -2194,6 +2228,7 @@ impl Drop for TestH4OverridesReset {
         TEST_WAL_V8_WORKER_COALESCE_US_OVERRIDE.with(|slot| slot.set(self.worker_coalesce_us));
         TEST_WAL_V8_WORKER_COALESCE_ADAPTIVE_MIN_INFLIGHT_OVERRIDE
             .with(|slot| slot.set(self.worker_coalesce_adaptive_min_inflight));
+        TEST_WAL_V8_ADAPTIVE_HYSTERESIS_OVERRIDE.with(|slot| slot.set(self.adaptive_hysteresis));
     }
 }
 
@@ -2221,6 +2256,25 @@ pub(crate) fn with_test_wal_v8_adaptive_h4_overrides<R>(
     worker_coalesce_adaptive_min_inflight: Option<usize>,
     f: impl FnOnce() -> R,
 ) -> R {
+    with_test_wal_v8_adaptive_hysteresis_h4_overrides(
+        placement_batch,
+        coalesce_target,
+        worker_coalesce_us,
+        worker_coalesce_adaptive_min_inflight,
+        None,
+        f,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_wal_v8_adaptive_hysteresis_h4_overrides<R>(
+    placement_batch: Option<(usize, u64, usize)>,
+    coalesce_target: Option<WalV8CoalesceTargetPolicy>,
+    worker_coalesce_us: Option<u64>,
+    worker_coalesce_adaptive_min_inflight: Option<usize>,
+    adaptive_hysteresis: Option<WalV8AdaptiveHysteresisConfig>,
+    f: impl FnOnce() -> R,
+) -> R {
     let _reset = TestH4OverridesReset {
         placement_batch: TEST_WAL_V8_PLACEMENT_BATCH_OVERRIDE
             .with(|slot| slot.replace(placement_batch)),
@@ -2231,6 +2285,8 @@ pub(crate) fn with_test_wal_v8_adaptive_h4_overrides<R>(
         worker_coalesce_adaptive_min_inflight:
             TEST_WAL_V8_WORKER_COALESCE_ADAPTIVE_MIN_INFLIGHT_OVERRIDE
                 .with(|slot| slot.replace(worker_coalesce_adaptive_min_inflight)),
+        adaptive_hysteresis: TEST_WAL_V8_ADAPTIVE_HYSTERESIS_OVERRIDE
+            .with(|slot| slot.replace(adaptive_hysteresis)),
     };
     f()
 }
@@ -2356,6 +2412,49 @@ fn worker_coalesce_adaptive_min_inflight_from_environment() -> Result<usize> {
     }
     worker_coalesce_adaptive_min_inflight_from_value(
         std::env::var_os(WAL_V8_WORKER_COALESCE_ADAPTIVE_MIN_INFLIGHT_ENV).as_deref(),
+    )
+}
+
+fn adaptive_hysteresis_config_from_values(
+    enter_value: Option<&std::ffi::OsStr>,
+    exit_value: Option<&std::ffi::OsStr>,
+) -> Result<Option<WalV8AdaptiveHysteresisConfig>> {
+    let enter_inflight =
+        parse_adaptive_min_inflight(WAL_V8_ADAPTIVE_HYSTERESIS_ENTER_INFLIGHT_ENV, enter_value)?;
+    if enter_inflight == 0 {
+        let exit_inflight =
+            parse_adaptive_min_inflight(WAL_V8_ADAPTIVE_HYSTERESIS_EXIT_INFLIGHT_ENV, exit_value)?;
+        ensure!(
+            exit_inflight == 0,
+            "{WAL_V8_ADAPTIVE_HYSTERESIS_EXIT_INFLIGHT_ENV}={exit_inflight} requires non-zero {WAL_V8_ADAPTIVE_HYSTERESIS_ENTER_INFLIGHT_ENV}"
+        );
+        return Ok(None);
+    }
+    let Some(exit_raw) = exit_value else {
+        anyhow::bail!(
+            "{WAL_V8_ADAPTIVE_HYSTERESIS_ENTER_INFLIGHT_ENV}={enter_inflight} requires {WAL_V8_ADAPTIVE_HYSTERESIS_EXIT_INFLIGHT_ENV}"
+        );
+    };
+    let exit_inflight =
+        parse_adaptive_min_inflight(WAL_V8_ADAPTIVE_HYSTERESIS_EXIT_INFLIGHT_ENV, Some(exit_raw))?;
+    ensure!(
+        exit_inflight < enter_inflight,
+        "{WAL_V8_ADAPTIVE_HYSTERESIS_EXIT_INFLIGHT_ENV}={exit_inflight} must be less than {WAL_V8_ADAPTIVE_HYSTERESIS_ENTER_INFLIGHT_ENV}={enter_inflight}"
+    );
+    Ok(Some(WalV8AdaptiveHysteresisConfig {
+        enter_inflight,
+        exit_inflight,
+    }))
+}
+
+fn adaptive_hysteresis_config_from_environment() -> Result<Option<WalV8AdaptiveHysteresisConfig>> {
+    #[cfg(test)]
+    if let Some(cfg) = TEST_WAL_V8_ADAPTIVE_HYSTERESIS_OVERRIDE.with(std::cell::Cell::get) {
+        return Ok(Some(cfg));
+    }
+    adaptive_hysteresis_config_from_values(
+        std::env::var_os(WAL_V8_ADAPTIVE_HYSTERESIS_ENTER_INFLIGHT_ENV).as_deref(),
+        std::env::var_os(WAL_V8_ADAPTIVE_HYSTERESIS_EXIT_INFLIGHT_ENV).as_deref(),
     )
 }
 
@@ -2703,6 +2802,9 @@ pub(crate) enum WalV8WorkerCoalesceMode {
         us: u64,
         min_inflight: usize,
     },
+    HysteresisFixedUs {
+        us: u64,
+    },
 }
 
 impl WalV8WorkerCoalesceMode {
@@ -2757,7 +2859,9 @@ impl WalV8WorkerCoalesceMode {
             #[cfg(feature = "bench")]
             Self::Fixed100Us => Duration::from_micros(100),
             Self::FixedUs(us) => Duration::from_micros(us),
-            Self::AdaptiveFixedUs { us, .. } => Duration::from_micros(us),
+            Self::AdaptiveFixedUs { us, .. } | Self::HysteresisFixedUs { us } => {
+                Duration::from_micros(us)
+            }
         }
     }
 
@@ -2792,6 +2896,7 @@ impl WalV8WorkerCoalesceMode {
             Self::Fixed100Us => "100us",
             Self::FixedUs(_) => "fixed_us",
             Self::AdaptiveFixedUs { .. } => "adaptive_fixed_us",
+            Self::HysteresisFixedUs { .. } => "hysteresis_fixed_us",
         }
     }
 }
@@ -3349,12 +3454,19 @@ fn resolve_durability_settings_from_values(
     let worker_coalesce_us = worker_coalesce_us_from_environment()?;
     let worker_coalesce_adaptive_min_inflight =
         worker_coalesce_adaptive_min_inflight_from_environment()?;
+    let adaptive_hysteresis = adaptive_hysteresis_config_from_environment()?;
     ensure!(
         worker_coalesce_adaptive_min_inflight == 0 || worker_coalesce_us.is_some(),
         "{WAL_V8_WORKER_COALESCE_ADAPTIVE_MIN_INFLIGHT_ENV}={worker_coalesce_adaptive_min_inflight} requires {WAL_V8_WORKER_COALESCE_US_ENV}"
     );
+    ensure!(
+        adaptive_hysteresis.is_none() || worker_coalesce_adaptive_min_inflight == 0,
+        "{WAL_V8_ADAPTIVE_HYSTERESIS_ENTER_INFLIGHT_ENV} cannot be combined with {WAL_V8_WORKER_COALESCE_ADAPTIVE_MIN_INFLIGHT_ENV}"
+    );
     let worker_coalesce_mode = if let Some(us) = worker_coalesce_us {
-        if worker_coalesce_adaptive_min_inflight > 0 {
+        if adaptive_hysteresis.is_some() {
+            WalV8WorkerCoalesceMode::HysteresisFixedUs { us }
+        } else if worker_coalesce_adaptive_min_inflight > 0 {
             WalV8WorkerCoalesceMode::AdaptiveFixedUs {
                 us,
                 min_inflight: worker_coalesce_adaptive_min_inflight,
@@ -14700,6 +14812,8 @@ struct WorkerDurabilityCounters {
     placement_batch_reject_inflight_below_min: AtomicU64,
     placement_batch_reject_ready_met: AtomicU64,
     placement_batch_reject_outer_blocked: AtomicU64,
+    adaptive_hysteresis_enter_high: AtomicU64,
+    adaptive_hysteresis_exit_high: AtomicU64,
     cpu_sink: cpu::Sink,
     deferred_placement_cpu_ns: AtomicU64,
     deferred_stamp_cpu_ns: AtomicU64,
@@ -14761,6 +14875,10 @@ struct WalV8WorkerDurabilityHandler {
     #[cfg(test)]
     test_adaptive_placement_hold_hits: Arc<AtomicU64>,
     #[cfg(test)]
+    test_adaptive_hysteresis_enter_high: Arc<AtomicU64>,
+    #[cfg(test)]
+    test_adaptive_hysteresis_exit_high: Arc<AtomicU64>,
+    #[cfg(test)]
     data_completion_deferred_count: usize,
     #[cfg(test)]
     shadow_local: Option<super::worker_durability::WorkerLocalDurabilityState>,
@@ -14781,6 +14899,8 @@ struct WalV8WorkerDurabilityHandler {
     placement_batch_min_tickets: usize,
     placement_batch_max_wait_us: u64,
     placement_batch_adaptive_min_inflight: usize,
+    adaptive_hysteresis: Option<WalV8AdaptiveHysteresisConfig>,
+    adaptive_hysteresis_high_load: bool,
     deferred_placement_hold_deadline: Option<(u64, Instant)>,
     #[cfg(feature = "bench")]
     deferred_placement_hold_started_at: Option<(u64, Instant)>,
@@ -14870,6 +14990,10 @@ impl WalV8WorkerDurabilityHandler {
             #[cfg(test)]
             test_adaptive_placement_hold_hits: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
+            test_adaptive_hysteresis_enter_high: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            test_adaptive_hysteresis_exit_high: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
             data_completion_deferred_count: 0,
             #[cfg(test)]
             shadow_local,
@@ -14885,6 +15009,8 @@ impl WalV8WorkerDurabilityHandler {
             placement_batch_min_tickets: 0,
             placement_batch_max_wait_us: 0,
             placement_batch_adaptive_min_inflight: 0,
+            adaptive_hysteresis: None,
+            adaptive_hysteresis_high_load: false,
             deferred_placement_hold_deadline: None,
             #[cfg(feature = "bench")]
             deferred_placement_hold_started_at: None,
@@ -14912,6 +15038,86 @@ impl WalV8WorkerDurabilityHandler {
     fn with_durability_counters(mut self, counters: Arc<WorkerDurabilityCounters>) -> Self {
         self.durability_counters = counters;
         self
+    }
+
+    #[inline]
+    fn current_lane_inflight(&self) -> u64 {
+        let admitted_ticket_end = self.state_machine.coordinator.admitted_ticket_end();
+        let durable_ticket_end = self.worker_local.as_ref().map_or_else(
+            || self.state_machine.coordinator.durable_ticket_end_atomic(),
+            super::worker_durability::WorkerLocalDurabilityState::durable_ticket_end,
+        );
+        admitted_ticket_end.saturating_sub(durable_ticket_end)
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn update_adaptive_hysteresis(
+        config: Option<WalV8AdaptiveHysteresisConfig>,
+        high_load: &mut bool,
+        state_machine: &mut WalV8DurabilityStateMachine,
+        lane_inflight: u64,
+        now: Option<Instant>,
+        #[cfg(test)] enter_high: &AtomicU64,
+        #[cfg(test)] exit_high: &AtomicU64,
+        #[cfg(feature = "bench")] counters: &WorkerDurabilityCounters,
+    ) -> bool {
+        let Some(cfg) = config else {
+            return false;
+        };
+        if !*high_load && lane_inflight >= cfg.enter_inflight as u64 {
+            *high_load = true;
+            #[cfg(test)]
+            enter_high.fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "bench")]
+            counters
+                .adaptive_hysteresis_enter_high
+                .fetch_add(1, Ordering::Relaxed);
+        } else if *high_load && lane_inflight <= cfg.exit_inflight as u64 {
+            *high_load = false;
+            #[cfg(test)]
+            exit_high.fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "bench")]
+            counters
+                .adaptive_hysteresis_exit_high
+                .fetch_add(1, Ordering::Relaxed);
+            if let Some(deadline) = state_machine.coalescing_deadline.as_mut() {
+                let clamp_to = now.unwrap_or_else(Instant::now);
+                *deadline = (*deadline).min(clamp_to);
+            }
+        }
+        *high_load
+    }
+
+    #[inline]
+    fn resolve_effective_worker_coalesce_mode(&mut self, now: Instant) -> WalV8WorkerCoalesceMode {
+        match self.worker_coalesce_mode {
+            WalV8WorkerCoalesceMode::HysteresisFixedUs { us } => {
+                let lane_inflight = self.current_lane_inflight();
+                let is_high = Self::update_adaptive_hysteresis(
+                    self.adaptive_hysteresis,
+                    &mut self.adaptive_hysteresis_high_load,
+                    &mut self.state_machine,
+                    lane_inflight,
+                    Some(now),
+                    #[cfg(test)]
+                    &self.test_adaptive_hysteresis_enter_high,
+                    #[cfg(test)]
+                    &self.test_adaptive_hysteresis_exit_high,
+                    #[cfg(feature = "bench")]
+                    &self.durability_counters,
+                );
+                if is_high {
+                    WalV8WorkerCoalesceMode::AdaptiveFixedUs {
+                        us,
+                        min_inflight: 0,
+                    }
+                } else {
+                    WalV8WorkerCoalesceMode::Short
+                }
+            }
+            other => other,
+        }
     }
 
     #[allow(dead_code)]
@@ -15592,6 +15798,22 @@ impl WalV8WorkerDurabilityHandler {
                     preceding_end,
                     prefix_digest,
                 )?;
+            }
+            if self.adaptive_hysteresis.is_some() {
+                let lane_inflight = self.current_lane_inflight();
+                Self::update_adaptive_hysteresis(
+                    self.adaptive_hysteresis,
+                    &mut self.adaptive_hysteresis_high_load,
+                    &mut self.state_machine,
+                    lane_inflight,
+                    None,
+                    #[cfg(test)]
+                    &self.test_adaptive_hysteresis_enter_high,
+                    #[cfg(test)]
+                    &self.test_adaptive_hysteresis_exit_high,
+                    #[cfg(feature = "bench")]
+                    &self.durability_counters,
+                );
             }
             #[cfg(test)]
             if let (Some(shadow), Some((new_durable_end, prefix_digest))) =
@@ -16287,6 +16509,7 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
             return Ok(map_durability_next_op(promoted));
         }
         let reserved_previous = self.state_machine.ring.latest_reserved_frontier();
+        let effective_worker_coalesce_mode = self.resolve_effective_worker_coalesce_mode(now);
         let coordinator = self.state_machine.coordinator.clone();
         let pending_frontier_offsets = &self.pending_frontier_offsets;
         let frames_ready = &self.frames_ready;
@@ -16324,7 +16547,7 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
             );
             let poll_res = self.state_machine.poll_schedule_worker_local(
                 now,
-                self.worker_coalesce_mode,
+                effective_worker_coalesce_mode,
                 self.last_sync_latency,
                 self.coalesce_policy,
                 self.current_inflight_data_sqes,
@@ -16392,7 +16615,7 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
             }
             poll_res
         } else {
-            let worker_coalesce_mode = self.worker_coalesce_mode;
+            let worker_coalesce_mode = effective_worker_coalesce_mode;
             let last_sync_latency = self.last_sync_latency;
             self.state_machine.poll_schedule_with_diagnostics(
                 now,
@@ -16455,7 +16678,7 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
             let mut reserved_cycle_info: Option<(u64, u64, u64)> = None;
             let poll_res = self.state_machine.poll_schedule_worker_local(
                 now,
-                self.worker_coalesce_mode,
+                effective_worker_coalesce_mode,
                 self.last_sync_latency,
                 self.coalesce_policy,
                 0,
@@ -16511,7 +16734,7 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
             }
             poll_res
         } else {
-            let worker_coalesce_mode = self.worker_coalesce_mode;
+            let worker_coalesce_mode = effective_worker_coalesce_mode;
             let last_sync_latency = self.last_sync_latency;
             self.state_machine.poll_schedule_with_diagnostics(
                 now,
@@ -16933,7 +17156,27 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
         {
             let head_ticket = queue.next_place_ticket();
             let contiguous = queue.contiguous_ready_count(self.placement_batch_min_tickets);
-            let hold_eligible = if self.placement_batch_adaptive_min_inflight > 0 {
+            let hold_eligible = if self.adaptive_hysteresis.is_some() {
+                let admitted_ticket_end = self.state_machine.coordinator.admitted_ticket_end();
+                let durable_ticket_end = self.worker_local.as_ref().map_or_else(
+                    || self.state_machine.coordinator.durable_ticket_end_atomic(),
+                    super::worker_durability::WorkerLocalDurabilityState::durable_ticket_end,
+                );
+                let lane_inflight = admitted_ticket_end.saturating_sub(durable_ticket_end);
+                Self::update_adaptive_hysteresis(
+                    self.adaptive_hysteresis,
+                    &mut self.adaptive_hysteresis_high_load,
+                    &mut self.state_machine,
+                    lane_inflight,
+                    Some(now),
+                    #[cfg(test)]
+                    &self.test_adaptive_hysteresis_enter_high,
+                    #[cfg(test)]
+                    &self.test_adaptive_hysteresis_exit_high,
+                    #[cfg(feature = "bench")]
+                    &self.durability_counters,
+                )
+            } else if self.placement_batch_adaptive_min_inflight > 0 {
                 let admitted_ticket_end = self.state_machine.coordinator.admitted_ticket_end();
                 let durable_ticket_end = self.worker_local.as_ref().map_or_else(
                     || self.state_machine.coordinator.durable_ticket_end_atomic(),
@@ -16951,7 +17194,9 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                 };
                 if now < hold_deadline {
                     #[cfg(test)]
-                    if self.placement_batch_adaptive_min_inflight > 0 {
+                    if self.placement_batch_adaptive_min_inflight > 0
+                        || self.adaptive_hysteresis.is_some()
+                    {
                         self.test_adaptive_placement_hold_hits
                             .fetch_add(1, Ordering::Relaxed);
                     }
@@ -18163,6 +18408,10 @@ struct PreparedParallelLaneParts {
     test_adaptive_placement_hold_hits: Arc<AtomicU64>,
     #[cfg(test)]
     test_adaptive_worker_coalesce_hits: Arc<AtomicU64>,
+    #[cfg(test)]
+    test_adaptive_hysteresis_enter_high: Arc<AtomicU64>,
+    #[cfg(test)]
+    test_adaptive_hysteresis_exit_high: Arc<AtomicU64>,
     #[cfg(all(feature = "bench", test))]
     worker_sync_fdatasync_fail_once: Arc<AtomicBool>,
     #[cfg(all(feature = "bench", test))]
@@ -18247,6 +18496,10 @@ pub(crate) struct WalV8PendingSharedParallelWriter {
     test_adaptive_placement_hold_hits: Arc<AtomicU64>,
     #[cfg(test)]
     test_adaptive_worker_coalesce_hits: Arc<AtomicU64>,
+    #[cfg(test)]
+    test_adaptive_hysteresis_enter_high: Arc<AtomicU64>,
+    #[cfg(test)]
+    test_adaptive_hysteresis_exit_high: Arc<AtomicU64>,
     #[cfg(all(feature = "bench", test))]
     worker_sync_fdatasync_fail_once: Arc<AtomicBool>,
     #[cfg(all(feature = "bench", test))]
@@ -18304,6 +18557,10 @@ impl WalV8PendingSharedParallelWriter {
             test_adaptive_placement_hold_hits: self.test_adaptive_placement_hold_hits,
             #[cfg(test)]
             test_adaptive_worker_coalesce_hits: self.test_adaptive_worker_coalesce_hits,
+            #[cfg(test)]
+            test_adaptive_hysteresis_enter_high: self.test_adaptive_hysteresis_enter_high,
+            #[cfg(test)]
+            test_adaptive_hysteresis_exit_high: self.test_adaptive_hysteresis_exit_high,
             #[cfg(all(feature = "bench", test))]
             worker_sync_fdatasync_fail_once: self.worker_sync_fdatasync_fail_once,
             #[cfg(all(feature = "bench", test))]
@@ -18862,6 +19119,10 @@ impl WalV8LeaderWriter {
             test_adaptive_placement_hold_hits: prepared.test_adaptive_placement_hold_hits,
             #[cfg(test)]
             test_adaptive_worker_coalesce_hits: prepared.test_adaptive_worker_coalesce_hits,
+            #[cfg(test)]
+            test_adaptive_hysteresis_enter_high: prepared.test_adaptive_hysteresis_enter_high,
+            #[cfg(test)]
+            test_adaptive_hysteresis_exit_high: prepared.test_adaptive_hysteresis_exit_high,
             #[cfg(all(feature = "bench", test))]
             worker_sync_fdatasync_fail_once: prepared.worker_sync_fdatasync_fail_once,
             #[cfg(all(feature = "bench", test))]
@@ -18989,6 +19250,10 @@ impl WalV8LeaderWriter {
             test_adaptive_placement_hold_hits: prepared.test_adaptive_placement_hold_hits,
             #[cfg(test)]
             test_adaptive_worker_coalesce_hits: prepared.test_adaptive_worker_coalesce_hits,
+            #[cfg(test)]
+            test_adaptive_hysteresis_enter_high: prepared.test_adaptive_hysteresis_enter_high,
+            #[cfg(test)]
+            test_adaptive_hysteresis_exit_high: prepared.test_adaptive_hysteresis_exit_high,
             #[cfg(all(feature = "bench", test))]
             worker_sync_fdatasync_fail_once: prepared.worker_sync_fdatasync_fail_once,
             #[cfg(all(feature = "bench", test))]
@@ -19362,6 +19627,10 @@ impl WalV8LeaderWriter {
         let test_adaptive_placement_hold_hits = Arc::new(AtomicU64::new(0));
         #[cfg(test)]
         let test_adaptive_worker_coalesce_hits = Arc::new(AtomicU64::new(0));
+        #[cfg(test)]
+        let test_adaptive_hysteresis_enter_high = Arc::new(AtomicU64::new(0));
+        #[cfg(test)]
+        let test_adaptive_hysteresis_exit_high = Arc::new(AtomicU64::new(0));
         #[cfg(all(feature = "bench", test))]
         let worker_sync_fdatasync_fail_once = Arc::new(AtomicBool::new(false));
         #[cfg(all(feature = "bench", test))]
@@ -19446,6 +19715,21 @@ impl WalV8LeaderWriter {
                     placement_batch_max_wait_us,
                     placement_batch_adaptive_min_inflight,
                 ) = placement_batch_config_from_environment()?;
+                let adaptive_hysteresis = adaptive_hysteresis_config_from_environment()?;
+                if adaptive_hysteresis.is_some() {
+                    ensure!(
+                        placement_batch_adaptive_min_inflight == 0,
+                        "{WAL_V8_ADAPTIVE_HYSTERESIS_ENTER_INFLIGHT_ENV} cannot be combined with {WAL_V8_PLACEMENT_BATCH_ADAPTIVE_MIN_INFLIGHT_ENV}"
+                    );
+                    ensure!(
+                        placement_batch_min_tickets > 1
+                            || matches!(
+                                worker_coalesce_mode,
+                                WalV8WorkerCoalesceMode::HysteresisFixedUs { .. }
+                            ),
+                        "{WAL_V8_ADAPTIVE_HYSTERESIS_ENTER_INFLIGHT_ENV} requires placement batching or {WAL_V8_WORKER_COALESCE_US_ENV}"
+                    );
+                }
                 #[cfg(feature = "bench")]
                 let sync_fdatasync_file =
                     if requested.worker_fsync_mode == WalV8WorkerFsyncMode::SyncFdatasync {
@@ -19478,6 +19762,12 @@ impl WalV8LeaderWriter {
                 #[cfg(test)]
                 let test_adaptive_worker_coalesce_hits_for_handler =
                     Arc::clone(&test_adaptive_worker_coalesce_hits);
+                #[cfg(test)]
+                let test_adaptive_hysteresis_enter_high_for_handler =
+                    Arc::clone(&test_adaptive_hysteresis_enter_high);
+                #[cfg(test)]
+                let test_adaptive_hysteresis_exit_high_for_handler =
+                    Arc::clone(&test_adaptive_hysteresis_exit_high);
                 #[cfg(all(feature = "bench", test))]
                 let sync_fdatasync_fail_once_for_handler =
                     Arc::clone(&worker_sync_fdatasync_fail_once);
@@ -19537,6 +19827,10 @@ impl WalV8LeaderWriter {
                                 test_adaptive_placement_hold_hits_for_handler;
                             handler.state_machine.test_adaptive_worker_coalesce_hits =
                                 test_adaptive_worker_coalesce_hits_for_handler;
+                            handler.test_adaptive_hysteresis_enter_high =
+                                test_adaptive_hysteresis_enter_high_for_handler;
+                            handler.test_adaptive_hysteresis_exit_high =
+                                test_adaptive_hysteresis_exit_high_for_handler;
                         }
                         handler.link_frontier_sync = link_frontier_sync;
                         handler.data_buffer_pool = Some(buffer_pool);
@@ -19550,6 +19844,7 @@ impl WalV8LeaderWriter {
                         handler.placement_batch_max_wait_us = placement_batch_max_wait_us;
                         handler.placement_batch_adaptive_min_inflight =
                             placement_batch_adaptive_min_inflight;
+                        handler.adaptive_hysteresis = adaptive_hysteresis;
                         if let Some(incoming) = deferred_incoming_for_handler {
                             handler.enable_deferred_placement(
                                 incoming,
@@ -19614,6 +19909,10 @@ impl WalV8LeaderWriter {
             test_adaptive_placement_hold_hits,
             #[cfg(test)]
             test_adaptive_worker_coalesce_hits,
+            #[cfg(test)]
+            test_adaptive_hysteresis_enter_high,
+            #[cfg(test)]
+            test_adaptive_hysteresis_exit_high,
             #[cfg(all(feature = "bench", test))]
             worker_sync_fdatasync_fail_once,
             #[cfg(all(feature = "bench", test))]
@@ -54314,6 +54613,519 @@ mod tests {
                 .load(Ordering::Relaxed),
             0
         );
+        drop(guards);
+        Ok(())
+    }
+
+    #[test]
+    fn adaptive_hysteresis_config_from_values_validates_bounds_and_ordering() -> Result<()> {
+        assert_eq!(adaptive_hysteresis_config_from_values(None, None)?, None);
+        assert_eq!(
+            adaptive_hysteresis_config_from_values(Some(OsStr::new("0")), None)?,
+            None
+        );
+        assert_eq!(
+            adaptive_hysteresis_config_from_values(Some(OsStr::new("0")), Some(OsStr::new("0")))?,
+            None
+        );
+        assert_eq!(
+            adaptive_hysteresis_config_from_values(Some(OsStr::new("16")), Some(OsStr::new("4")))?,
+            Some(WalV8AdaptiveHysteresisConfig {
+                enter_inflight: 16,
+                exit_inflight: 4,
+            })
+        );
+        assert_eq!(
+            adaptive_hysteresis_config_from_values(Some(OsStr::new("16")), Some(OsStr::new("0")))?,
+            Some(WalV8AdaptiveHysteresisConfig {
+                enter_inflight: 16,
+                exit_inflight: 0,
+            })
+        );
+        assert!(
+            adaptive_hysteresis_config_from_values(Some(OsStr::new("0")), Some(OsStr::new("4")))
+                .is_err()
+        );
+        assert!(adaptive_hysteresis_config_from_values(Some(OsStr::new("16")), None).is_err());
+        assert!(
+            adaptive_hysteresis_config_from_values(Some(OsStr::new("16")), Some(OsStr::new("16")))
+                .is_err()
+        );
+        assert!(
+            adaptive_hysteresis_config_from_values(Some(OsStr::new("16")), Some(OsStr::new("17")))
+                .is_err()
+        );
+        assert!(
+            adaptive_hysteresis_config_from_values(Some(OsStr::new("1025")), Some(OsStr::new("4")))
+                .is_err()
+        );
+        assert!(
+            adaptive_hysteresis_config_from_values(Some(OsStr::new("bad")), Some(OsStr::new("4")))
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn adaptive_hysteresis_rejects_conflicting_single_threshold_or_missing_h4_base() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("hysteresis-conflict.wal");
+        let installed = install_empty(&path, header())?;
+
+        let err_single_coalesce = with_test_wal_v8_adaptive_hysteresis_h4_overrides(
+            Some((6, 100, 0)),
+            Some(WalV8CoalesceTargetPolicy::PointOnly(20)),
+            Some(200),
+            Some(8),
+            Some(WalV8AdaptiveHysteresisConfig {
+                enter_inflight: 16,
+                exit_inflight: 4,
+            }),
+            WalV8RequestedConfig::from_environment,
+        );
+        assert!(
+            err_single_coalesce.is_err(),
+            "hysteresis must reject single-threshold worker coalesce"
+        );
+
+        let err_single_placement = with_test_wal_v8_adaptive_hysteresis_h4_overrides(
+            Some((6, 100, 8)),
+            None,
+            None,
+            None,
+            Some(WalV8AdaptiveHysteresisConfig {
+                enter_inflight: 16,
+                exit_inflight: 4,
+            }),
+            || {
+                let requested = WalV8RequestedConfig::from_environment()?;
+                let write_file = OpenOptions::new().read(true).write(true).open(&path)?;
+                let sync_file = OpenOptions::new().read(true).write(true).open(&path)?;
+                let worker = OpenOptions::new().read(true).write(true).open(&path)?;
+                let writer =
+                    WalV8LeaderWriter::new(write_file, sync_file, &installed, 16 * 1024 * 1024)?;
+                writer.prepare_shared_worker_lane(worker, requested)
+            },
+        );
+        assert!(
+            err_single_placement.is_err(),
+            "hysteresis must reject single-threshold placement adaptive min inflight"
+        );
+
+        let err_missing_base = with_test_wal_v8_adaptive_hysteresis_h4_overrides(
+            Some((0, 0, 0)),
+            None,
+            None,
+            None,
+            Some(WalV8AdaptiveHysteresisConfig {
+                enter_inflight: 16,
+                exit_inflight: 4,
+            }),
+            || {
+                let requested = WalV8RequestedConfig::from_environment()?;
+                let write_file = OpenOptions::new().read(true).write(true).open(&path)?;
+                let sync_file = OpenOptions::new().read(true).write(true).open(&path)?;
+                let worker = OpenOptions::new().read(true).write(true).open(&path)?;
+                let writer =
+                    WalV8LeaderWriter::new(write_file, sync_file, &installed, 16 * 1024 * 1024)?;
+                writer.prepare_shared_worker_lane(worker, requested)
+            },
+        );
+        assert!(
+            err_missing_base.is_err(),
+            "hysteresis must require placement batching or worker_coalesce_us"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn adaptive_hysteresis_placement_hold_transitions_and_preserves_deadline_across_busy()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("hysteresis-placement-hold.wal");
+        let mut packed_header = header();
+        packed_header.flags = super::super::codec::WAL_V8_HEADER_FLAG_PACKED_DATA;
+        let installed = install_empty(&path, packed_header)?;
+        let max_file_size = 16 * 1024 * 1024;
+        let coordinator = WalV8ParallelCoordinator::new(
+            packed_header,
+            WalV8ParallelConfig {
+                next_ticket: 0,
+                next_data_offset: installed.image_len,
+                last_commit_ts: 0,
+                last_recorded_at: None,
+                durable_prefix_digest: installed.frontier.prefix_digest,
+                max_inflight_tickets: 16,
+                max_inflight_bytes: max_file_size,
+                max_file_size,
+                progress_mode: WalV8ProgressMode::Cursor,
+            },
+        )?;
+        coordinator.set_worker_local_execution_mode()?;
+        let incoming = Arc::new(crossbeam_queue::SegQueue::new());
+        let mut handler = WalV8WorkerDurabilityHandler::new(WalV8WorkerDurabilityConfig {
+            coordinator: coordinator.clone(),
+            pending_frontier_offsets: Arc::new(crossbeam_queue::SegQueue::new()),
+            frames_ready: Arc::new(Condvar::new()),
+            extent_preallocator: None,
+            #[cfg(feature = "bench")]
+            extent_preparation: None,
+            progress: Arc::new(crate::wal::parallel_worker::WalSyncProgress::default()),
+            ticket_resources: Arc::new(Mutex::new(BTreeMap::new())),
+            frontier: Arc::new(Mutex::new(WalV8ParallelFrontier {
+                frontier: installed.frontier,
+                offset: installed.frontier_offset,
+                digest: installed.frontier_digest,
+                last_sync_latency: None,
+            })),
+            has_reservation_owner: false,
+            physical_header_digest: installed.header_digest,
+            initial_prefix_digest: coordinator.initial_prefix_digest(),
+            max_file_size,
+            coalesce_policy: WalV8CoalesceTargetPolicy::Disabled,
+            worker_coalesce_mode: WalV8WorkerCoalesceMode::Short,
+            worker_coordinator_retry_us: 5,
+            #[cfg(feature = "bench")]
+            worker_critical_path: None,
+            #[cfg(test)]
+            after_publish_before_frontier_update_hook: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            on_data_completion_deferred_hook: Arc::new(Mutex::new(None)),
+        });
+        handler.set_worker_durability_state_mode(WalV8WorkerDurabilityStateMode::WorkerLocal);
+        handler.enable_deferred_placement(Arc::clone(&incoming), 0, 16, true);
+        handler.placement_batch_min_tickets = 5;
+        handler.placement_batch_max_wait_us = 100;
+        handler.adaptive_hysteresis = Some(WalV8AdaptiveHysteresisConfig {
+            enter_inflight: 4,
+            exit_inflight: 2,
+        });
+
+        let mut guards = Vec::new();
+        let admit = |ticket: u64, guards: &mut Vec<_>| -> Result<()> {
+            let b = batch((ticket + 1) * 10);
+            let p = PreparedWalV8Batch::preflight(&b, LIVE_WAL_V5_LIMITS, |_| Ok(()))?;
+            let (_admitted, guard) = coordinator.admit_deferred_with_credit(
+                WalV8AdmissionPlan {
+                    commit_ts: b.commit_ts,
+                    recorded_at: b.recorded_at,
+                    write_class: WalV8WriteClass::Point,
+                    logical_batch_bytes: p.logical_batch_bytes(),
+                    #[cfg(feature = "bench")]
+                    operation_count: 1,
+                    fragment_count: p.fragment_count(),
+                    frame_buffer_bytes: p.frame_buffer_bytes(),
+                    holds_preparation_bytes: false,
+                },
+                None,
+            )?;
+            guards.push(guard);
+            Ok(())
+        };
+        let push = |ticket: u64| -> Result<()> {
+            let entry_bytes = vec![0x42_u8; 1024];
+            let entry_crc = crc32fast::hash(&entry_bytes);
+            let hdr = super::super::codec::WalV8LogicalBatchHeader {
+                segment_ticket: ticket,
+                commit_ts: (ticket + 1) * 10,
+                recorded_at_secs: 10,
+                recorded_at_nanos: 0,
+                entry_count: 1,
+            }
+            .encode_with_data_crc(entry_bytes.len(), entry_crc, LIVE_WAL_V5_LIMITS)?;
+            let mut logical_record = Vec::with_capacity(hdr.len() + entry_bytes.len());
+            logical_record.extend_from_slice(&hdr);
+            logical_record.extend_from_slice(&entry_bytes);
+            incoming.push(super::super::placement::DeferredDataTicket {
+                ticket,
+                payload: super::super::placement::DeferredTicketPayload::CompactPackable {
+                    logical_record,
+                    write_class: WalV8WriteClass::Point,
+                    frame_ready_at: None,
+                },
+            });
+            Ok(())
+        };
+
+        // 0) Admit and place t0, t1 while inflight=2 (< enter=4) -> stays Low, places immediately.
+        let t0_now = Instant::now();
+        admit(0, &mut guards)?;
+        admit(1, &mut guards)?;
+        push(0)?;
+        push(1)?;
+        let (low_groups, _) = handler.poll_deferred_data_groups(8, t0_now)?;
+        assert!(!low_groups.is_empty());
+        assert_eq!(coordinator.placed_ticket_end(), 2);
+        assert!(!handler.adaptive_hysteresis_high_load);
+        assert_eq!(
+            handler
+                .test_adaptive_hysteresis_enter_high
+                .load(Ordering::Relaxed),
+            0
+        );
+
+        // 1) Admit t2, t3 -> inflight=4 (>= enter=4) -> enters High and starts hold on t2 with d0.
+        let now = t0_now + Duration::from_micros(10);
+        let d0 = now + Duration::from_micros(100);
+        admit(2, &mut guards)?;
+        admit(3, &mut guards)?;
+        push(2)?;
+        let (groups, has_more) = handler.poll_deferred_data_groups(8, now)?;
+        assert!(groups.is_empty());
+        assert!(!has_more);
+        assert!(handler.adaptive_hysteresis_high_load);
+        assert_eq!(handler.deferred_placement_hold_deadline, Some((2, d0)));
+        assert_eq!(
+            handler
+                .test_adaptive_hysteresis_enter_high
+                .load(Ordering::Relaxed),
+            1
+        );
+
+        // 2) Retire already-placed t0 so durable=1 <= placed=2, inflight=3 in (exit=2, enter=4).
+        //    Hysteresis must stay High and keep holding t2 under d0.
+        handler
+            .worker_local
+            .as_mut()
+            .expect("worker-local durability state")
+            .set_durable_ticket_end_for_test(1);
+        let (mid_groups, mid_more) =
+            handler.poll_deferred_data_groups(8, now + Duration::from_micros(40))?;
+        assert!(mid_groups.is_empty());
+        assert!(!mid_more);
+        assert!(handler.adaptive_hysteresis_high_load);
+        assert_eq!(handler.deferred_placement_hold_deadline, Some((2, d0)));
+        assert_eq!(
+            handler
+                .test_adaptive_hysteresis_exit_high
+                .load(Ordering::Relaxed),
+            0
+        );
+
+        // 3) Retire already-placed t1 so durable=2 <= placed=2, inflight=2 (<= exit=2) while
+        //    allocator is busy. Must exit High, keep d0 anchored on t2.
+        handler
+            .worker_local
+            .as_mut()
+            .expect("worker-local durability state")
+            .set_durable_ticket_end_for_test(2);
+        let alloc_guard = coordinator.lock_allocator_for_test();
+        let (exit_groups, exit_more) =
+            handler.poll_deferred_data_groups(8, now + Duration::from_micros(60))?;
+        assert!(exit_groups.is_empty());
+        assert!(!exit_more);
+        assert!(!handler.adaptive_hysteresis_high_load);
+        assert_eq!(handler.deferred_placement_hold_deadline, Some((2, d0)));
+        assert_eq!(
+            handler
+                .test_adaptive_hysteresis_exit_high
+                .load(Ordering::Relaxed),
+            1
+        );
+        drop(alloc_guard);
+
+        // 4) Re-enter High by admitting t4, t5 (inflight=4 >= enter=4) at now + 70us. Must reuse
+        //    original d0 rather than starting a new 100us hold window.
+        admit(4, &mut guards)?;
+        admit(5, &mut guards)?;
+        let (reenter_groups, reenter_more) =
+            handler.poll_deferred_data_groups(8, now + Duration::from_micros(70))?;
+        assert!(reenter_groups.is_empty());
+        assert!(!reenter_more);
+        assert!(handler.adaptive_hysteresis_high_load);
+        assert_eq!(handler.deferred_placement_hold_deadline, Some((2, d0)));
+        assert_eq!(
+            handler
+                .test_adaptive_hysteresis_enter_high
+                .load(Ordering::Relaxed),
+            2
+        );
+
+        // 5) At d0, hold expires and places t2.
+        let (expired_groups, _) = handler.poll_deferred_data_groups(8, d0)?;
+        assert!(!expired_groups.is_empty());
+        assert_eq!(coordinator.placed_ticket_end(), 3);
+
+        #[cfg(feature = "bench")]
+        {
+            let c = &handler.durability_counters;
+            let starts = c.placement_batch_hold_starts.load(Ordering::Relaxed);
+            let releases = c
+                .placement_batch_release_threshold_met
+                .load(Ordering::Relaxed)
+                + c.placement_batch_release_deadline_expired
+                    .load(Ordering::Relaxed)
+                + c.placement_batch_release_inflight_dropped
+                    .load(Ordering::Relaxed)
+                + c.placement_batch_release_outer_blocked
+                    .load(Ordering::Relaxed);
+            assert_eq!(starts, releases, "hold_starts must equal sum(releases)");
+            assert_eq!(c.adaptive_hysteresis_enter_high.load(Ordering::Relaxed), 2);
+            assert_eq!(c.adaptive_hysteresis_exit_high.load(Ordering::Relaxed), 1);
+        }
+
+        drop(guards);
+        Ok(())
+    }
+
+    #[test]
+    fn adaptive_hysteresis_worker_coalesce_switches_between_short_and_fixed_us_and_clamps_on_exit()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("hysteresis-coalesce.wal");
+        let installed = install_empty(&path, header())?;
+        let max_file_size = 16 * 1024 * 1024;
+        let coordinator = WalV8ParallelCoordinator::new(
+            header(),
+            WalV8ParallelConfig {
+                next_ticket: 0,
+                next_data_offset: installed.image_len,
+                last_commit_ts: 0,
+                last_recorded_at: None,
+                durable_prefix_digest: installed.frontier.prefix_digest,
+                max_inflight_tickets: 16,
+                max_inflight_bytes: max_file_size,
+                max_file_size,
+                progress_mode: WalV8ProgressMode::Cursor,
+            },
+        )?;
+        coordinator.set_worker_local_execution_mode()?;
+        let mut handler = WalV8WorkerDurabilityHandler::new(WalV8WorkerDurabilityConfig {
+            coordinator: coordinator.clone(),
+            pending_frontier_offsets: Arc::new(crossbeam_queue::SegQueue::new()),
+            frames_ready: Arc::new(Condvar::new()),
+            extent_preallocator: None,
+            #[cfg(feature = "bench")]
+            extent_preparation: None,
+            progress: Arc::new(crate::wal::parallel_worker::WalSyncProgress::default()),
+            ticket_resources: Arc::new(Mutex::new(BTreeMap::new())),
+            frontier: Arc::new(Mutex::new(WalV8ParallelFrontier {
+                frontier: installed.frontier,
+                offset: installed.frontier_offset,
+                digest: installed.frontier_digest,
+                last_sync_latency: None,
+            })),
+            has_reservation_owner: false,
+            physical_header_digest: installed.header_digest,
+            initial_prefix_digest: coordinator.initial_prefix_digest(),
+            max_file_size,
+            coalesce_policy: WalV8CoalesceTargetPolicy::Disabled,
+            worker_coalesce_mode: WalV8WorkerCoalesceMode::HysteresisFixedUs { us: 200 },
+            worker_coordinator_retry_us: 5,
+            #[cfg(feature = "bench")]
+            worker_critical_path: None,
+            #[cfg(test)]
+            after_publish_before_frontier_update_hook: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            on_data_completion_deferred_hook: Arc::new(Mutex::new(None)),
+        });
+        handler.set_worker_durability_state_mode(WalV8WorkerDurabilityStateMode::WorkerLocal);
+        handler.adaptive_hysteresis = Some(WalV8AdaptiveHysteresisConfig {
+            enter_inflight: 6,
+            exit_inflight: 2,
+        });
+
+        let mut guards = Vec::new();
+        for ticket in 0..4_u64 {
+            let b = batch((ticket + 1) * 10);
+            let p = PreparedWalV8Batch::preflight(&b, LIVE_WAL_V5_LIMITS, |_| Ok(()))?;
+            let (_admitted, guard) = coordinator.admit_deferred_with_credit(
+                WalV8AdmissionPlan {
+                    commit_ts: b.commit_ts,
+                    recorded_at: b.recorded_at,
+                    write_class: WalV8WriteClass::Point,
+                    logical_batch_bytes: p.logical_batch_bytes(),
+                    #[cfg(feature = "bench")]
+                    operation_count: 1,
+                    fragment_count: p.fragment_count(),
+                    frame_buffer_bytes: p.frame_buffer_bytes(),
+                    holds_preparation_bytes: false,
+                },
+                None,
+            )?;
+            guards.push(guard);
+        }
+
+        let now = Instant::now();
+        // Low (inflight=4 < enter=6) -> Short.
+        assert_eq!(
+            handler.resolve_effective_worker_coalesce_mode(now),
+            WalV8WorkerCoalesceMode::Short
+        );
+        assert!(!handler.adaptive_hysteresis_high_load);
+
+        // Enter High (inflight=6 >= enter=6) -> AdaptiveFixedUs { us: 200, min_inflight: 0 }.
+        for ticket in 4..6_u64 {
+            let b = batch((ticket + 1) * 10);
+            let p = PreparedWalV8Batch::preflight(&b, LIVE_WAL_V5_LIMITS, |_| Ok(()))?;
+            let (_admitted, guard) = coordinator.admit_deferred_with_credit(
+                WalV8AdmissionPlan {
+                    commit_ts: b.commit_ts,
+                    recorded_at: b.recorded_at,
+                    write_class: WalV8WriteClass::Point,
+                    logical_batch_bytes: p.logical_batch_bytes(),
+                    #[cfg(feature = "bench")]
+                    operation_count: 1,
+                    fragment_count: p.fragment_count(),
+                    frame_buffer_bytes: p.frame_buffer_bytes(),
+                    holds_preparation_bytes: false,
+                },
+                None,
+            )?;
+            guards.push(guard);
+        }
+        assert_eq!(
+            handler.resolve_effective_worker_coalesce_mode(now),
+            WalV8WorkerCoalesceMode::AdaptiveFixedUs {
+                us: 200,
+                min_inflight: 0,
+            }
+        );
+        assert!(handler.adaptive_hysteresis_high_load);
+
+        // Mid-band (durable=2, inflight=4 in (exit=2, enter=6)) -> stays High (200us).
+        handler
+            .worker_local
+            .as_mut()
+            .expect("worker-local durability state")
+            .set_durable_ticket_end_for_test(2);
+        assert_eq!(
+            handler.resolve_effective_worker_coalesce_mode(now),
+            WalV8WorkerCoalesceMode::AdaptiveFixedUs {
+                us: 200,
+                min_inflight: 0,
+            }
+        );
+        assert!(handler.adaptive_hysteresis_high_load);
+
+        // Simulate an active 200us coalescing deadline, then drop inflight=2 (<= exit=2).
+        // Must exit High, clamp coalescing_deadline to `exit_now`, and select Short.
+        let exit_now = now + Duration::from_micros(30);
+        handler.state_machine.coalescing_deadline = Some(now + Duration::from_micros(200));
+        handler
+            .worker_local
+            .as_mut()
+            .expect("worker-local durability state")
+            .set_durable_ticket_end_for_test(4);
+        assert_eq!(
+            handler.resolve_effective_worker_coalesce_mode(exit_now),
+            WalV8WorkerCoalesceMode::Short
+        );
+        assert!(!handler.adaptive_hysteresis_high_load);
+        assert_eq!(handler.state_machine.coalescing_deadline, Some(exit_now));
+        assert_eq!(
+            handler
+                .test_adaptive_hysteresis_enter_high
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            handler
+                .test_adaptive_hysteresis_exit_high
+                .load(Ordering::Relaxed),
+            1
+        );
+
         drop(guards);
         Ok(())
     }
