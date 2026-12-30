@@ -7560,6 +7560,15 @@ impl MemTable {
         self.wal.as_ref().and_then(Wal::benchmark_io_diagnostics)
     }
 
+    #[cfg(feature = "bench")]
+    pub(crate) fn benchmark_wal_placement_gate_diagnostics(
+        &self,
+    ) -> Option<crate::wal::WalV8PlacementGateDiagnostics> {
+        self.wal
+            .as_ref()
+            .and_then(Wal::benchmark_placement_gate_diagnostics)
+    }
+
     #[cfg(test)]
     pub(crate) fn set_v8_point_buffer_preallocation_for_test(&self, enabled: bool) -> Result<()> {
         self.wal
