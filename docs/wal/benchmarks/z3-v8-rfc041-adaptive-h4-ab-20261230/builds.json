@@ -1,0 +1,10 @@
+{
+  "release": {
+    "path": "/home/tester/bench-work/bins/write-perf-release-316ffbb7-5f9a260b",
+    "sha": "316ffbb70703e9d488b302640cdfc8bcf90a48bd",
+    "source_patch_sha256": "5f9a260bc6ed08ef772e82e3abb42b0e9f9f00c01eb26faf9ce4a46c0fd75f7a",
+    "features": "no-default-features",
+    "sha256": "b4cc42a54680e7375643796910f293d1e072f165e93ffbb4eca771a9b33e4af3",
+    "rustc": "rustc 1.102.0-nightly (75a3786af 2026-11-30)"
+  }
+}
