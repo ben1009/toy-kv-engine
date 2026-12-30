@@ -3107,13 +3107,27 @@ impl PitrBackgroundArchiveWorker {
         let mut handle_guard = self.handle.lock();
         if handle_guard.is_none() {
             let shared = Arc::clone(&self.shared);
-            #[cfg(test)]
             let injected_spawn_failure = {
                 let mut state = lock.lock();
-                std::mem::take(&mut state.fail_next_spawn)
+                if state.stop {
+                    if inserted
+                        && let Some(pos) =
+                            state.queue.iter().position(|q| q.segment_id == item_seg_id)
+                    {
+                        state.queue.remove(pos);
+                    }
+                    cvar.notify_all();
+                    anyhow::bail!("PITR background archive worker is shutting down");
+                }
+                #[cfg(test)]
+                {
+                    std::mem::take(&mut state.fail_next_spawn)
+                }
+                #[cfg(not(test))]
+                {
+                    false
+                }
             };
-            #[cfg(not(test))]
-            let injected_spawn_failure = false;
             let spawn_result = if injected_spawn_failure {
                 Err(std::io::Error::other(
                     "injected v8 PITR archive worker spawn failure",
@@ -3175,13 +3189,26 @@ impl PitrBackgroundArchiveWorker {
         let mut handle_guard = self.handle.lock();
         if handle_guard.is_none() {
             let shared = Arc::clone(&self.shared);
-            #[cfg(test)]
             let injected_spawn_failure = {
                 let mut state = lock.lock();
-                std::mem::take(&mut state.fail_next_spawn)
+                if state.stop {
+                    if !inserted_ids.is_empty() {
+                        state
+                            .queue
+                            .retain(|q| !inserted_ids.contains(&q.segment_id));
+                    }
+                    cvar.notify_all();
+                    anyhow::bail!("PITR background archive worker is shutting down");
+                }
+                #[cfg(test)]
+                {
+                    std::mem::take(&mut state.fail_next_spawn)
+                }
+                #[cfg(not(test))]
+                {
+                    false
+                }
             };
-            #[cfg(not(test))]
-            let injected_spawn_failure = false;
             let spawn_result = if injected_spawn_failure {
                 Err(std::io::Error::other(
                     "injected v8 PITR archive worker spawn failure",
@@ -3216,7 +3243,8 @@ impl PitrBackgroundArchiveWorker {
             state.stop = true;
             cvar.notify_all();
         }
-        if let Some(handle) = self.handle.lock().take() {
+        let handle = self.handle.lock().take();
+        if let Some(handle) = handle {
             let _ = handle.join();
         }
     }
