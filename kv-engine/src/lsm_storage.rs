@@ -67615,4 +67615,963 @@ mod tests {
 
         Ok(())
     }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn multi_lane_v8_sustained_writes_rotation_flush_compaction_archive_and_restore()
+    -> anyhow::Result<()> {
+        use crate::compact::{CompactionOptions, LeveledCompactionOptions};
+        use std::sync::atomic::Ordering;
+
+        fn is_retryable_pitr_write_error(error: &anyhow::Error) -> bool {
+            error.chain().any(|cause| {
+                let msg = cause.to_string();
+                msg.contains("commit admission is stopped at a PITR barrier")
+                    || msg.contains("WAL segment rotation required")
+            })
+        }
+
+        fn retry_sync<T>(mut op: impl FnMut() -> anyhow::Result<T>) -> anyhow::Result<T> {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                match op() {
+                    Ok(v) => return Ok(v),
+                    Err(err)
+                        if is_retryable_pitr_write_error(&err)
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+
+        fn dump_all(
+            engine: &KvEngine,
+        ) -> anyhow::Result<std::collections::BTreeMap<Vec<u8>, Vec<u8>>> {
+            use crate::iterators::StorageIterator;
+            let mut map = std::collections::BTreeMap::new();
+            let mut iter = engine.scan(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded)?;
+            while iter.is_valid() {
+                map.insert(iter.key().to_vec(), iter.value().to_vec());
+                iter.next()?;
+            }
+            Ok(map)
+        }
+
+        fn list_pitr_wal_files(dirs: &[std::path::PathBuf]) -> anyhow::Result<Vec<String>> {
+            let mut files = Vec::new();
+            for dir in dirs {
+                if !dir.exists() {
+                    continue;
+                }
+                for entry in std::fs::read_dir(dir)? {
+                    let entry = entry?;
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name.starts_with("pitr-") && name.ends_with(".wal") {
+                        files.push(name);
+                    }
+                }
+            }
+            files.sort();
+            Ok(files)
+        }
+
+        async fn wait_settled(engine: &KvEngine) -> anyhow::Result<()> {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                let imm_len = engine.inner.state.load().imm_memtables.len();
+                if imm_len > 0 {
+                    engine
+                        .inner
+                        .request_background_flush_for_source_spool_pressure();
+                }
+                engine.inner.maybe_queue_pitr_maintenance(true)?;
+                let imm_empty = imm_len == 0;
+                let obs_empty = engine.pitr_manifest_state.lock().obligations.is_empty();
+                let idle = engine.pitr_archive_worker.is_idle();
+                if imm_empty && obs_empty && idle {
+                    return Ok(());
+                }
+                if std::time::Instant::now() >= deadline {
+                    let last_flush_err = engine.inner.last_background_flush_error.lock().clone();
+                    let last_arch_err = engine
+                        .pitr_last_archive_error
+                        .lock()
+                        .as_ref()
+                        .map(|e| format!("{e:?}"));
+                    let obs_summary: Vec<_> = engine
+                        .pitr_manifest_state
+                        .lock()
+                        .obligations
+                        .iter()
+                        .map(|(&id, ob)| (id, ob.lane_id, ob.state))
+                        .collect();
+                    let next_seg = engine.inner.pitr_next_segment_id.load(Ordering::Acquire);
+                    let maint_queued = engine.inner.pitr_maintenance_queued.load(Ordering::Acquire);
+                    anyhow::bail!(
+                        "timed out waiting for sustained multi-lane settle (imm_len={imm_len}, obs={obs_summary:?}, idle={idle}, maint_queued={maint_queued}, next_seg={next_seg}, last_flush_err={last_flush_err:?}, last_arch_err={last_arch_err:?})"
+                    );
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+
+        for (lane_count, worker_count, use_lane_dirs) in [(2_u8, 2_u8, false), (4, 2, true)] {
+            let dir = tempdir()?;
+            let db = dir.path().join("db");
+            let repo = dir.path().join("repo");
+            let lane_dirs = if use_lane_dirs {
+                let d0 = dir.path().join("lane_d0");
+                let d1 = dir.path().join("lane_d1");
+                std::fs::create_dir_all(&d0)?;
+                std::fs::create_dir_all(&d1)?;
+                vec![d0, d1]
+            } else {
+                Vec::new()
+            };
+            let mut wal_dirs = vec![db.clone()];
+            wal_dirs.extend(lane_dirs.iter().cloned());
+
+            let opts = LsmStorageOptions {
+                enable_wal: true,
+                pitr_repository: Some(repo.clone()),
+                pitr_writer_format: crate::PitrWriterFormat::V8,
+                wal_v8_lane_count: usize::from(lane_count),
+                wal_v8_lane_dirs: lane_dirs.clone(),
+                compaction_options: CompactionOptions::Leveled(LeveledCompactionOptions {
+                    level_size_multiplier: 2,
+                    level0_file_num_compaction_trigger: 2,
+                    max_levels: 4,
+                    base_level_size_mb: 1,
+                }),
+                target_sst_size: 32 * 1024,
+                num_memtable_limit: 4,
+                manifest_snapshot_threshold_bytes: 16 * 1024,
+                ..LsmStorageOptions::default_for_test()
+            };
+            let engine = Arc::new(
+                match crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(
+                    worker_count,
+                    || {
+                        KvEngine::open_with_wal_io_mode(
+                            &db,
+                            opts.clone(),
+                            crate::wal::WalIoMode::Parallel,
+                        )
+                    },
+                ) {
+                    Ok(engine) => engine,
+                    Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                        eprintln!(
+                            "skipping sustained multi-lane acceptance test (io_uring unavailable): {error:#}"
+                        );
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error),
+                },
+            );
+            crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(worker_count, || {
+                engine.enable_pitr(crate::pitr::api::PitrOptions {
+                    repository: repo.clone(),
+                    config: crate::pitr::api::PersistedPitrConfig {
+                        archive_interval: std::time::Duration::from_millis(50),
+                        max_segment_bytes: 64 * 1024,
+                        max_unarchived_bytes: 4 * 1024 * 1024,
+                        max_source_spool_bytes: 8 * 1024 * 1024,
+                    },
+                    runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+                })
+            })?;
+
+            let payload = vec![b'x'; 900];
+            // Phase 1: sustained concurrent writes + batch/delete + readers until >= 3 rotations.
+            let phase1_target = 3_u64 * u64::from(lane_count);
+            let mut round = 0_u32;
+            while engine.inner.pitr_next_segment_id.load(Ordering::Acquire) < phase1_target
+                && round < 12
+            {
+                let mut tasks = Vec::new();
+                for t in 0..8_u32 {
+                    let eng = Arc::clone(&engine);
+                    let val = payload.clone();
+                    tasks.push(tokio::spawn(async move {
+                        for j in 0..12_u32 {
+                            let key = format!("p1-r{round:02}-t{t}-k{j:02}").into_bytes();
+                            let deadline =
+                                std::time::Instant::now() + std::time::Duration::from_secs(30);
+                            loop {
+                                match eng.put_async(&key, &val).await {
+                                    Ok(()) => break,
+                                    Err(err)
+                                        if is_retryable_pitr_write_error(&err)
+                                            && std::time::Instant::now() < deadline =>
+                                    {
+                                        tokio::time::sleep(std::time::Duration::from_millis(5))
+                                            .await;
+                                    }
+                                    Err(err) => return Err(err),
+                                }
+                            }
+                        }
+                        Ok::<(), anyhow::Error>(())
+                    }));
+                }
+                let batch_k0 = format!("b1-r{round:02}-0").into_bytes();
+                let batch_k1 = format!("b1-r{round:02}-1").into_bytes();
+                let batch_del = format!("p1-r{round:02}-t0-k00").into_bytes();
+                retry_sync(|| {
+                    engine.write_batch(&[
+                        WriteBatchRecord::Put(&batch_k0, &payload),
+                        WriteBatchRecord::Put(&batch_k1, &payload),
+                        WriteBatchRecord::Del(&batch_del),
+                    ])
+                })?;
+                let _ = engine.get(&batch_k0)?;
+                for task in tasks {
+                    task.await??;
+                }
+                round += 1;
+            }
+            // Ensure at least 3 coordinated rotations occurred.
+            while engine.inner.pitr_next_segment_id.load(Ordering::Acquire) < phase1_target {
+                let _ = engine.rotate_v8_multi_lane_active_segment(None, false)?;
+            }
+            wait_settled(&engine).await?;
+            let mid_ts = engine.inner.mvcc.as_ref().expect("mvcc").latest_commit_ts();
+            assert!(
+                matches!(
+                    engine.create_backup(crate::backup::BackupOptions {
+                        repository: repo.clone(),
+                        use_hard_links: false,
+                    })?,
+                    crate::backup::CreateBackupOutcome::Committed(_)
+                ),
+                "mid-stream backup must commit for {lane_count}L{worker_count}W"
+            );
+            wait_settled(&engine).await?;
+            let mid_model = dump_all(&engine)?;
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let mid_wall = std::time::SystemTime::now();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+
+            let status_mid = engine.pitr_status(crate::pitr::api::PitrStatusOptions {
+                cursor: None,
+                page_size: std::num::NonZeroUsize::new(16).unwrap(),
+            })?;
+            let interval = &status_mid.recoverable_intervals[0];
+            let selector = crate::pitr::api::RecoverySelector {
+                timeline_id: interval.timeline_id,
+                archive_epoch_id: Some(interval.archive_epoch_id),
+                base_backup_id: None,
+            };
+
+            // Phase 2: overwrites, range deletes, new keys across >= 2 more rotations.
+            let phase2_target = 5_u64 * u64::from(lane_count);
+            let mut round2 = 0_u32;
+            let payload2 = vec![b'y'; 900];
+            while engine.inner.pitr_next_segment_id.load(Ordering::Acquire) < phase2_target
+                && round2 < 10
+            {
+                let mut tasks = Vec::new();
+                for t in 0..8_u32 {
+                    let eng = Arc::clone(&engine);
+                    let val = payload2.clone();
+                    tasks.push(tokio::spawn(async move {
+                        for j in 0..10_u32 {
+                            let key = format!("p2-r{round2:02}-t{t}-k{j:02}").into_bytes();
+                            let deadline =
+                                std::time::Instant::now() + std::time::Duration::from_secs(30);
+                            loop {
+                                match eng.put_async(&key, &val).await {
+                                    Ok(()) => break,
+                                    Err(err)
+                                        if is_retryable_pitr_write_error(&err)
+                                            && std::time::Instant::now() < deadline =>
+                                    {
+                                        tokio::time::sleep(std::time::Duration::from_millis(5))
+                                            .await;
+                                    }
+                                    Err(err) => return Err(err),
+                                }
+                            }
+                        }
+                        Ok::<(), anyhow::Error>(())
+                    }));
+                }
+                retry_sync(|| {
+                    engine.write_batch(&[
+                        WriteBatchRecord::Put(b"b1-r00-0".as_slice(), b"overwritten-in-p2"),
+                        WriteBatchRecord::DelRange(b"p1-r00-t1-k00".as_slice(), b"p1-r00-t1-k05"),
+                    ])
+                })?;
+                for task in tasks {
+                    task.await??;
+                }
+                round2 += 1;
+            }
+            while engine.inner.pitr_next_segment_id.load(Ordering::Acquire) < phase2_target {
+                let _ = engine.rotate_v8_multi_lane_active_segment(None, false)?;
+            }
+            engine.force_full_compaction()?;
+            assert!(matches!(
+                engine.create_recovery_point()?,
+                crate::pitr::api::RecoveryPointOutcome::Durable(_)
+            ));
+            wait_settled(&engine).await?;
+
+            let final_next_seg = engine.inner.pitr_next_segment_id.load(Ordering::Acquire);
+            assert!(
+                final_next_seg >= phase2_target,
+                "expected >= 5 coordinated rotations ({phase2_target} segs), got {final_next_seg}"
+            );
+            let has_level_ssts = engine
+                .inner
+                .state
+                .load()
+                .levels
+                .iter()
+                .any(|(_, ssts)| !ssts.is_empty());
+            assert!(
+                has_level_ssts,
+                "expected compaction to produce L1+ SSTs for {lane_count}L{worker_count}W"
+            );
+            let final_model = dump_all(&engine)?;
+            engine.close()?;
+
+            let wal_files = list_pitr_wal_files(&wal_dirs)?;
+            assert_eq!(
+                wal_files.len(),
+                usize::from(lane_count),
+                "expected only active generation PITR WAL files ({lane_count}), found {wal_files:?}"
+            );
+
+            // Clean reopen must match final_model 100%.
+            let reopened =
+                crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(worker_count, || {
+                    KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel)
+                })?;
+            assert_eq!(
+                dump_all(&reopened)?,
+                final_model,
+                "reopened DB diverged for {lane_count}L{worker_count}W"
+            );
+            reopened.close()?;
+
+            // Restore mid_ts, mid_wall, and Latest and compare 100%.
+            for (name, target, expected) in [
+                (
+                    "mid_ts",
+                    crate::pitr::api::RecoveryTarget::CommitTs(mid_ts),
+                    &mid_model,
+                ),
+                (
+                    "mid_wall",
+                    crate::pitr::api::RecoveryTarget::AtOrBeforeSystemTime(mid_wall),
+                    &mid_model,
+                ),
+                (
+                    "latest",
+                    crate::pitr::api::RecoveryTarget::Latest,
+                    &final_model,
+                ),
+            ] {
+                let dest = dir.path().join(format!("restore_{name}"));
+                let outcome = crate::backup::BackupRepository::open(&repo)?.restore_to(
+                    target,
+                    &dest,
+                    crate::pitr::api::PitrRestoreOptions {
+                        selector,
+                        implementations: crate::pitr::api::ImplementationRegistry,
+                        executor_threads: std::num::NonZeroUsize::new(1).unwrap(),
+                        cache_capacity: 4096,
+                        storage: LsmStorageOptions::default_for_test(),
+                    },
+                )?;
+                assert!(
+                    matches!(outcome, crate::pitr::api::RestoreToOutcome::Restored(_)),
+                    "restore {name} failed for {lane_count}L{worker_count}W: {outcome:?}"
+                );
+                let restored = KvEngine::open(&dest, LsmStorageOptions::default_for_test())?;
+                assert_eq!(
+                    &dump_all(&restored)?,
+                    expected,
+                    "restore {name} diverged for {lane_count}L{worker_count}W"
+                );
+                restored.close()?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "chaos-testing"))]
+    #[test]
+    fn failpoint_multi_lane_sustained_compaction_and_flush_crash_recovers() -> anyhow::Result<()> {
+        use crate::compact::{CompactionOptions, LeveledCompactionOptions};
+        use anyhow::anyhow;
+
+        const CHILD_DIR_ENV: &str = "TOYKV_ML_SUSTAINED_COMPACTION_CHILD_DIR";
+        const TEST_NAME: &str = "lsm_storage::tests::failpoint_multi_lane_sustained_compaction_and_flush_crash_recovers";
+
+        if let Ok(raw_dir) = std::env::var(CHILD_DIR_ENV) {
+            let root = std::path::PathBuf::from(raw_dir);
+            let db = root.join("db");
+            let repo = root.join("repo");
+            let d0 = root.join("lane_d0");
+            let d1 = root.join("lane_d1");
+            std::fs::create_dir_all(&d0)?;
+            std::fs::create_dir_all(&d1)?;
+            let opts = LsmStorageOptions {
+                enable_wal: true,
+                pitr_repository: Some(repo.clone()),
+                pitr_writer_format: crate::PitrWriterFormat::V8,
+                wal_v8_lane_count: 4,
+                wal_v8_lane_dirs: vec![d0, d1],
+                compaction_options: CompactionOptions::Leveled(LeveledCompactionOptions {
+                    level_size_multiplier: 2,
+                    level0_file_num_compaction_trigger: 2,
+                    max_levels: 4,
+                    base_level_size_mb: 1,
+                }),
+                target_sst_size: 32 * 1024,
+                num_memtable_limit: 4,
+                manifest_snapshot_threshold_bytes: 16 * 1024,
+                ..LsmStorageOptions::default_for_test()
+            };
+            let engine = match crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+                KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel)
+            }) {
+                Ok(engine) => engine,
+                Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                    std::fs::write(root.join("skip.marker"), "skip")?;
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
+            crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+                engine.enable_pitr(crate::pitr::api::PitrOptions {
+                    repository: repo.clone(),
+                    config: crate::pitr::api::PersistedPitrConfig {
+                        archive_interval: std::time::Duration::from_secs(3600),
+                        max_segment_bytes: 64 * 1024,
+                        max_unarchived_bytes: 4 * 1024 * 1024,
+                        max_source_spool_bytes: 8 * 1024 * 1024,
+                    },
+                    runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+                })
+            })?;
+            let payload = vec![b'c'; 512];
+            let mut model = std::collections::BTreeMap::new();
+            for g in 0..3_u32 {
+                for i in 0..24_u32 {
+                    let k = format!("cmp-g{g}-k{i:02}");
+                    engine.put(k.as_bytes(), &payload)?;
+                    model.insert(k, String::from_utf8(payload.clone())?);
+                }
+                assert!(matches!(
+                    engine.create_recovery_point()?,
+                    crate::pitr::api::RecoveryPointOutcome::Durable(_)
+                ));
+                while !engine.inner.state.load().imm_memtables.is_empty() {
+                    engine.inner.force_flush_next_imm_memtable()?;
+                }
+            }
+            let encoded = serde_json::to_vec(&model)?;
+            std::fs::write(root.join("model.json"), encoded)?;
+            crate::chaos::failpoint::cfg("compaction.after_output_sync_before_manifest", "panic")
+                .map_err(|e| anyhow!("failpoint cfg: {e}"))?;
+            std::fs::write(root.join("armed.marker"), "armed")?;
+            let _ = engine.force_full_compaction();
+            return Ok(());
+        }
+
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let d0 = dir.path().join("lane_d0");
+        let d1 = dir.path().join("lane_d1");
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env(CHILD_DIR_ENV, dir.path())
+            .output()?;
+        if dir.path().join("skip.marker").exists() {
+            eprintln!("skipping failpoint sustained compaction test (io_uring unavailable)");
+            return Ok(());
+        }
+        assert!(
+            dir.path().join("armed.marker").exists(),
+            "child did not reach compaction failpoint setup: stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !output.status.success(),
+            "child must crash at compaction.after_output_sync_before_manifest"
+        );
+        let mut expected: std::collections::BTreeMap<String, String> =
+            serde_json::from_slice(&std::fs::read(dir.path().join("model.json"))?)?;
+
+        let opts = LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo.clone()),
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            wal_v8_lane_count: 4,
+            wal_v8_lane_dirs: vec![d0, d1],
+            compaction_options: CompactionOptions::Leveled(LeveledCompactionOptions {
+                level_size_multiplier: 2,
+                level0_file_num_compaction_trigger: 2,
+                max_levels: 4,
+                base_level_size_mb: 1,
+            }),
+            target_sst_size: 32 * 1024,
+            num_memtable_limit: 4,
+            manifest_snapshot_threshold_bytes: 16 * 1024,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let reopened = crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+            KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel)
+        })?;
+        let _ = reopened.resume_pitr(&repo)?;
+        for (k, v) in &expected {
+            assert_eq!(reopened.get(k.as_bytes())?.as_deref(), Some(v.as_bytes()));
+        }
+        reopened.put(b"post-crash", b"ok")?;
+        expected.insert("post-crash".to_string(), "ok".to_string());
+        assert!(matches!(
+            reopened.create_recovery_point()?,
+            crate::pitr::api::RecoveryPointOutcome::Durable(_)
+        ));
+        let status = reopened.pitr_status(crate::pitr::api::PitrStatusOptions {
+            cursor: None,
+            page_size: std::num::NonZeroUsize::new(16).unwrap(),
+        })?;
+        let interval = &status.recoverable_intervals[0];
+        let selector = crate::pitr::api::RecoverySelector {
+            timeline_id: interval.timeline_id,
+            archive_epoch_id: Some(interval.archive_epoch_id),
+            base_backup_id: None,
+        };
+        reopened.close()?;
+
+        let dest = dir.path().join("restored_after_crash");
+        assert!(matches!(
+            crate::backup::BackupRepository::open(&repo)?.restore_to(
+                crate::pitr::api::RecoveryTarget::Latest,
+                &dest,
+                crate::pitr::api::PitrRestoreOptions {
+                    selector,
+                    implementations: crate::pitr::api::ImplementationRegistry,
+                    executor_threads: std::num::NonZeroUsize::new(1).unwrap(),
+                    cache_capacity: 4096,
+                    storage: LsmStorageOptions::default_for_test(),
+                },
+            )?,
+            crate::pitr::api::RestoreToOutcome::Restored(_)
+        ));
+        let restored = KvEngine::open(&dest, LsmStorageOptions::default_for_test())?;
+        for (k, v) in &expected {
+            assert_eq!(restored.get(k.as_bytes())?.as_deref(), Some(v.as_bytes()));
+        }
+        restored.close()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn multi_lane_v8_sustained_archive_fault_retains_wals_and_recovers_on_resume()
+    -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let repo_offline = dir.path().join("repo_offline");
+        let opts = LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo.clone()),
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            wal_v8_lane_count: 2,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let engine = match KvEngine::open_with_wal_io_mode(
+            &db,
+            opts,
+            crate::wal::WalIoMode::Parallel,
+        ) {
+            Ok(engine) => engine,
+            Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                eprintln!(
+                    "skipping sustained archive-fault acceptance test (io_uring unavailable): {error:#}"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        engine.enable_pitr(crate::pitr::api::PitrOptions {
+            repository: repo.clone(),
+            config: crate::pitr::api::PersistedPitrConfig {
+                archive_interval: std::time::Duration::from_millis(50),
+                max_segment_bytes: 256 * 1024,
+                max_unarchived_bytes: 4 * 1024 * 1024,
+                max_source_spool_bytes: 8 * 1024 * 1024,
+            },
+            runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+        })?;
+        suspend_pitr_maintenance_for_test(&engine);
+
+        // Gen 0: committed and archived cleanly.
+        engine.put(b"af-g0", b"v0")?;
+        let g0_ts = engine.inner.mvcc.as_ref().expect("mvcc").latest_commit_ts();
+        assert!(matches!(
+            engine.create_recovery_point()?,
+            crate::pitr::api::RecoveryPointOutcome::Durable(_)
+        ));
+
+        // Simulate repository unavailability during Gen 1 and Gen 2 rotations + flushes.
+        let saved_archiver = engine.pitr_archiver.lock().take();
+        assert!(saved_archiver.is_some());
+        std::fs::rename(&repo, &repo_offline)?;
+
+        for g in 1..=2_u32 {
+            for i in 0..8_u32 {
+                engine.put(
+                    format!("af-g{g}-k{i}").as_bytes(),
+                    format!("v{g}-{i}").as_bytes(),
+                )?;
+            }
+            assert!(engine.rotate_v8_multi_lane_active_segment(None, false)?);
+            while !engine.inner.state.load().imm_memtables.is_empty() {
+                engine.inner.force_flush_next_imm_memtable()?;
+            }
+        }
+
+        // All 4 unarchived obligations (2 gens * 2 lanes) must remain Sealed and on disk.
+        let offline_state = engine.pitr_manifest_state.lock().clone();
+        let obs_debug: Vec<_> = offline_state
+            .obligations
+            .iter()
+            .map(|(&id, ob)| (id, ob.lane_id, ob.state))
+            .collect();
+        assert_eq!(
+            offline_state.obligations.len(),
+            4,
+            "obligations={obs_debug:?}"
+        );
+        for (&seg_id, ob) in &offline_state.obligations {
+            assert_eq!(ob.state, crate::pitr::manifest::ObligationState::Sealed);
+            let lane_opt = (offline_state.wal_lane_count >= 2).then_some(ob.lane_id);
+            let wal_path = db.join(crate::pitr::segment::pitr_wal_filename(seg_id, lane_opt));
+            let seal_path = db.join(crate::pitr::segment::pitr_seal_filename(seg_id, lane_opt));
+            assert!(
+                wal_path.exists(),
+                "unarchived WAL {seg_id} must be retained"
+            );
+            assert!(
+                seal_path.exists(),
+                "unarchived seal {seg_id} must be retained"
+            );
+        }
+
+        // While the repository is offline, pitr_status must fail closed instead of
+        // advertising unarchived Gen 1/2.
+        assert!(
+            engine
+                .pitr_status(crate::pitr::api::PitrStatusOptions {
+                    cursor: None,
+                    page_size: std::num::NonZeroUsize::new(16).unwrap(),
+                })
+                .is_err(),
+            "pitr_status must fail closed while the repository is offline"
+        );
+
+        // Restore repository and reattach archiver; before resume completes,
+        // recoverable_intervals must still be bounded at Gen 0.
+        std::fs::rename(&repo_offline, &repo)?;
+        let restored_status = engine.pitr_status(crate::pitr::api::PitrStatusOptions {
+            cursor: None,
+            page_size: std::num::NonZeroUsize::new(16).unwrap(),
+        })?;
+        assert_eq!(restored_status.recoverable_intervals.len(), 1);
+        assert_eq!(
+            restored_status.recoverable_intervals[0].commit_bounds,
+            Some(g0_ts..=g0_ts)
+        );
+        let selector = crate::pitr::api::RecoverySelector {
+            timeline_id: restored_status.recoverable_intervals[0].timeline_id,
+            archive_epoch_id: Some(restored_status.recoverable_intervals[0].archive_epoch_id),
+            base_backup_id: None,
+        };
+
+        *engine.pitr_archiver.lock() = saved_archiver;
+        assert!(matches!(
+            engine.resume_pitr(&repo)?,
+            crate::pitr::api::PitrResumeOutcome::Resumed
+        ));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let state = engine.pitr_manifest_state.lock().clone();
+            if state.obligations.is_empty() {
+                break;
+            }
+            let _ = engine.reconcile_durable_archive_obligations(state)?;
+            if std::time::Instant::now() >= deadline {
+                anyhow::bail!("timed out draining recovered multi-lane archive obligations");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(matches!(
+            engine.create_recovery_point()?,
+            crate::pitr::api::RecoveryPointOutcome::Durable(_)
+        ));
+        engine.close()?;
+
+        // PITR Latest restore must contain Gen 0, Gen 1, and Gen 2 keys.
+        let dest = dir.path().join("restored_after_fault");
+        assert!(matches!(
+            crate::backup::BackupRepository::open(&repo)?.restore_to(
+                crate::pitr::api::RecoveryTarget::Latest,
+                &dest,
+                crate::pitr::api::PitrRestoreOptions {
+                    selector,
+                    implementations: crate::pitr::api::ImplementationRegistry,
+                    executor_threads: std::num::NonZeroUsize::new(1).unwrap(),
+                    cache_capacity: 4096,
+                    storage: LsmStorageOptions::default_for_test(),
+                },
+            )?,
+            crate::pitr::api::RestoreToOutcome::Restored(_)
+        ));
+        let restored = KvEngine::open(&dest, LsmStorageOptions::default_for_test())?;
+        assert_eq!(restored.get(b"af-g0")?.as_deref(), Some(b"v0".as_slice()));
+        for g in 1..=2_u32 {
+            for i in 0..8_u32 {
+                assert_eq!(
+                    restored.get(format!("af-g{g}-k{i}").as_bytes())?.as_deref(),
+                    Some(format!("v{g}-{i}").as_bytes())
+                );
+            }
+        }
+        restored.close()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn multi_lane_v8_sustained_subprocess_kill_during_rotations_and_compaction_recovers()
+    -> anyhow::Result<()> {
+        use crate::compact::{CompactionOptions, LeveledCompactionOptions};
+        use std::io::Write;
+        use std::sync::atomic::Ordering;
+
+        const CHILD_DIR_ENV: &str = "TOYKV_ML_SUSTAINED_KILL_CHILD_DIR";
+        const TEST_NAME: &str = "lsm_storage::tests::multi_lane_v8_sustained_subprocess_kill_during_rotations_and_compaction_recovers";
+
+        if let Ok(raw_dir) = std::env::var(CHILD_DIR_ENV) {
+            let root = std::path::PathBuf::from(raw_dir);
+            let db = root.join("db");
+            let repo = root.join("repo");
+            let d0 = root.join("lane_d0");
+            let d1 = root.join("lane_d1");
+            std::fs::create_dir_all(&d0)?;
+            std::fs::create_dir_all(&d1)?;
+            let opts = LsmStorageOptions {
+                enable_wal: true,
+                pitr_repository: Some(repo.clone()),
+                pitr_writer_format: crate::PitrWriterFormat::V8,
+                wal_v8_lane_count: 4,
+                wal_v8_lane_dirs: vec![d0, d1],
+                compaction_options: CompactionOptions::Leveled(LeveledCompactionOptions {
+                    level_size_multiplier: 2,
+                    level0_file_num_compaction_trigger: 2,
+                    max_levels: 4,
+                    base_level_size_mb: 1,
+                }),
+                target_sst_size: 32 * 1024,
+                num_memtable_limit: 4,
+                manifest_snapshot_threshold_bytes: 16 * 1024,
+                ..LsmStorageOptions::default_for_test()
+            };
+            let engine = Arc::new(
+                match crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+                    KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel)
+                }) {
+                    Ok(engine) => engine,
+                    Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                        std::fs::write(root.join("skip.marker"), "skip")?;
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error),
+                },
+            );
+            crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+                engine.enable_pitr(crate::pitr::api::PitrOptions {
+                    repository: repo.clone(),
+                    config: crate::pitr::api::PersistedPitrConfig {
+                        archive_interval: std::time::Duration::from_millis(50),
+                        max_segment_bytes: 64 * 1024,
+                        max_unarchived_bytes: 4 * 1024 * 1024,
+                        max_source_spool_bytes: 8 * 1024 * 1024,
+                    },
+                    runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+                })
+            })?;
+            let acked = Arc::new(parking_lot::Mutex::new(
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(root.join("acked.log"))?,
+            ));
+            let val = "k".repeat(768);
+            let mut handles = Vec::new();
+            for tid in 0..4_u32 {
+                let eng = Arc::clone(&engine);
+                let acked = Arc::clone(&acked);
+                let val = val.clone();
+                handles.push(std::thread::spawn(move || {
+                    let mut seq = 0_u64;
+                    loop {
+                        let key = format!("t{tid}-k{seq:06}");
+                        let res = if seq.is_multiple_of(8) {
+                            eng.write_batch(&[WriteBatchRecord::Put(
+                                key.as_bytes(),
+                                val.as_bytes(),
+                            )])
+                        } else {
+                            eng.put(key.as_bytes(), val.as_bytes())
+                        };
+                        match res {
+                            Ok(()) => {
+                                let mut f = acked.lock();
+                                let _ = writeln!(f, "{key}");
+                                let _ = f.flush();
+                                seq += 1;
+                            }
+                            Err(_) => {
+                                std::thread::sleep(std::time::Duration::from_millis(2));
+                            }
+                        }
+                    }
+                }));
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                let next_seg = engine.inner.pitr_next_segment_id.load(Ordering::Acquire);
+                let state = engine.inner.state.load();
+                let has_sst = !state.l0_sstables.is_empty()
+                    || state.levels.iter().any(|(_, ids)| !ids.is_empty());
+                if next_seg >= 12 && has_sst {
+                    std::fs::write(root.join("ready.marker"), "ready")?;
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    std::fs::write(
+                        root.join("timeout.marker"),
+                        format!("next_seg={next_seg}, has_sst={has_sst}"),
+                    )?;
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            for h in handles {
+                let _ = h.join();
+            }
+            return Ok(());
+        }
+
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let d0 = dir.path().join("lane_d0");
+        let d1 = dir.path().join("lane_d1");
+        let ready = dir.path().join("ready.marker");
+        let skip = dir.path().join("skip.marker");
+        let timeout = dir.path().join("timeout.marker");
+
+        let mut child = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env(CHILD_DIR_ENV, dir.path())
+            .spawn()?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
+        loop {
+            if ready.exists() {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+            if skip.exists() {
+                let _ = child.wait();
+                eprintln!(
+                    "skipping sustained subprocess-kill acceptance test (io_uring unavailable)"
+                );
+                return Ok(());
+            }
+            if timeout.exists() {
+                let info = std::fs::read_to_string(&timeout).unwrap_or_default();
+                let _ = child.kill();
+                let _ = child.wait();
+                anyhow::bail!("sustained kill child timed out before ready: {info}");
+            }
+            if let Some(status) = child.try_wait()? {
+                anyhow::bail!("sustained kill child exited unexpectedly: {status}");
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                anyhow::bail!("parent timed out waiting for sustained kill ready.marker");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let acked_raw = std::fs::read_to_string(dir.path().join("acked.log"))?;
+        let acked_keys: Vec<&str> = acked_raw.lines().filter(|l| !l.is_empty()).collect();
+        assert!(
+            !acked_keys.is_empty(),
+            "expected at least one ACKed key before SIGKILL"
+        );
+        let expected_val = "k".repeat(768);
+
+        let opts = LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo.clone()),
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            wal_v8_lane_count: 4,
+            wal_v8_lane_dirs: vec![d0, d1],
+            compaction_options: CompactionOptions::Leveled(LeveledCompactionOptions {
+                level_size_multiplier: 2,
+                level0_file_num_compaction_trigger: 2,
+                max_levels: 4,
+                base_level_size_mb: 1,
+            }),
+            target_sst_size: 32 * 1024,
+            num_memtable_limit: 4,
+            manifest_snapshot_threshold_bytes: 16 * 1024,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let reopened = crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+            KvEngine::open_with_wal_io_mode(&db, opts.clone(), crate::wal::WalIoMode::Parallel)
+        })?;
+        let _ = reopened.resume_pitr(&repo)?;
+        for key in acked_keys {
+            assert_eq!(
+                reopened.get(key.as_bytes())?.as_deref(),
+                Some(expected_val.as_bytes()),
+                "missing or mismatched ACKed key {key} after SIGKILL recovery"
+            );
+        }
+        reopened.put(b"after-kill", b"alive")?;
+        assert!(matches!(
+            reopened.create_recovery_point()?,
+            crate::pitr::api::RecoveryPointOutcome::Durable(_)
+        ));
+        reopened.close()?;
+
+        let final_open = crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+            KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel)
+        })?;
+        assert_eq!(
+            final_open.get(b"after-kill")?.as_deref(),
+            Some(b"alive".as_slice())
+        );
+        final_open.close()?;
+        Ok(())
+    }
 }
