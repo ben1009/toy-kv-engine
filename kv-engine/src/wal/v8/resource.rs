@@ -20,6 +20,9 @@ const FIXED_IMAGE_BYTES: u64 = (WAL_V8_HEADER_LEN + WAL_V8_FRAME_LEN) as u64;
 pub(crate) struct WalV8ReservationOwner {
     image_owner: Arc<WalV7ReservationOwner>,
     recovery_workspace: Mutex<Option<WalV7Reservation>>,
+    /// Open read-only descriptor pinning the recovered Sealing WAL inode so the
+    /// OS cannot reclaim and reuse `(dev, ino)` before explicit resume finishes.
+    pinned_sealing_wal: Mutex<Option<std::fs::File>>,
     recovery_workspace_bytes: u64,
     source_allocation_unit: u64,
 }
@@ -68,6 +71,7 @@ impl WalV8ReservationOwner {
         Ok(Self {
             image_owner,
             recovery_workspace: Mutex::new(Some(workspace)),
+            pinned_sealing_wal: Mutex::new(None),
             recovery_workspace_bytes,
             source_allocation_unit,
         })
@@ -117,6 +121,7 @@ impl WalV8ReservationOwner {
         Ok(Self {
             image_owner,
             recovery_workspace: Mutex::new(Some(workspace)),
+            pinned_sealing_wal: Mutex::new(None),
             recovery_workspace_bytes,
             source_allocation_unit,
         })
@@ -134,6 +139,31 @@ impl WalV8ReservationOwner {
     /// successor.
     pub(crate) fn release_recovery_workspace(&self) {
         self.recovery_workspace.lock().take();
+        self.pinned_sealing_wal.lock().take();
+    }
+
+    /// Pin an open read-only descriptor for a recovered Sealing WAL after
+    /// verifying it matches this owner's `(dev, ino)` identity, preventing
+    /// inode reuse until resume finishes and releases the workspace.
+    pub(crate) fn pin_sealing_wal(&self, file: std::fs::File) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+
+        let meta = file
+            .metadata()
+            .context("inspect pinned v8 Sealing WAL descriptor")?;
+        ensure!(
+            meta.file_type().is_file(),
+            "pinned v8 Sealing WAL descriptor is not a regular file"
+        );
+        self.image_owner.validate_image(meta.dev(), meta.ino())?;
+        *self.pinned_sealing_wal.lock() = Some(file);
+
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pinned_sealing_wal_for_test(&self) -> bool {
+        self.pinned_sealing_wal.lock().is_some()
     }
 
     pub(crate) fn validate_image_and_workspace(

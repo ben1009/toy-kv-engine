@@ -26598,7 +26598,7 @@ impl LsmStorageInner {
             pitr_memtable_segments.get(&memtable_id) != Some(&lane0_segment_id);
 
         if !active_frozen.is_empty() {
-            use std::os::unix::fs::MetadataExt;
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
             let mut recovered_frozen = Vec::with_capacity(usize::from(lane_count));
             for lane_id in 0..lane_count {
@@ -26637,15 +26637,33 @@ impl LsmStorageInner {
                     header.predecessor,
                     max_segment_bytes,
                 )?;
-                let installed_meta = std::fs::metadata(&wal_path)?;
+                let pinned_wal = fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                    .open(&wal_path)
+                    .with_context(|| {
+                        format!(
+                            "open recovered frozen multi-lane V8 WAL {} to pin inode",
+                            wal_path.display()
+                        )
+                    })?;
+                let installed_meta = pinned_wal.metadata()?;
+                let path_meta = fs::symlink_metadata(&wal_path)?;
                 ensure!(
-                    recovered.image_len == immutable.sealed_end
+                    installed_meta.file_type().is_file()
+                        && path_meta.file_type().is_file()
+                        && recovered.image_len == immutable.sealed_end
+                        && installed_meta.len() == immutable.sealed_end
                         && recovered.installed_dev == installed_meta.dev()
-                        && recovered.installed_ino == installed_meta.ino(),
+                        && recovered.installed_ino == installed_meta.ino()
+                        && path_meta.dev() == installed_meta.dev()
+                        && path_meta.ino() == installed_meta.ino(),
                     "installed frozen multi-lane V8 WAL lane {lane_id} differs from immutable boundary"
                 );
                 max_commit_ts = max_commit_ts.max(boundary.last_commit_ts);
-                recovered_frozen.push((lane_id, seg_id, ob_state, wal_path, seal_path, recovered));
+                recovered_frozen.push((
+                    lane_id, seg_id, ob_state, wal_path, seal_path, recovered, pinned_wal,
+                ));
             }
             let (retained_resources, workspace_bytes, allocation_unit) =
                 Self::build_v8_multi_lane_retained_resources(
@@ -26683,7 +26701,9 @@ impl LsmStorageInner {
             }
             let mut sealing_owners = Vec::with_capacity(usize::from(lane_count));
             let mut sealing_lane_pairs = Vec::with_capacity(usize::from(lane_count));
-            for (_lane_id, seg_id, ob_state, wal_path, seal_path, recovered) in recovered_frozen {
+            for (_lane_id, seg_id, ob_state, wal_path, seal_path, recovered, pinned_wal) in
+                recovered_frozen
+            {
                 if ob_state == ObligationState::Sealing {
                     let logical_wal_bytes = recovered.image_len.saturating_sub(fixed_v8_bytes);
                     retained_resources.reserve_obligation_logical(seg_id, logical_wal_bytes)?;
@@ -26719,6 +26739,7 @@ impl LsmStorageInner {
                         allocation_unit,
                     )?,
                 );
+                owner.pin_sealing_wal(pinned_wal)?;
                 sealing_owners.push(owner);
                 sealing_lane_pairs.push((wal_path, recovered.seal));
             }
@@ -61296,6 +61317,18 @@ mod tests {
                     .expect("mvcc")
                     .commit_admission_is_open()
             );
+            let sealing_memtable = reopened2.inner.state.load().memtable.clone();
+            assert_eq!(
+                sealing_memtable.wal_v8_sealing_lane_owners().len(),
+                lane_count
+            );
+            assert!(
+                sealing_memtable
+                    .wal_v8_sealing_lane_owners()
+                    .iter()
+                    .all(|owner| owner.has_pinned_sealing_wal_for_test()),
+                "all recovered Sealing owners must pin their WAL descriptors before resume"
+            );
             let outcome =
                 crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(worker_count, || {
                     reopened2.resume_pitr(&repo)
@@ -61304,6 +61337,13 @@ mod tests {
                 outcome,
                 crate::pitr::api::PitrResumeOutcome::Resumed
             ));
+            assert!(
+                sealing_memtable
+                    .wal_v8_sealing_lane_owners()
+                    .iter()
+                    .all(|owner| !owner.has_pinned_sealing_wal_for_test()),
+                "all Sealing owners must release their pinned WAL descriptors after resume"
+            );
             assert!(
                 reopened2
                     .inner
@@ -62356,9 +62396,29 @@ mod tests {
             let sentinel_len = usize::try_from(sealed_end + 4096)?;
 
             if mode == "replaced_regular_file" {
+                use std::os::unix::fs::MetadataExt;
+
+                let original_meta = std::fs::symlink_metadata(&lane0_wal)?;
+                assert!(
+                    reopened
+                        .inner
+                        .state
+                        .load()
+                        .memtable
+                        .wal_v8_sealing_lane_owners()
+                        .iter()
+                        .all(|owner| owner.has_pinned_sealing_wal_for_test()),
+                    "recovered Sealing owners must pin their WAL descriptors"
+                );
                 let sentinel = vec![0x5A_u8; sentinel_len];
                 std::fs::remove_file(&lane0_wal)?;
                 std::fs::write(&lane0_wal, &sentinel)?;
+                let replacement_meta = std::fs::symlink_metadata(&lane0_wal)?;
+                assert_ne!(
+                    (replacement_meta.dev(), replacement_meta.ino()),
+                    (original_meta.dev(), original_meta.ino()),
+                    "pinned WAL descriptor must prevent inode reuse on replacement"
+                );
                 assert!(
                     reopened.resume_pitr(&repo).is_err(),
                     "resume must reject a replaced WAL file"
