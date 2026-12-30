@@ -1,0 +1,12 @@
+{
+  "complete": true,
+  "planned_runs": 290,
+  "completed_runs": 290,
+  "formal_runs": 240,
+  "diagnostic_runs": 50,
+  "formal_phase_rows": 288,
+  "diagnostic_phase_rows": 60,
+  "sha": "3c38177607f9345a8481512094a95ad018352247",
+  "source_patch_sha256": "b329df571cecf8d1aa613e629185ef5a225442831eb977e135466f1752632f17",
+  "finished_at_utc": "2026-12-30T07:14:21.355211+00:00"
+}

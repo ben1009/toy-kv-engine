@@ -1,0 +1,18 @@
+{
+  "release_main": {
+    "path": "/home/tester/bench-work/bins/write-perf-release_main-3c381776-b329df57",
+    "sha": "3c38177607f9345a8481512094a95ad018352247",
+    "source_patch_sha256": "b329df571cecf8d1aa613e629185ef5a225442831eb977e135466f1752632f17",
+    "features": "no-default-features",
+    "sha256": "361687bb3dae2787a5b87affedbe1826ed12c242c9078a180b444e352aa0c5b2",
+    "rustc": "rustc 1.102.0-nightly (75a3786af 2026-11-30)"
+  },
+  "bench_main": {
+    "path": "/home/tester/bench-work/bins/write-perf-bench_main-3c381776-b329df57",
+    "sha": "3c38177607f9345a8481512094a95ad018352247",
+    "source_patch_sha256": "b329df571cecf8d1aa613e629185ef5a225442831eb977e135466f1752632f17",
+    "features": "bench",
+    "sha256": "359edf270adcbded349135a91cadb2fa8dc55a9ea68885081494533a82e2b142",
+    "rustc": "rustc 1.102.0-nightly (75a3786af 2026-11-30)"
+  }
+}
