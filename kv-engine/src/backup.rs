@@ -3717,41 +3717,46 @@ impl BackupRepository {
                     );
                 }
             }
-            let mut merged_batches = Vec::new();
-            for metadata in &plan.segment_metadata {
-                check_pitr_cancellation(cancellation)?;
-                let batches = read_batches(metadata)?;
-                let mut prev_ts: Option<u64> = None;
-                for batch in batches {
+            let min_replay_ts = base.included_commit_ts.unwrap_or(0);
+            for gen_segments in &plan.segment_generations {
+                let mut gen_batches = Vec::new();
+                let mut gen_replayed_bytes = 0_u64;
+                for metadata in gen_segments {
+                    check_pitr_cancellation(cancellation)?;
+                    let batches = read_batches(metadata)?;
+                    let mut prev_ts: Option<u64> = None;
+                    let mut seg_contributed = false;
+                    for batch in batches {
+                        check_pitr_cancellation(cancellation)?;
+                        ensure!(
+                            prev_ts.is_none_or(|prev| batch.commit_ts > prev),
+                            "PITR restore segment {} batches are not strictly ordered",
+                            metadata.key.segment_id.0
+                        );
+                        prev_ts = Some(batch.commit_ts);
+                        if batch.commit_ts > target_commit_ts || batch.commit_ts <= min_replay_ts {
+                            continue;
+                        }
+                        seg_contributed = true;
+                        gen_batches.push(batch);
+                    }
+                    if seg_contributed {
+                        gen_replayed_bytes = gen_replayed_bytes.saturating_add(metadata.wal_bytes);
+                    }
+                }
+                gen_batches.sort_by_key(|batch| batch.commit_ts);
+                for batch in gen_batches {
                     check_pitr_cancellation(cancellation)?;
                     ensure!(
-                        prev_ts.is_none_or(|prev| batch.commit_ts > prev),
-                        "PITR restore segment {} batches are not strictly ordered",
-                        metadata.key.segment_id.0
+                        last_commit_ts.is_none_or(|last| batch.commit_ts > last),
+                        "PITR restore batches across lanes are not strictly ordered at commit_ts {}",
+                        batch.commit_ts
                     );
-                    prev_ts = Some(batch.commit_ts);
-                    if batch.commit_ts > target_commit_ts {
-                        continue;
-                    }
-                    merged_batches.push((batch, metadata.wal_bytes));
+                    engine.apply_pitr_restore_batch_exact(&batch)?;
+                    replayed_batches = replayed_batches.saturating_add(1);
+                    last_commit_ts = Some(batch.commit_ts);
                 }
-            }
-            merged_batches.sort_by_key(|(batch, _)| batch.commit_ts);
-            let min_replay_ts = base.included_commit_ts.unwrap_or(0);
-            for (batch, wal_bytes) in merged_batches {
-                check_pitr_cancellation(cancellation)?;
-                if batch.commit_ts <= min_replay_ts {
-                    continue;
-                }
-                ensure!(
-                    last_commit_ts.is_none_or(|last| batch.commit_ts > last),
-                    "PITR restore batches across lanes are not strictly ordered at commit_ts {}",
-                    batch.commit_ts
-                );
-                engine.apply_pitr_restore_batch_exact(&batch)?;
-                replayed_batches = replayed_batches.saturating_add(1);
-                replayed_bytes = replayed_bytes.saturating_add(wal_bytes);
-                last_commit_ts = Some(batch.commit_ts);
+                replayed_bytes = replayed_bytes.saturating_add(gen_replayed_bytes);
             }
         } else {
             for metadata in plan
@@ -3761,15 +3766,19 @@ impl BackupRepository {
             {
                 check_pitr_cancellation(cancellation)?;
                 let batches = read_batches(metadata)?;
+                let mut applied_any = false;
                 for batch in batches {
                     check_pitr_cancellation(cancellation)?;
                     if batch.commit_ts > target_commit_ts {
                         continue;
                     }
                     engine.apply_pitr_restore_batch_exact(&batch)?;
+                    applied_any = true;
                     replayed_batches = replayed_batches.saturating_add(1);
-                    replayed_bytes = replayed_bytes.saturating_add(metadata.wal_bytes);
                     last_commit_ts = Some(batch.commit_ts);
+                }
+                if applied_any {
+                    replayed_bytes = replayed_bytes.saturating_add(metadata.wal_bytes);
                 }
             }
         }

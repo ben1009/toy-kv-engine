@@ -29,6 +29,7 @@ pub(crate) struct PitrRestorePlan {
     pub(crate) base_included_commit_ts: Option<u64>,
     pub(crate) segments: Vec<SegmentId>,
     pub(crate) segment_metadata: Vec<SegmentMetadata>,
+    pub(crate) segment_generations: Vec<Vec<SegmentMetadata>>,
     pub(crate) proof_segments: Vec<SegmentId>,
     pub(crate) proof_metadata: Vec<SegmentMetadata>,
 }
@@ -950,54 +951,79 @@ impl ExactRestoreExecutor {
         source_objects: &[(PitrRestoreSourceObject, Vec<u8>)],
         limits: crate::pitr::WalV5Limits,
     ) -> Result<PitrRecoveryInfo> {
-        let mut batches = Vec::new();
+        let generations = self.plan.segment_generations.clone();
         let is_multi_lane = self
             .plan
             .segment_metadata
             .iter()
             .any(|metadata| metadata.lane_count() >= 2);
-        for metadata in &self.plan.segment_metadata {
-            let wal = source_objects
-                .iter()
-                .find(|(object, _)| {
-                    object.segment_id == metadata.key.segment_id
-                        && object.kind == ArchiveObjectKind::Wal
-                })
-                .map(|(_, bytes)| bytes.as_slice())
-                .ok_or_else(|| anyhow::anyhow!("PITR restore canonical WAL object is missing"))?;
-            let seal = source_objects
-                .iter()
-                .find(|(object, _)| {
-                    object.segment_id == metadata.key.segment_id
-                        && object.kind == ArchiveObjectKind::Seal
-                })
-                .map(|(_, bytes)| bytes.as_slice())
-                .ok_or_else(|| anyhow::anyhow!("PITR restore canonical seal object is missing"))?;
-            let segment_batches = decode_restore_segment_batches(wal, seal, metadata, limits)?;
-            let mut prev_ts: Option<u64> = None;
-            for batch in &segment_batches {
-                ensure!(
-                    prev_ts.is_none_or(|prev| batch.commit_ts > prev),
-                    "PITR restore segment batches are not strictly ordered"
-                );
-                prev_ts = Some(batch.commit_ts);
+        let result = (|| {
+            self.begin_staging()?;
+            self.assign_new_timeline()?;
+            self.materialize_base(materialize)?;
+            self.verify_source_objects(source_objects)?;
+            self.verify_proof_wals(source_objects, limits)?;
+            self.begin_apply()?;
+            for gen_segments in generations {
+                let mut gen_batches = Vec::new();
+                for metadata in &gen_segments {
+                    let wal = source_objects
+                        .iter()
+                        .find(|(object, _)| {
+                            object.segment_id == metadata.key.segment_id
+                                && object.kind == ArchiveObjectKind::Wal
+                        })
+                        .map(|(_, bytes)| bytes.as_slice())
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("PITR restore canonical WAL object is missing")
+                        })?;
+                    let seal = source_objects
+                        .iter()
+                        .find(|(object, _)| {
+                            object.segment_id == metadata.key.segment_id
+                                && object.kind == ArchiveObjectKind::Seal
+                        })
+                        .map(|(_, bytes)| bytes.as_slice())
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("PITR restore canonical seal object is missing")
+                        })?;
+                    let segment_batches =
+                        decode_restore_segment_batches(wal, seal, metadata, limits)?;
+                    let mut prev_ts: Option<u64> = None;
+                    for batch in &segment_batches {
+                        ensure!(
+                            prev_ts.is_none_or(|prev| batch.commit_ts > prev),
+                            "PITR restore segment batches are not strictly ordered"
+                        );
+                        prev_ts = Some(batch.commit_ts);
+                    }
+                    gen_batches.extend(segment_batches);
+                }
+                if is_multi_lane || gen_segments.len() > 1 {
+                    gen_batches.sort_by_key(|batch| batch.commit_ts);
+                    for pair in gen_batches.windows(2) {
+                        ensure!(
+                            pair[0].commit_ts < pair[1].commit_ts,
+                            "PITR restore detected duplicate commit_ts {} across lanes",
+                            pair[0].commit_ts
+                        );
+                    }
+                }
+                self.apply_batches_through_target(gen_batches)?;
             }
-            batches.extend(segment_batches);
-        }
-        if is_multi_lane {
-            batches.sort_by_key(|batch| batch.commit_ts);
-            for pair in batches.windows(2) {
-                ensure!(
-                    pair[0].commit_ts < pair[1].commit_ts,
-                    "PITR restore detected duplicate commit_ts {} across lanes",
-                    pair[0].commit_ts
-                );
-            }
-        }
-        self.validate_proof_wals(source_objects, limits)?;
-        self.proofs_verified = true;
+            self.finish_apply()?;
+            self.persist_frontier()?;
+            self.remove_recovery_wal()?;
+            self.publish()?;
 
-        self.run_exact_restore(materialize, source_objects, batches.into_iter().map(Ok))
+            self.recovery_info()
+        })();
+
+        if result.is_err() {
+            let _ = self.abort();
+        }
+
+        result
     }
 
     fn validate_plan_segment(&self, metadata: &SegmentMetadata) -> Result<()> {
@@ -1219,91 +1245,72 @@ pub(crate) fn plan_exact_restore(
 
     if base.lane_count() >= 2 {
         let lane_chains = partition_post_base_lane_segments(base, &retained)?;
-        let (segments, segment_metadata, proof_segments, proof_metadata) = match target {
-            PitrRestoreTarget::Base => (Vec::new(), Vec::new(), Vec::new(), Vec::new()),
-            PitrRestoreTarget::CommitTs(target_ts)
-                if base.included_commit_ts == Some(target_ts) =>
-            {
-                (Vec::new(), Vec::new(), Vec::new(), Vec::new())
-            }
-            PitrRestoreTarget::CommitTs(target_ts) => {
-                let g_star = lane_chains
-                    .values()
-                    .flat_map(|chain| {
-                        chain.iter().enumerate().filter_map(|(idx, seg)| {
-                            let covers = seg.first_commit_ts.is_some_and(|f| f <= target_ts)
-                                && seg.last_commit_ts.is_some_and(|l| l >= target_ts);
-                            let proves_past = seg.first_commit_ts.is_some_and(|f| f > target_ts);
-                            (covers || proves_past).then_some(idx)
-                        })
-                    })
-                    .min();
-                let target_proven_anywhere = g_star.is_some();
-                ensure!(
-                    target_proven_anywhere,
-                    "PITR restore target is not covered by the archived chain"
-                );
-                let g_star_idx = g_star.expect("checked Some");
-                for lane_id in 0..base.lane_count() {
-                    let chain = &lane_chains[&lane_id];
-                    let ts_proven = chain.iter().any(|seg| {
-                        seg.last_commit_ts.is_some_and(|last| last >= target_ts)
-                            || seg.first_commit_ts.is_some_and(|first| first > target_ts)
-                    });
-                    let gen_proven = chain.len() > g_star_idx;
-                    ensure!(
-                        ts_proven || gen_proven,
-                        "PITR restore target is not covered by all archived lanes (missing lane {lane_id})"
-                    );
+        let (segments, segment_metadata, segment_generations, proof_segments, proof_metadata) =
+            match target {
+                PitrRestoreTarget::Base => {
+                    (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
                 }
-                let mut selected_meta = Vec::new();
-                let mut proof_meta = Vec::new();
-                for lane_id in 0..base.lane_count() {
-                    let chain = &lane_chains[&lane_id];
-                    let mut last_required_idx: Option<usize> = None;
-                    let lane_covers = chain.iter().any(|seg| {
-                        seg.first_commit_ts.is_some_and(|first| first <= target_ts)
-                            && seg.last_commit_ts.is_some_and(|last| last >= target_ts)
-                    });
-                    let mut lane_selected_ids = std::collections::BTreeSet::new();
-                    let mut lane_proof_ids = std::collections::BTreeSet::new();
-                    for (idx, seg) in chain.iter().enumerate() {
-                        if seg.first_commit_ts.is_some_and(|first| first <= target_ts) {
-                            lane_selected_ids.insert(seg.key.segment_id);
-                            selected_meta.push(seg.clone());
-                            last_required_idx = Some(last_required_idx.map_or(idx, |m| m.max(idx)));
-                        }
-                    }
-                    if !lane_covers
-                        && let Some((idx, successor)) = chain.iter().enumerate().find(|(_, seg)| {
-                            seg.first_commit_ts.is_some_and(|first| first > target_ts)
+                PitrRestoreTarget::CommitTs(target_ts)
+                    if base.included_commit_ts == Some(target_ts) =>
+                {
+                    (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
+                }
+                PitrRestoreTarget::CommitTs(target_ts) => {
+                    let g_star = lane_chains
+                        .values()
+                        .flat_map(|chain| {
+                            chain.iter().enumerate().filter_map(|(idx, seg)| {
+                                let covers = seg.first_commit_ts.is_some_and(|f| f <= target_ts)
+                                    && seg.last_commit_ts.is_some_and(|l| l >= target_ts);
+                                let proves_past =
+                                    seg.first_commit_ts.is_some_and(|f| f > target_ts);
+                                (covers || proves_past).then_some(idx)
+                            })
                         })
-                    {
-                        lane_proof_ids.insert(successor.key.segment_id);
-                        proof_meta.push(successor.clone());
-                        last_required_idx = Some(last_required_idx.map_or(idx, |m| m.max(idx)));
+                        .min();
+                    let g_star_idx = g_star.ok_or_else(|| {
+                        anyhow::anyhow!("PITR restore target is not covered by the archived chain")
+                    })?;
+                    for lane_id in 0..base.lane_count() {
+                        ensure!(
+                            lane_chains[&lane_id].len() > g_star_idx,
+                            "PITR restore target is not covered by all archived lanes (missing lane {lane_id})"
+                        );
                     }
-                    let verify_through = match last_required_idx {
-                        Some(idx) => idx.max(g_star_idx.min(chain.len().saturating_sub(1))),
-                        None if chain.len() > g_star_idx => g_star_idx,
-                        None => continue,
-                    };
-                    for seg in chain.iter().take(verify_through + 1) {
-                        if seg.batch_count == 0
-                            && !lane_selected_ids.contains(&seg.key.segment_id)
-                            && !lane_proof_ids.contains(&seg.key.segment_id)
+                    // M2 coordinated rotation drains all lanes before sealing generation
+                    // `g_star_idx`, so every commit in generation > `g_star_idx` has
+                    // `commit_ts > target_ts`. Limit both replay and proofs to `0..=g_star_idx`.
+                    let mut selected_meta = Vec::new();
+                    let mut proof_meta = Vec::new();
+                    let mut generations = vec![Vec::new(); g_star_idx + 1];
+                    for lane_id in 0..base.lane_count() {
+                        for (seg, gen_selected) in lane_chains[&lane_id]
+                            .iter()
+                            .take(g_star_idx + 1)
+                            .zip(generations.iter_mut())
                         {
-                            proof_meta.push(seg.clone());
+                            if seg.first_commit_ts.is_some_and(|first| first <= target_ts) {
+                                gen_selected.push(seg.clone());
+                                selected_meta.push(seg.clone());
+                            } else {
+                                proof_meta.push(seg.clone());
+                            }
                         }
                     }
+                    generations.retain(|gen_selected| !gen_selected.is_empty());
+                    selected_meta.sort_by_key(|segment| segment.key.segment_id);
+                    proof_meta.sort_by_key(|segment| segment.key.segment_id);
+                    let selected_ids = selected_meta.iter().map(|s| s.key.segment_id).collect();
+                    let proof_ids = proof_meta.iter().map(|s| s.key.segment_id).collect();
+                    (
+                        selected_ids,
+                        selected_meta,
+                        generations,
+                        proof_ids,
+                        proof_meta,
+                    )
                 }
-                selected_meta.sort_by_key(|segment| segment.key.segment_id);
-                proof_meta.sort_by_key(|segment| segment.key.segment_id);
-                let selected_ids = selected_meta.iter().map(|s| s.key.segment_id).collect();
-                let proof_ids = proof_meta.iter().map(|s| s.key.segment_id).collect();
-                (selected_ids, selected_meta, proof_ids, proof_meta)
-            }
-        };
+            };
         return Ok(PitrRestorePlan {
             repository_id: base.repository_id,
             timeline_id: base.timeline_id,
@@ -1312,6 +1319,7 @@ pub(crate) fn plan_exact_restore(
             base_included_commit_ts: base.included_commit_ts,
             segments,
             segment_metadata,
+            segment_generations,
             proof_segments,
             proof_metadata,
         });
@@ -1380,6 +1388,12 @@ pub(crate) fn plan_exact_restore(
     proof_metadata.sort_by_key(|segment| segment.key.segment_id);
     proof_segments.sort();
 
+    let segment_generations = segment_metadata
+        .iter()
+        .cloned()
+        .map(|segment| vec![segment])
+        .collect();
+
     Ok(PitrRestorePlan {
         repository_id: base.repository_id,
         timeline_id: base.timeline_id,
@@ -1388,6 +1402,7 @@ pub(crate) fn plan_exact_restore(
         base_included_commit_ts: base.included_commit_ts,
         segments: selected,
         segment_metadata,
+        segment_generations,
         proof_segments,
         proof_metadata,
     })
@@ -2446,6 +2461,296 @@ mod tests {
         assert!(
             plan_exact_restore(&base_4l, partial_4l, PitrRestoreTarget::CommitTs(32)).is_err(),
             "L=4 target in incomplete generation must fail closed"
+        );
+    }
+
+    #[test]
+    fn multi_lane_plan_bounds_proofs_to_earliest_proving_generation_and_groups_generations() {
+        use crate::pitr::base::{
+            PITR_BASE_WAL_REPLAY_VERSION, PitrBaseLaneBoundary, PitrBaseTimeAnchor,
+        };
+        use crate::pitr::manifest::{
+            ActiveBoundary, ImmutableBoundary, PersistedChainAnchor, PersistedRecordedAt,
+            PitrWalFormat,
+        };
+        use crate::wal::v8::codec::{WAL_V8_HEADER_FLAG_MULTI_LANE, WalV8Header};
+
+        let repo_id = [11_u8; 16];
+        let timeline = TimelineId([12_u8; 16]);
+        let epoch = ArchiveEpochId([13_u8; 16]);
+        let make_ml_seg =
+            |seg_id: u64, lane_id: u8, pred: ChainAnchor, range: Option<(u64, u64)>| {
+                let flags = WAL_V8_HEADER_FLAG_MULTI_LANE;
+                let header = WalV8Header {
+                    timeline_id: timeline,
+                    archive_epoch_id: epoch,
+                    segment_id: SegmentId(seg_id),
+                    predecessor: pred,
+                    incarnation: [seg_id as u8 + 1; 16],
+                    flags,
+                    lane_id,
+                    lane_count: 2,
+                };
+                let (first_commit_ts, last_commit_ts, batch_count, durable_end, prefix_digest) =
+                    match range {
+                        None => (
+                            None,
+                            None,
+                            0_u64,
+                            4096_u64,
+                            header.initial_prefix_digest().unwrap(),
+                        ),
+                        Some((first, last)) => (
+                            Some(first),
+                            Some(last),
+                            if first == last { 1 } else { 2 },
+                            4 * 4096_u64,
+                            [30 + seg_id as u8; 32],
+                        ),
+                    };
+                let sealed_end = durable_end + 4096;
+                let wal_digest = [80 + seg_id as u8; 32];
+                let seal_digest = [90 + seg_id as u8; 32];
+                SegmentMetadata {
+                    key: SegmentKey {
+                        repository_id: repo_id,
+                        timeline_id: timeline,
+                        archive_epoch_id: epoch,
+                        segment_id: SegmentId(seg_id),
+                    },
+                    wal_format_version: crate::wal::format::WAL_FORMAT_VERSION_V8,
+                    seal_format_version: 3,
+                    immutable_boundary: Some(Box::new(ImmutableBoundary {
+                        active: ActiveBoundary {
+                            timeline_id: timeline.0,
+                            archive_epoch_id: epoch.0,
+                            segment_id: seg_id,
+                            incarnation: header.incarnation,
+                            wal_format: PitrWalFormat::V8,
+                            wal_header_flags: flags,
+                            lane_id,
+                            lane_count: 2,
+                            ticket_end: batch_count,
+                            durable_end,
+                            last_commit_ts: last_commit_ts.unwrap_or(0),
+                            prefix_digest,
+                        },
+                        sealed_end,
+                        terminal_frontier_digest: [100 + seg_id as u8; 32],
+                        wal_digest,
+                    })),
+                    anchor: SegmentAnchor {
+                        segment_id: SegmentId(seg_id),
+                        wal_digest,
+                        seal_digest,
+                    },
+                    predecessor: pred,
+                    first_commit_ts,
+                    last_commit_ts,
+                    batch_count,
+                    logical_bytes: sealed_end,
+                    wal_bytes: sealed_end,
+                    wal_digest,
+                    seal_digest,
+                    source_identity: [110 + seg_id as u8; 32],
+                }
+            };
+
+        let genesis = ChainAnchor::Genesis {
+            archive_epoch_id: epoch,
+        };
+        let base_2l = PitrBaseMetadata {
+            repository_id: repo_id,
+            timeline_id: timeline.0,
+            archive_epoch_id: epoch.0,
+            included_commit_ts: None,
+            boundary_segment_id: 1,
+            boundary_anchor: PersistedChainAnchor::Genesis {
+                archive_epoch_id: epoch.0,
+            },
+            lane_boundaries: BTreeMap::from([
+                (
+                    0,
+                    PitrBaseLaneBoundary {
+                        boundary_segment_id: 1,
+                        boundary_anchor: PersistedChainAnchor::Genesis {
+                            archive_epoch_id: epoch.0,
+                        },
+                    },
+                ),
+                (
+                    1,
+                    PitrBaseLaneBoundary {
+                        boundary_segment_id: 2,
+                        boundary_anchor: PersistedChainAnchor::Genesis {
+                            archive_epoch_id: epoch.0,
+                        },
+                    },
+                ),
+            ]),
+            base_recorded_at: PersistedRecordedAt { secs: 1, nanos: 0 },
+            time_anchor: PitrBaseTimeAnchor::Observed {
+                commit_ts: None,
+                observed_at: PersistedRecordedAt { secs: 1, nanos: 0 },
+            },
+            wal_replay_version: PITR_BASE_WAL_REPLAY_VERSION,
+            compatibility_digest: [9; 32],
+        };
+
+        // Case 1: G0 (L0: 1..100, L1: empty), G1 (L0: 101..200, L1: 150..190), target 100.
+        // G0 already proves target 100; G1 must NOT appear in segments or proof_segments.
+        let l0_g0 = make_ml_seg(1, 0, genesis, Some((1, 100)));
+        let l1_g0_empty = make_ml_seg(2, 1, genesis, None);
+        let l0_g1 = make_ml_seg(3, 0, ChainAnchor::Segment(l0_g0.anchor), Some((101, 200)));
+        let l1_g1 = make_ml_seg(
+            4,
+            1,
+            ChainAnchor::Segment(l1_g0_empty.anchor),
+            Some((150, 190)),
+        );
+        let plan_idle = plan_exact_restore(
+            &base_2l,
+            vec![
+                l0_g0.clone(),
+                l1_g0_empty.clone(),
+                l0_g1.clone(),
+                l1_g1.clone(),
+            ],
+            PitrRestoreTarget::CommitTs(100),
+        )
+        .unwrap();
+        assert_eq!(plan_idle.segments, vec![SegmentId(1)]);
+        assert_eq!(plan_idle.proof_segments, vec![SegmentId(2)]);
+        assert_eq!(plan_idle.segment_generations.len(), 1);
+        assert_eq!(
+            plan_idle.segment_generations[0]
+                .iter()
+                .map(|s| s.key.segment_id)
+                .collect::<Vec<_>>(),
+            vec![SegmentId(1)]
+        );
+
+        // Case 2: G0 (L0: 1..100, L1: 2..80), G1 (L0: 101..200, L1: 150..190), target 90.
+        // Both G0 segments are selected, proof_segments is empty, and G1 is excluded.
+        let l1_g0_nonempty = make_ml_seg(2, 1, genesis, Some((2, 80)));
+        let l1_g1_b = make_ml_seg(
+            4,
+            1,
+            ChainAnchor::Segment(l1_g0_nonempty.anchor),
+            Some((150, 190)),
+        );
+        let segs_both = vec![
+            l0_g0.clone(),
+            l1_g0_nonempty.clone(),
+            l0_g1.clone(),
+            l1_g1_b.clone(),
+        ];
+        let plan_90 =
+            plan_exact_restore(&base_2l, segs_both.clone(), PitrRestoreTarget::CommitTs(90))
+                .unwrap();
+        assert_eq!(plan_90.segments, vec![SegmentId(1), SegmentId(2)]);
+        assert!(plan_90.proof_segments.is_empty());
+        assert_eq!(plan_90.segment_generations.len(), 1);
+
+        // Case 3: Target 180 spans both generations and groups G0 then G1.
+        let plan_180 =
+            plan_exact_restore(&base_2l, segs_both, PitrRestoreTarget::CommitTs(180)).unwrap();
+        assert_eq!(plan_180.segment_generations.len(), 2);
+        assert_eq!(
+            plan_180.segment_generations[0]
+                .iter()
+                .map(|s| s.key.segment_id)
+                .collect::<Vec<_>>(),
+            vec![SegmentId(1), SegmentId(2)]
+        );
+        assert_eq!(
+            plan_180.segment_generations[1]
+                .iter()
+                .map(|s| s.key.segment_id)
+                .collect::<Vec<_>>(),
+            vec![SegmentId(3), SegmentId(4)]
+        );
+
+        // Case 4: ExactRestoreExecutor rejects cross-generation timestamp inversion.
+        let limits = crate::pitr::LIVE_WAL_V5_LIMITS;
+        let encode_v5_wal_and_seal = |mut meta: SegmentMetadata, ts: u64, key: &[u8]| {
+            let mut wal = crate::pitr::encode_v5_file_header(crate::pitr::WalV5Header {
+                wal_format_version: crate::pitr::WAL_V5_VERSION,
+                timeline_id: timeline,
+                archive_epoch_id: epoch,
+                segment_id: meta.key.segment_id,
+                predecessor: meta.predecessor,
+            })
+            .unwrap()
+            .to_vec();
+            wal.extend_from_slice(
+                &crate::pitr::encode_v5_batch(
+                    &WalBatch {
+                        commit_ts: ts,
+                        recorded_at: crate::pitr::RecordedAt { secs: 1, nanos: 0 },
+                        entries: vec![crate::pitr::WalEntry::Put {
+                            key: key.to_vec(),
+                            value: b"v".to_vec(),
+                        }],
+                    },
+                    limits,
+                )
+                .unwrap(),
+            );
+            let seal = b"seal".to_vec();
+            meta.wal_format_version = crate::pitr::WAL_V5_VERSION;
+            meta.seal_format_version = 1;
+            meta.immutable_boundary = None;
+            meta.first_commit_ts = Some(ts);
+            meta.last_commit_ts = Some(ts);
+            meta.batch_count = 1;
+            meta.wal_bytes = wal.len() as u64;
+            meta.logical_bytes = wal.len() as u64;
+            meta.wal_digest =
+                crate::tests::harness::pitr_wal_digest(&wal, crate::pitr::WAL_V5_VERSION);
+            meta.anchor.wal_digest = meta.wal_digest;
+            meta.seal_digest = Sha256::digest(&seal).into();
+            meta.anchor.seal_digest = meta.seal_digest;
+            (meta, wal, seal)
+        };
+        let (exec_g0, exec_g0_wal, exec_g0_seal) = encode_v5_wal_and_seal(l0_g0, 100, b"g0");
+        let (exec_g1, exec_g1_wal, exec_g1_seal) = encode_v5_wal_and_seal(l0_g1, 90, b"g1-bad");
+        let exec_plan = PitrRestorePlan {
+            repository_id: repo_id,
+            timeline_id: timeline.0,
+            archive_epoch_id: epoch.0,
+            target: PitrRestoreTarget::CommitTs(100),
+            base_included_commit_ts: None,
+            segments: vec![exec_g0.key.segment_id, exec_g1.key.segment_id],
+            segment_metadata: vec![exec_g0.clone(), exec_g1.clone()],
+            segment_generations: vec![vec![exec_g0.clone()], vec![exec_g1.clone()]],
+            proof_segments: Vec::new(),
+            proof_metadata: Vec::new(),
+        };
+        let expected =
+            required_source_objects(&base_2l, &[exec_g0.clone(), exec_g1.clone()], &exec_plan)
+                .unwrap();
+        let loaded = expected
+            .iter()
+            .cloned()
+            .map(|object| {
+                let bytes = match (object.segment_id, object.kind) {
+                    (SegmentId(1), ArchiveObjectKind::Wal) => exec_g0_wal.clone(),
+                    (SegmentId(1), ArchiveObjectKind::Seal) => exec_g0_seal.clone(),
+                    (SegmentId(3), ArchiveObjectKind::Wal) => exec_g1_wal.clone(),
+                    (SegmentId(3), ArchiveObjectKind::Seal) => exec_g1_seal.clone(),
+                    _ => unreachable!(),
+                };
+                (object, bytes)
+            })
+            .collect::<Vec<_>>();
+        let mut executor = ExactRestoreExecutor::new_with_sources(exec_plan, Some(expected));
+        let err = executor
+            .run_exact_restore_with_segments(|| Ok(()), &loaded, limits)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("not strictly ordered"),
+            "unexpected cross-generation inversion error: {err:#}"
         );
     }
 }

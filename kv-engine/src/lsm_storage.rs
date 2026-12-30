@@ -64401,6 +64401,197 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn multi_lane_v8_pitr_restore_ignores_corrupted_future_generation_and_accounts_bytes_per_segment()
+    -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let opts = LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo.clone()),
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            wal_v8_lane_count: 2,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let engine = Arc::new(
+            match crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+                KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel)
+            }) {
+                Ok(engine) => engine,
+                Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                    eprintln!(
+                        "skipping multi-lane future-gen corruption test (io_uring unavailable): {error:#}"
+                    );
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            },
+        );
+        crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+            engine.enable_pitr(crate::pitr::api::PitrOptions {
+                repository: repo.clone(),
+                config: crate::pitr::api::PersistedPitrConfig {
+                    archive_interval: std::time::Duration::from_secs(3600),
+                    max_segment_bytes: 256 * 1024,
+                    max_unarchived_bytes: 8 * 1024 * 1024,
+                    max_source_spool_bytes: 16 * 1024 * 1024,
+                },
+                runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+            })
+        })?;
+        suspend_pitr_maintenance_for_test(&engine);
+
+        // G0: 4 sequential puts (sticky lane 0 leaves lane 1 idle).
+        for i in 0..4_u32 {
+            engine.put(format!("g0-{i}").as_bytes(), format!("v0-{i}").as_bytes())?;
+        }
+        let g0_ts = engine.inner.mvcc.as_ref().expect("mvcc").latest_commit_ts();
+        assert!(matches!(
+            engine.create_recovery_point()?,
+            crate::pitr::api::RecoveryPointOutcome::Durable(_)
+        ));
+        let status_g0 = engine.pitr_status(crate::pitr::api::PitrStatusOptions {
+            cursor: None,
+            page_size: std::num::NonZeroUsize::new(16).unwrap(),
+        })?;
+        let interval = &status_g0.recoverable_intervals[0];
+        let selector = crate::pitr::api::RecoverySelector {
+            timeline_id: interval.timeline_id,
+            archive_epoch_id: Some(interval.archive_epoch_id),
+            base_backup_id: None,
+        };
+
+        // G1: concurrent async puts across both lanes.
+        let mut tasks = Vec::new();
+        for i in 0..16_u32 {
+            let eng = Arc::clone(&engine);
+            let k = format!("g1-{i:02}").into_bytes();
+            let v = format!("v1-{i:02}").into_bytes();
+            tasks.push(tokio::spawn(async move { eng.put_async(&k, &v).await }));
+        }
+        for t in tasks {
+            t.await??;
+        }
+        assert!(matches!(
+            engine.create_recovery_point()?,
+            crate::pitr::api::RecoveryPointOutcome::Durable(_)
+        ));
+        engine.close()?;
+
+        // Inspect archived segments from PITR_CATALOG_LOG.
+        let catalog_bytes = std::fs::read(repo.join("PITR_CATALOG_LOG"))?;
+        let replay = crate::pitr::catalog::replay_catalog(&catalog_bytes)?;
+        let mut archived = Vec::new();
+        for record in replay.records {
+            match record {
+                crate::pitr::catalog::PitrCatalogRecord::CommitSegment { metadata } => {
+                    archived.push(metadata);
+                }
+                crate::pitr::catalog::PitrCatalogRecord::RetentionSnapshot(snapshot) => {
+                    archived.extend(snapshot.segments);
+                }
+                crate::pitr::catalog::PitrCatalogRecord::CoverageBreak(_) => {}
+            }
+        }
+        archived.sort_by_key(|m| m.key.segment_id.0);
+        archived.dedup_by_key(|m| m.key);
+        let g0_active = archived
+            .iter()
+            .filter(|m| m.first_commit_ts.is_some_and(|f| f <= g0_ts))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            g0_active.len(),
+            1,
+            "expected exactly one non-empty G0 segment"
+        );
+        let g1_segs = archived
+            .iter()
+            .filter(|m| m.first_commit_ts.is_some_and(|f| f > g0_ts))
+            .collect::<Vec<_>>();
+        assert!(!g1_segs.is_empty(), "expected non-empty G1 segment(s)");
+        let expected_latest_bytes: u64 = g0_active
+            .iter()
+            .chain(g1_segs.iter())
+            .map(|m| m.wal_bytes)
+            .sum();
+
+        // Restore Latest across G0 + G1 and confirm replayed_bytes counts each segment once.
+        let latest_dest = dir.path().join("latest");
+        let latest_outcome = crate::backup::BackupRepository::open(&repo)?.restore_to(
+            crate::pitr::api::RecoveryTarget::Latest,
+            &latest_dest,
+            crate::pitr::api::PitrRestoreOptions {
+                selector,
+                implementations: crate::pitr::api::ImplementationRegistry,
+                executor_threads: std::num::NonZeroUsize::new(1).unwrap(),
+                cache_capacity: 4096,
+                storage: LsmStorageOptions::default_for_test(),
+            },
+        )?;
+        let crate::pitr::api::RestoreToOutcome::Restored(latest_info) = latest_outcome else {
+            anyhow::bail!("expected Restored outcome for Latest, got {latest_outcome:?}");
+        };
+        assert_eq!(latest_info.replayed_batches, 20);
+        assert_eq!(latest_info.replayed_bytes, expected_latest_bytes);
+        let restored_latest = KvEngine::open(&latest_dest, LsmStorageOptions::default_for_test())?;
+        assert_eq!(
+            restored_latest.get(b"g0-0")?.as_deref(),
+            Some(b"v0-0".as_slice())
+        );
+        assert_eq!(
+            restored_latest.get(b"g1-00")?.as_deref(),
+            Some(b"v1-00".as_slice())
+        );
+        restored_latest.close()?;
+
+        // Corrupt every G1 archived WAL file in the repository.
+        for seg in &g1_segs {
+            let wal_name = crate::pitr::archive::archive_object_name(
+                seg.key.timeline_id,
+                seg.key.archive_epoch_id,
+                seg.key.segment_id,
+                crate::pitr::archive::ArchiveObjectKind::Wal,
+                seg.wal_digest,
+            );
+            let path = repo.join("wal").join(wal_name);
+            let mut bytes = std::fs::read(&path)?;
+            bytes[0] ^= 0xFF;
+            std::fs::write(&path, bytes)?;
+        }
+
+        // Restoring to g0_ts must ignore corrupted G1 completely and count G0 wal_bytes once.
+        let g0_dest = dir.path().join("g0_only");
+        let g0_outcome = crate::backup::BackupRepository::open(&repo)?.restore_to(
+            crate::pitr::api::RecoveryTarget::CommitTs(g0_ts),
+            &g0_dest,
+            crate::pitr::api::PitrRestoreOptions {
+                selector,
+                implementations: crate::pitr::api::ImplementationRegistry,
+                executor_threads: std::num::NonZeroUsize::new(1).unwrap(),
+                cache_capacity: 4096,
+                storage: LsmStorageOptions::default_for_test(),
+            },
+        )?;
+        let crate::pitr::api::RestoreToOutcome::Restored(g0_info) = g0_outcome else {
+            anyhow::bail!("expected Restored outcome for g0_ts, got {g0_outcome:?}");
+        };
+        assert_eq!(g0_info.replayed_segments, 1);
+        assert_eq!(g0_info.replayed_batches, 4);
+        assert_eq!(g0_info.replayed_bytes, g0_active[0].wal_bytes);
+        let restored_g0 = KvEngine::open(&g0_dest, LsmStorageOptions::default_for_test())?;
+        for i in 0..4_u32 {
+            assert_eq!(
+                restored_g0.get(format!("g0-{i}").as_bytes())?.as_deref(),
+                Some(format!("v0-{i}").as_bytes())
+            );
+        }
+        assert_eq!(restored_g0.get(b"g1-00")?, None);
+        restored_g0.close()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn legacy_single_lane_backup_metadata_decodes_and_restores_cleanly() -> anyhow::Result<()> {
         let dir = tempdir()?;
@@ -64414,6 +64605,7 @@ mod tests {
         let engine =
             KvEngine::open_with_wal_io_mode(&db, options, crate::wal::WalIoMode::Parallel)?;
         engine.put(b"legacy-k", b"legacy-v")?;
+        engine.put(b"legacy-k2", b"legacy-v2")?;
         let target_ts = engine.inner.mvcc.as_ref().expect("mvcc").latest_commit_ts();
         assert!(matches!(
             engine.create_recovery_point()?,
@@ -64443,26 +64635,45 @@ mod tests {
             "single-lane BACKUP_METADATA must omit lane_boundaries"
         );
 
+        let catalog_bytes = std::fs::read(repo.join("PITR_CATALOG_LOG"))?;
+        let replay = crate::pitr::catalog::replay_catalog(&catalog_bytes)?;
+        let seg_wal_bytes = replay
+            .records
+            .into_iter()
+            .find_map(|r| match r {
+                crate::pitr::catalog::PitrCatalogRecord::CommitSegment { metadata } => {
+                    Some(metadata.wal_bytes)
+                }
+                _ => None,
+            })
+            .expect("archived single-lane segment");
+
         let repository = crate::backup::BackupRepository::open(&repo)?;
         let dest = dir.path().join("restored_legacy");
-        assert!(matches!(
-            repository.restore_to(
-                crate::pitr::api::RecoveryTarget::CommitTs(target_ts),
-                &dest,
-                crate::pitr::api::PitrRestoreOptions {
-                    selector,
-                    implementations: crate::pitr::api::ImplementationRegistry,
-                    executor_threads: std::num::NonZeroUsize::new(1).unwrap(),
-                    cache_capacity: 4096,
-                    storage: LsmStorageOptions::default_for_test(),
-                },
-            )?,
-            crate::pitr::api::RestoreToOutcome::Restored(_)
-        ));
+        let outcome = repository.restore_to(
+            crate::pitr::api::RecoveryTarget::CommitTs(target_ts),
+            &dest,
+            crate::pitr::api::PitrRestoreOptions {
+                selector,
+                implementations: crate::pitr::api::ImplementationRegistry,
+                executor_threads: std::num::NonZeroUsize::new(1).unwrap(),
+                cache_capacity: 4096,
+                storage: LsmStorageOptions::default_for_test(),
+            },
+        )?;
+        let crate::pitr::api::RestoreToOutcome::Restored(info) = outcome else {
+            anyhow::bail!("expected Restored outcome for legacy single-lane, got {outcome:?}");
+        };
+        assert_eq!(info.replayed_batches, 2);
+        assert_eq!(info.replayed_bytes, seg_wal_bytes);
         let restored = KvEngine::open(&dest, LsmStorageOptions::default_for_test())?;
         assert_eq!(
             restored.get(b"legacy-k")?.as_deref(),
             Some(b"legacy-v".as_slice())
+        );
+        assert_eq!(
+            restored.get(b"legacy-k2")?.as_deref(),
+            Some(b"legacy-v2".as_slice())
         );
         restored.close()?;
         Ok(())

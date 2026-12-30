@@ -566,6 +566,7 @@ pub struct RestoreToInfo {
     pub selected_interval: RecoveryInterval,
     pub replayed_segments: u64,
     pub replayed_batches: u64,
+    /// Total physical WAL bytes across replayed segments, counted once per segment.
     pub replayed_bytes: u64,
 }
 
