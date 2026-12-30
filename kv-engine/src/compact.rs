@@ -144,8 +144,8 @@ pub enum CompactionTask {
     Leveled(LeveledCompactionTask),
     Tiered(TieredCompactionTask),
     Simple(SimpleLeveledCompactionTask),
-    /// only used when only have l0, l1 levels, so when used, always compact_to_bottom_level = true
-    /// by default
+    /// Compacts L0 and L1 into L1. Treated as a bottom-level compaction only
+    /// when no lower levels/tiers hold SSTs or range-only SSTs.
     ForceFullCompaction {
         l0_sstables: Vec<usize>,
         l1_sstables: Vec<usize>,
@@ -779,11 +779,23 @@ impl LsmStorageInner {
         }
     }
 
-    fn compact(&self, task: &CompactionTask) -> CompactResult {
-        #[cfg(test)]
-        if let Some(hook) = self.compaction_entered_hook.lock().clone() {
-            hook();
+    fn compact_to_bottom_level_for_state(state: &LsmStorageState, task: &CompactionTask) -> bool {
+        match task {
+            CompactionTask::ForceFullCompaction { .. } => {
+                let target_level = state.levels.first().map(|(lvl, _)| *lvl).unwrap_or(1);
+                let lower_levels_empty = state.levels.iter().skip(1).all(|(_, ids)| ids.is_empty());
+                let lower_range_only_empty = state
+                    .range_only_ssts
+                    .iter()
+                    .all(|(lvl, ids)| *lvl == target_level || ids.is_empty());
+
+                lower_levels_empty && lower_range_only_empty
+            }
+            _ => task.compact_to_bottom_level(),
         }
+    }
+
+    fn compact(&self, task: &CompactionTask) -> CompactResult {
         let state = self.state.load_full();
         let (merged_fragments, lower_level) = self.collect_compaction_fragments(&state, task);
         let (point_ssts, vlog_ids, apply_filters, output_ranges, gc_dropped_fragments) =
@@ -972,7 +984,7 @@ impl LsmStorageInner {
             } => self.compact_from_l0_l1(
                 l0_sstables,
                 l1_sstables,
-                task.compact_to_bottom_level(),
+                Self::compact_to_bottom_level_for_state(state, task),
                 task.is_upper_level_compaction(),
                 merged_fragments.to_vec(),
             )?,
@@ -2161,6 +2173,11 @@ impl LsmStorageInner {
                 crate::chaos::failpoint::fail_point!(
                     "compaction.after_output_sync_before_manifest"
                 );
+            }
+
+            #[cfg(test)]
+            if let Some(hook) = self.compaction_entered_hook.lock().clone() {
+                hook();
             }
 
             let manifest_record = ManifestRecord::CompactionV4(

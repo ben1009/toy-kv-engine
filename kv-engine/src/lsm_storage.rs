@@ -1313,6 +1313,14 @@ impl ManifestRecoveryState<'_> {
             } => {
                 self.input_ids_buf
                     .extend(l0_sstables.iter().chain(l1_sstables.iter()).copied());
+                if let Some((_, ro_ids_in_state)) = self
+                    .state
+                    .range_only_ssts
+                    .iter()
+                    .find(|(lvl, _)| *lvl == level)
+                {
+                    self.input_ids_buf.extend(ro_ids_in_state.iter().copied());
+                }
             }
             CompactionTask::Leveled(t) => {
                 self.input_ids_buf.extend(
@@ -6445,7 +6453,8 @@ impl KvEngine {
         let priority = controller.priority_handle();
         let transfer_mode = controller.transfer_mode_handle();
         let mut archiver = self.pitr_archiver.lock();
-        if archiver.is_none() {
+        if archiver.is_none() || state.mode == crate::pitr::manifest::PitrMode::PublicationUncertain
+        {
             *archiver = Some(
                 crate::pitr::archiver::PitrArchiver::new_with_runtime_handles(
                     &repository_path,
@@ -67869,6 +67878,7 @@ mod tests {
             assert_worker_count(&engine, lane_count, worker_count);
 
             let payload = vec![b'x'; 900];
+            let mut expected = std::collections::BTreeMap::<Vec<u8>, Vec<u8>>::new();
             // Phase 1: sustained concurrent writes + batch/delete + readers until >= 3 rotations.
             let phase1_target = initial_next_seg + 3_u64 * u64::from(lane_count);
             let mut round = 0_u32;
@@ -67880,6 +67890,7 @@ mod tests {
                     let eng = Arc::clone(&engine);
                     let val = payload.clone();
                     tasks.push(tokio::spawn(async move {
+                        let mut written = Vec::with_capacity(12);
                         for j in 0..12_u32 {
                             let key = format!("p1-r{round:02}-t{t}-k{j:02}").into_bytes();
                             let deadline =
@@ -67897,9 +67908,15 @@ mod tests {
                                     Err(err) => return Err(err),
                                 }
                             }
+                            written.push((key, val.clone()));
                         }
-                        Ok::<(), anyhow::Error>(())
+                        Ok::<_, anyhow::Error>(written)
                     }));
+                }
+                for task in tasks {
+                    for (key, val) in task.await?? {
+                        expected.insert(key, val);
+                    }
                 }
                 let batch_k0 = format!("b1-r{round:02}-0").into_bytes();
                 let batch_k1 = format!("b1-r{round:02}-1").into_bytes();
@@ -67911,10 +67928,10 @@ mod tests {
                         WriteBatchRecord::Del(&batch_del),
                     ])
                 })?;
+                expected.insert(batch_k0.clone(), payload.clone());
+                expected.insert(batch_k1, payload.clone());
+                expected.remove(&batch_del);
                 let _ = engine.get(&batch_k0)?;
-                for task in tasks {
-                    task.await??;
-                }
                 round += 1;
             }
             // Ensure at least 3 coordinated rotations occurred above initial generation.
@@ -67937,7 +67954,12 @@ mod tests {
             );
             wait_settled(&engine).await?;
             assert_worker_count(&engine, lane_count, worker_count);
-            let mid_model = dump_all(&engine)?;
+            let expected_mid = expected.clone();
+            assert_eq!(
+                dump_all(&engine)?,
+                expected_mid,
+                "live Phase 1 state diverged from independent model for {lane_count}L{worker_count}W"
+            );
             std::thread::sleep(std::time::Duration::from_millis(20));
             let mid_wall = std::time::SystemTime::now();
             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -67968,6 +67990,7 @@ mod tests {
                     let eng = Arc::clone(&engine);
                     let val = payload2.clone();
                     tasks.push(tokio::spawn(async move {
+                        let mut written = Vec::with_capacity(10);
                         for j in 0..10_u32 {
                             let key = format!("p2-r{round2:02}-t{t}-k{j:02}").into_bytes();
                             let deadline =
@@ -67985,8 +68008,9 @@ mod tests {
                                     Err(err) => return Err(err),
                                 }
                             }
+                            written.push((key, val.clone()));
                         }
-                        Ok::<(), anyhow::Error>(())
+                        Ok::<_, anyhow::Error>(written)
                     }));
                 }
                 retry_sync(|| {
@@ -67995,14 +68019,25 @@ mod tests {
                         b"overwritten-in-p2",
                     )])
                 })?;
+                expected.insert(b"b1-r00-0".to_vec(), b"overwritten-in-p2".to_vec());
                 retry_sync(|| {
                     engine.write_batch(&[WriteBatchRecord::DelRange(
                         b"p1-r00-t1-k00".as_slice(),
                         b"p1-r00-t1-k05",
                     )])
                 })?;
+                assert!(
+                    engine.get(b"p1-r00-t1-k02")?.is_none(),
+                    "p1-r00-t1-k02 must be hidden immediately after DelRange returns"
+                );
+                expected.retain(|k, _| {
+                    !(k.as_slice() >= b"p1-r00-t1-k00".as_slice()
+                        && k.as_slice() < b"p1-r00-t1-k05".as_slice())
+                });
                 for task in tasks {
-                    task.await??;
+                    for (key, val) in task.await?? {
+                        expected.insert(key, val);
+                    }
                 }
                 round2 += 1;
             }
@@ -68010,7 +68045,15 @@ mod tests {
                 let _ = engine.rotate_v8_multi_lane_active_segment(None, false)?;
                 assert_worker_count(&engine, lane_count, worker_count);
             }
+            assert!(
+                engine.get(b"p1-r00-t1-k02")?.is_none(),
+                "p1-r00-t1-k02 must remain hidden after Phase 2 rotations"
+            );
             engine.force_full_compaction()?;
+            assert!(
+                engine.get(b"p1-r00-t1-k02")?.is_none(),
+                "p1-r00-t1-k02 must remain hidden after force_full_compaction"
+            );
             assert!(matches!(
                 engine.create_recovery_point()?,
                 crate::pitr::api::RecoveryPointOutcome::Durable(_)
@@ -68035,15 +68078,22 @@ mod tests {
                 has_level_ssts,
                 "expected compaction to produce L1+ SSTs for {lane_count}L{worker_count}W"
             );
-            let final_model = dump_all(&engine)?;
+            let expected_final = expected;
             assert_eq!(
-                final_model.get(b"b1-r00-0".as_slice()).map(Vec::as_slice),
+                expected_final
+                    .get(b"b1-r00-0".as_slice())
+                    .map(Vec::as_slice),
                 Some(b"overwritten-in-p2".as_slice()),
-                "Phase 2 overwrite must be present in final_model"
+                "Phase 2 overwrite must be present in expected_final"
             );
             assert!(
-                !final_model.contains_key(b"p1-r00-t1-k02".as_slice()),
-                "Phase 2 DelRange must have removed p1-r00-t1-k02"
+                !expected_final.contains_key(b"p1-r00-t1-k02".as_slice()),
+                "Phase 2 DelRange must have removed p1-r00-t1-k02 from expected_final"
+            );
+            assert_eq!(
+                dump_all(&engine)?,
+                expected_final,
+                "live Phase 2 state diverged from independent model for {lane_count}L{worker_count}W"
             );
             engine.close()?;
 
@@ -68054,7 +68104,7 @@ mod tests {
                 "expected only active generation PITR WAL files ({lane_count}), found {wal_files:?}"
             );
 
-            // Clean reopen must match final_model 100% and preserve worker count.
+            // Clean reopen must match expected_final 100% and preserve worker count.
             let reopened =
                 crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(worker_count, || {
                     KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel)
@@ -68062,27 +68112,27 @@ mod tests {
             assert_worker_count(&reopened, lane_count, worker_count);
             assert_eq!(
                 dump_all(&reopened)?,
-                final_model,
-                "reopened DB diverged for {lane_count}L{worker_count}W"
+                expected_final,
+                "reopened DB diverged from independent model for {lane_count}L{worker_count}W"
             );
             reopened.close()?;
 
-            // Restore mid_ts, mid_wall, and Latest and compare 100%.
-            for (name, target, expected) in [
+            // Restore mid_ts, mid_wall, and Latest and compare 100% against independent model.
+            for (name, target, expected_model) in [
                 (
                     "mid_ts",
                     crate::pitr::api::RecoveryTarget::CommitTs(mid_ts),
-                    &mid_model,
+                    &expected_mid,
                 ),
                 (
                     "mid_wall",
                     crate::pitr::api::RecoveryTarget::AtOrBeforeSystemTime(mid_wall),
-                    &mid_model,
+                    &expected_mid,
                 ),
                 (
                     "latest",
                     crate::pitr::api::RecoveryTarget::Latest,
-                    &final_model,
+                    &expected_final,
                 ),
             ] {
                 let dest = dir.path().join(format!("restore_{name}"));
@@ -68104,8 +68154,8 @@ mod tests {
                 let restored = KvEngine::open(&dest, LsmStorageOptions::default_for_test())?;
                 assert_eq!(
                     &dump_all(&restored)?,
-                    expected,
-                    "restore {name} diverged for {lane_count}L{worker_count}W"
+                    expected_model,
+                    "restore {name} diverged from independent model for {lane_count}L{worker_count}W"
                 );
                 restored.close()?;
             }
@@ -68349,25 +68399,48 @@ mod tests {
             crate::pitr::api::RecoveryPointOutcome::Durable(_)
         ));
 
-        // Simulate repository unavailability during Gen 1 and Gen 2 rotations + flushes.
-        let saved_archiver = engine.pitr_archiver.lock().take();
-        assert!(saved_archiver.is_some());
+        // Simulate repository unavailability while keeping the archiver attached so the
+        // real background archive worker exercises the repository-offline failure path.
+        assert!(engine.pitr_archiver.lock().is_some());
         std::fs::rename(&repo, &repo_offline)?;
 
-        for g in 1..=2_u32 {
-            for i in 0..8_u32 {
-                engine.put(
-                    format!("af-g{g}-k{i}").as_bytes(),
-                    format!("v{g}-{i}").as_bytes(),
-                )?;
-            }
-            assert!(engine.rotate_v8_multi_lane_active_segment(None, false)?);
-            while !engine.inner.state.load().imm_memtables.is_empty() {
-                engine.inner.force_flush_next_imm_memtable()?;
-            }
+        // Gen 1: write, rotate, and flush while the repository is offline.
+        for i in 0..8_u32 {
+            engine.put(
+                format!("af-g1-k{i}").as_bytes(),
+                format!("v1-{i}").as_bytes(),
+            )?;
+        }
+        assert!(engine.rotate_v8_multi_lane_active_segment(None, false)?);
+        while !engine.inner.state.load().imm_memtables.is_empty() {
+            engine.inner.force_flush_next_imm_memtable()?;
         }
 
-        // All 4 unarchived obligations (2 gens * 2 lanes) must remain Sealed and on disk.
+        // Wait for the background archive worker to fail against the offline repository
+        // and transition PITR mode to PublicationUncertain. Note the worker intentionally
+        // requeues the failed item (`is_idle()` stays false) so it is not dropped.
+        let fault_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let mode = engine.pitr_manifest_state.lock().mode;
+            let has_err = engine.pitr_last_archive_error.lock().is_some();
+            let in_flight = engine
+                .pitr_archive_in_flight
+                .load(std::sync::atomic::Ordering::Acquire);
+            if mode == crate::pitr::manifest::PitrMode::PublicationUncertain
+                && has_err
+                && !in_flight
+            {
+                break;
+            }
+            if std::time::Instant::now() >= fault_deadline {
+                anyhow::bail!(
+                    "timed out waiting for offline archive fault (mode={mode:?}, has_err={has_err}, in_flight={in_flight})"
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        // Both Gen 1 obligations (2 lanes) must remain Sealed and on disk.
         let offline_state = engine.pitr_manifest_state.lock().clone();
         let obs_debug: Vec<_> = offline_state
             .obligations
@@ -68376,7 +68449,7 @@ mod tests {
             .collect();
         assert_eq!(
             offline_state.obligations.len(),
-            4,
+            2,
             "obligations={obs_debug:?}"
         );
         for (&seg_id, ob) in &offline_state.obligations {
@@ -68394,8 +68467,16 @@ mod tests {
             );
         }
 
+        // Further coordinated rotation while PublicationUncertain must fail closed.
+        assert!(
+            engine
+                .rotate_v8_multi_lane_active_segment(None, false)
+                .is_err(),
+            "rotation must fail closed while PITR mode is PublicationUncertain"
+        );
+
         // While the repository is offline, pitr_status must fail closed instead of
-        // advertising unarchived Gen 1/2.
+        // advertising unarchived Gen 1.
         assert!(
             engine
                 .pitr_status(crate::pitr::api::PitrStatusOptions {
@@ -68406,8 +68487,8 @@ mod tests {
             "pitr_status must fail closed while the repository is offline"
         );
 
-        // Restore repository and reattach archiver; before resume completes,
-        // recoverable_intervals must still be bounded at Gen 0.
+        // Restore repository; before resume completes, recoverable_intervals must still
+        // be bounded at Gen 0.
         std::fs::rename(&repo_offline, &repo)?;
         let restored_status = engine.pitr_status(crate::pitr::api::PitrStatusOptions {
             cursor: None,
@@ -68424,11 +68505,15 @@ mod tests {
             base_backup_id: None,
         };
 
-        *engine.pitr_archiver.lock() = saved_archiver;
         assert!(matches!(
             engine.resume_pitr(&repo)?,
             crate::pitr::api::PitrResumeOutcome::Resumed
         ));
+        assert_eq!(
+            engine.pitr_manifest_state.lock().mode,
+            crate::pitr::manifest::PitrMode::Enabled,
+            "resume_pitr must restore Enabled mode after repository returns"
+        );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
             let state = engine.pitr_manifest_state.lock().clone();
@@ -68437,14 +68522,55 @@ mod tests {
             }
             let _ = engine.reconcile_durable_archive_obligations(state)?;
             if std::time::Instant::now() >= deadline {
-                anyhow::bail!("timed out draining recovered multi-lane archive obligations");
+                anyhow::bail!("timed out draining recovered Gen 1 archive obligations");
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        // Gen 2: verify sustained writes, rotation, flush, and archival recover cleanly.
+        for i in 0..8_u32 {
+            engine.put(
+                format!("af-g2-k{i}").as_bytes(),
+                format!("v2-{i}").as_bytes(),
+            )?;
+        }
+        assert!(engine.rotate_v8_multi_lane_active_segment(None, false)?);
+        while !engine.inner.state.load().imm_memtables.is_empty() {
+            engine.inner.force_flush_next_imm_memtable()?;
         }
         assert!(matches!(
             engine.create_recovery_point()?,
             crate::pitr::api::RecoveryPointOutcome::Durable(_)
         ));
+        while !engine.inner.state.load().imm_memtables.is_empty() {
+            engine.inner.force_flush_next_imm_memtable()?;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let state = engine.pitr_manifest_state.lock().clone();
+            if state.obligations.is_empty() {
+                break;
+            }
+            let _ = engine.reconcile_durable_archive_obligations(state)?;
+            if std::time::Instant::now() >= deadline {
+                let st = engine.pitr_manifest_state.lock().clone();
+                let obs: Vec<_> = st
+                    .obligations
+                    .iter()
+                    .map(|(&id, ob)| (id, ob.lane_id, ob.state))
+                    .collect();
+                let imm_len = engine.inner.state.load().imm_memtables.len();
+                let last_err = engine.pitr_last_archive_error.lock().clone();
+                let pub_unk = engine
+                    .pitr_publication_unknown
+                    .load(std::sync::atomic::Ordering::Acquire);
+                anyhow::bail!(
+                    "timed out draining Gen 2 archive obligations (mode={:?}, obs={obs:?}, imm_len={imm_len}, pub_unk={pub_unk}, last_err={last_err:?})",
+                    st.mode
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         engine.close()?;
 
         // PITR Latest restore must contain Gen 0, Gen 1, and Gen 2 keys.
@@ -68566,8 +68692,9 @@ mod tests {
                     let ready = hook_root.join("ready.marker");
                     std::fs::write(&tmp, "compaction").expect("write ready.marker.tmp");
                     std::fs::rename(&tmp, &ready).expect("publish ready.marker");
-                    // Keep this thread inside compact() while the parent delivers SIGKILL.
-                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    // Block the compaction thread after output SSTs are synced and before
+                    // manifest commit until the parent delivers SIGKILL.
+                    std::thread::sleep(std::time::Duration::from_secs(30));
                 }
             }));
 
