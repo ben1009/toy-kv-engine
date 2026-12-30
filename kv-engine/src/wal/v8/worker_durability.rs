@@ -113,6 +113,11 @@ impl WorkerLocalDurabilityState {
         self.durable_ticket_end
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_durable_ticket_end_for_test(&mut self, durable_ticket_end: u64) {
+        self.durable_ticket_end = durable_ticket_end;
+    }
+
     pub(crate) fn durable_prefix_digest(&self) -> WalV8Digest {
         self.durable_prefix_digest
     }

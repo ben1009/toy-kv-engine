@@ -405,6 +405,15 @@ impl MultiLaneV8Wal {
             .all(|slot| slot.owner.header().supports_packed_data())
     }
 
+    #[cfg(feature = "bench")]
+    pub(crate) fn placement_gate_diagnostics(&self) -> crate::wal::WalV8PlacementGateDiagnostics {
+        let mut total = crate::wal::WalV8PlacementGateDiagnostics::default();
+        for slot in &self.lanes {
+            total.saturating_add_assign(slot.owner.placement_gate_diagnostics());
+        }
+        total
+    }
+
     #[cfg(test)]
     pub(crate) fn admission_locked(&self, lane_id: u8) -> Result<bool> {
         Ok(self.slot(lane_id)?.admission.is_locked())

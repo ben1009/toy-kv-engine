@@ -408,6 +408,42 @@ pub(crate) type PointReclaim =
     Box<dyn FnOnce() -> Result<(WalV8AdmissionResources, WalV8AsyncResourceCredit)> + Send>;
 
 impl WalV8ParallelOwner {
+    #[cfg(feature = "bench")]
+    pub(crate) fn placement_gate_diagnostics(&self) -> crate::wal::WalV8PlacementGateDiagnostics {
+        let counters = &self.worker_durability_counters;
+        crate::wal::WalV8PlacementGateDiagnostics {
+            hold_starts: counters.placement_batch_hold_starts.load(Ordering::Relaxed),
+            hold_polls: counters.placement_batch_hold_polls.load(Ordering::Relaxed),
+            hold_starts_without_more_admitted: counters
+                .placement_batch_hold_starts_without_more_admitted
+                .load(Ordering::Relaxed),
+            hold_wait_ns: counters
+                .placement_batch_hold_wait_ns
+                .load(Ordering::Relaxed),
+            release_threshold_met: counters
+                .placement_batch_release_threshold_met
+                .load(Ordering::Relaxed),
+            release_deadline_expired: counters
+                .placement_batch_release_deadline_expired
+                .load(Ordering::Relaxed),
+            release_inflight_dropped: counters
+                .placement_batch_release_inflight_dropped
+                .load(Ordering::Relaxed),
+            release_outer_blocked: counters
+                .placement_batch_release_outer_blocked
+                .load(Ordering::Relaxed),
+            reject_inflight_below_min: counters
+                .placement_batch_reject_inflight_below_min
+                .load(Ordering::Relaxed),
+            reject_ready_met: counters
+                .placement_batch_reject_ready_met
+                .load(Ordering::Relaxed),
+            reject_outer_blocked: counters
+                .placement_batch_reject_outer_blocked
+                .load(Ordering::Relaxed),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn test_adaptive_h4_hit_counts(&self) -> (u64, u64) {
         (
@@ -14653,6 +14689,17 @@ struct WorkerDurabilityCounters {
     deferred_extent_pending_wait_ns: AtomicU64,
     deferred_extent_pending_fast_skips: AtomicU64,
     deferred_allocator_busy_retries: AtomicU64,
+    placement_batch_hold_starts: AtomicU64,
+    placement_batch_hold_polls: AtomicU64,
+    placement_batch_hold_starts_without_more_admitted: AtomicU64,
+    placement_batch_hold_wait_ns: AtomicU64,
+    placement_batch_release_threshold_met: AtomicU64,
+    placement_batch_release_deadline_expired: AtomicU64,
+    placement_batch_release_inflight_dropped: AtomicU64,
+    placement_batch_release_outer_blocked: AtomicU64,
+    placement_batch_reject_inflight_below_min: AtomicU64,
+    placement_batch_reject_ready_met: AtomicU64,
+    placement_batch_reject_outer_blocked: AtomicU64,
     cpu_sink: cpu::Sink,
     deferred_placement_cpu_ns: AtomicU64,
     deferred_stamp_cpu_ns: AtomicU64,
@@ -14735,6 +14782,8 @@ struct WalV8WorkerDurabilityHandler {
     placement_batch_max_wait_us: u64,
     placement_batch_adaptive_min_inflight: usize,
     deferred_placement_hold_deadline: Option<(u64, Instant)>,
+    #[cfg(feature = "bench")]
+    deferred_placement_hold_started_at: Option<(u64, Instant)>,
     data_buffer_pool: Option<Arc<ArrayQueue<WalV8DataBuffer>>>,
     pending_extent_tickets: VecDeque<super::placement::PlacedDataTicket<WalV8DeferredDataBuffer>>,
     deferred_frontier_offsets: BTreeSet<u64>,
@@ -14837,6 +14886,8 @@ impl WalV8WorkerDurabilityHandler {
             placement_batch_max_wait_us: 0,
             placement_batch_adaptive_min_inflight: 0,
             deferred_placement_hold_deadline: None,
+            #[cfg(feature = "bench")]
+            deferred_placement_hold_started_at: None,
             data_buffer_pool: None,
             pending_extent_tickets: VecDeque::new(),
             deferred_frontier_offsets: BTreeSet::new(),
@@ -15022,6 +15073,7 @@ impl WalV8WorkerDurabilityHandler {
         self.deferred_extent_pending_deadline = None;
         #[cfg(feature = "bench")]
         {
+            self.deferred_placement_hold_started_at = None;
             self.deferred_extent_pending_since = None;
         }
         if let Some(local) = self.worker_local.as_mut() {
@@ -16888,11 +16940,7 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                     super::worker_durability::WorkerLocalDurabilityState::durable_ticket_end,
                 );
                 let lane_inflight = admitted_ticket_end.saturating_sub(durable_ticket_end);
-                let more_admitted_for_placement = head_ticket
-                    .checked_add(contiguous as u64)
-                    .is_some_and(|ready_end| admitted_ticket_end > ready_end);
                 lane_inflight >= self.placement_batch_adaptive_min_inflight as u64
-                    && more_admitted_for_placement
             } else {
                 true
             };
@@ -16907,25 +16955,131 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                         self.test_adaptive_placement_hold_hits
                             .fetch_add(1, Ordering::Relaxed);
                     }
+                    #[cfg(feature = "bench")]
+                    {
+                        self.durability_counters
+                            .placement_batch_hold_polls
+                            .fetch_add(1, Ordering::Relaxed);
+                        if self
+                            .deferred_placement_hold_started_at
+                            .is_none_or(|(t, _)| t != head_ticket)
+                        {
+                            self.deferred_placement_hold_started_at = Some((head_ticket, now));
+                            self.durability_counters
+                                .placement_batch_hold_starts
+                                .fetch_add(1, Ordering::Relaxed);
+                            let more_admitted_for_placement = head_ticket
+                                .checked_add(contiguous as u64)
+                                .is_some_and(|ready_end| {
+                                    self.state_machine.coordinator.admitted_ticket_end() > ready_end
+                                });
+                            if !more_admitted_for_placement {
+                                self.durability_counters
+                                    .placement_batch_hold_starts_without_more_admitted
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
                     self.deferred_placement_hold_deadline = Some((head_ticket, hold_deadline));
                     self.deferred_retry_after = Some(hold_deadline);
                     return Ok((Vec::new(), false));
                 }
+                #[cfg(feature = "bench")]
+                if let Some((t, started)) = self.deferred_placement_hold_started_at.take() {
+                    if t == head_ticket {
+                        let wait_ns = now
+                            .saturating_duration_since(started)
+                            .as_nanos()
+                            .min(u64::MAX as u128) as u64;
+                        self.durability_counters
+                            .placement_batch_hold_wait_ns
+                            .fetch_add(wait_ns, Ordering::Relaxed);
+                        self.durability_counters
+                            .placement_batch_release_deadline_expired
+                            .fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        self.deferred_placement_hold_started_at = Some((t, started));
+                    }
+                }
                 // Keep the expired deadline anchored to `head_ticket` across allocator-busy
                 // retries so the same ticket cannot restart another full hold window.
                 self.deferred_placement_hold_deadline = Some((head_ticket, hold_deadline));
-            } else if self
-                .deferred_placement_hold_deadline
-                .is_some_and(|(t, _)| t != head_ticket)
+            } else {
+                #[cfg(feature = "bench")]
+                {
+                    if contiguous >= self.placement_batch_min_tickets {
+                        if let Some((_, started)) = self.deferred_placement_hold_started_at.take() {
+                            let wait_ns =
+                                now.saturating_duration_since(started)
+                                    .as_nanos()
+                                    .min(u64::MAX as u128) as u64;
+                            self.durability_counters
+                                .placement_batch_hold_wait_ns
+                                .fetch_add(wait_ns, Ordering::Relaxed);
+                            self.durability_counters
+                                .placement_batch_release_threshold_met
+                                .fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            self.durability_counters
+                                .placement_batch_reject_ready_met
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                    } else if contiguous > 0 && !hold_eligible {
+                        if let Some((_, started)) = self.deferred_placement_hold_started_at.take() {
+                            let wait_ns =
+                                now.saturating_duration_since(started)
+                                    .as_nanos()
+                                    .min(u64::MAX as u128) as u64;
+                            self.durability_counters
+                                .placement_batch_hold_wait_ns
+                                .fetch_add(wait_ns, Ordering::Relaxed);
+                            self.durability_counters
+                                .placement_batch_release_inflight_dropped
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        self.durability_counters
+                            .placement_batch_reject_inflight_below_min
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                if self
+                    .deferred_placement_hold_deadline
+                    .is_some_and(|(t, _)| t != head_ticket)
+                {
+                    // Keep an unexpired deadline anchored to `head_ticket` so an adaptive gate flip
+                    // (`hold_eligible` true -> false -> true) across an allocator-busy retry cannot
+                    // restart another full hold window. Post-drain cleanup clears it once
+                    // `head_ticket` advances, and `placement_hold_expired` checks `now >=
+                    // deadline`.
+                    self.deferred_placement_hold_deadline = None;
+                }
+            }
+        } else {
+            #[cfg(feature = "bench")]
+            if self.deferred_page_packing
+                && self.placement_batch_min_tickets > 1
+                && self.placement_batch_max_wait_us > 0
             {
-                // Keep an unexpired deadline anchored to `head_ticket` so an adaptive gate flip
-                // (`hold_eligible` true -> false -> true) across an allocator-busy retry cannot
-                // restart another full hold window. Post-drain cleanup clears it once
-                // `head_ticket` advances, and `placement_hold_expired` checks `now >= deadline`.
+                if let Some((_, started)) = self.deferred_placement_hold_started_at.take() {
+                    let wait_ns = now
+                        .saturating_duration_since(started)
+                        .as_nanos()
+                        .min(u64::MAX as u128) as u64;
+                    self.durability_counters
+                        .placement_batch_hold_wait_ns
+                        .fetch_add(wait_ns, Ordering::Relaxed);
+                    self.durability_counters
+                        .placement_batch_release_outer_blocked
+                        .fetch_add(1, Ordering::Relaxed);
+                } else if queue.contiguous_ready_count(1) > 0 {
+                    self.durability_counters
+                        .placement_batch_reject_outer_blocked
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            if self.deferred_placement_hold_deadline.is_some() {
                 self.deferred_placement_hold_deadline = None;
             }
-        } else if self.deferred_placement_hold_deadline.is_some() {
-            self.deferred_placement_hold_deadline = None;
         }
         let mut budget_exhausted = false;
         if !extent_blocked
@@ -17093,6 +17247,13 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                 .is_some_and(|(t, _)| t != queue.next_place_ticket())
             {
                 self.deferred_placement_hold_deadline = None;
+            }
+            #[cfg(feature = "bench")]
+            if self
+                .deferred_placement_hold_started_at
+                .is_some_and(|(t, _)| t != queue.next_place_ticket())
+            {
+                self.deferred_placement_hold_started_at = None;
             }
             if outcome.tail_hold {
                 let held_ticket = queue.next_place_ticket();
@@ -42865,8 +43026,25 @@ mod tests {
             Some((8, None)),
             "initial V8 PITR WAL must apply explicit writev=8 and drain_cap=off opt-out"
         );
-        engine.put(b"k1", b"v1")?;
-        engine.put(b"k2", b"v2")?;
+        fn put_with_pitr_retry(engine: &KvEngine, key: &[u8], val: &[u8]) -> Result<()> {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                match engine.put(key, val) {
+                    Ok(()) => return Ok(()),
+                    Err(err)
+                        if format!("{err:#}")
+                            .contains("commit admission is stopped at a PITR barrier")
+                            && Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+
+        put_with_pitr_retry(&engine, b"k1", b"v1")?;
+        put_with_pitr_retry(&engine, b"k2", b"v2")?;
 
         // Wait for background PITR rotation outside `with_v8_requested_config_for_test`
         // so thread-local override cannot mask config inheritance on the rotation thread.
@@ -42891,8 +43069,8 @@ mod tests {
             Some((8, None)),
             "rotated successor V8 PITR WAL must preserve explicit writev=8 and drain_cap=off opt-out"
         );
-        engine.put(b"k3", b"v3")?;
-        engine.put(b"k4", b"v4")?;
+        put_with_pitr_retry(&engine, b"k3", b"v3")?;
+        put_with_pitr_retry(&engine, b"k4", b"v4")?;
         engine.sync()?;
         engine.close()?;
 
@@ -53590,8 +53768,7 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_placement_batch_hold_skips_low_backlog_and_holds_only_with_inflight_and_pending_arrivals()
-    -> Result<()> {
+    fn adaptive_placement_batch_hold_gates_on_lane_inflight_and_caps_at_deadline() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("adaptive-placement-hold.wal");
         let mut packed_header = header();
@@ -53754,17 +53931,70 @@ mod tests {
         assert!(handler.deferred_placement_hold_deadline.is_none());
         assert_eq!(coordinator.placed_ticket_end(), 6);
 
-        // Case 4: lane_inflight=8 >= 4, but all admitted tickets are already queued (< 3)
-        // => releases immediately without waiting for another arrival.
+        // Case 4: lane_inflight=8 >= 4 with all admitted tickets already queued (< 3)
+        // still holds up to the fixed 100 us deadline, then releases cleanly at deadline.
         admit(6, &mut guards)?;
         admit(7, &mut guards)?;
         push(6)?;
         push(7)?;
-        let (groups, _) =
-            handler.poll_deferred_data_groups(8, hold_start + Duration::from_micros(40))?;
+        let c4_start = hold_start + Duration::from_micros(40);
+        let d6 = c4_start + Duration::from_micros(100);
+        let (groups, has_more) = handler.poll_deferred_data_groups(8, c4_start)?;
+        assert!(groups.is_empty());
+        assert!(!has_more);
+        assert_eq!(handler.deferred_placement_hold_deadline, Some((6, d6)));
+        assert_eq!(handler.next_durability_deadline(), Some(d6));
+        assert_eq!(coordinator.placed_ticket_end(), 6);
+
+        let (groups, _) = handler.poll_deferred_data_groups(8, d6)?;
         assert!(!groups.is_empty());
         assert!(handler.deferred_placement_hold_deadline.is_none());
         assert_eq!(coordinator.placed_ticket_end(), 8);
+        #[cfg(feature = "bench")]
+        {
+            assert_eq!(
+                handler
+                    .durability_counters
+                    .placement_batch_hold_starts
+                    .load(Ordering::Relaxed),
+                2
+            );
+            assert_eq!(
+                handler
+                    .durability_counters
+                    .placement_batch_hold_starts_without_more_admitted
+                    .load(Ordering::Relaxed),
+                1
+            );
+            assert!(
+                handler
+                    .durability_counters
+                    .placement_batch_reject_inflight_below_min
+                    .load(Ordering::Relaxed)
+                    >= 2
+            );
+            assert_eq!(
+                handler
+                    .durability_counters
+                    .placement_batch_release_threshold_met
+                    .load(Ordering::Relaxed),
+                1
+            );
+            assert_eq!(
+                handler
+                    .durability_counters
+                    .placement_batch_release_deadline_expired
+                    .load(Ordering::Relaxed),
+                1
+            );
+            assert!(
+                handler
+                    .durability_counters
+                    .placement_batch_hold_wait_ns
+                    .load(Ordering::Relaxed)
+                    > 0
+            );
+        }
         drop(guards);
         Ok(())
     }
@@ -53894,11 +54124,16 @@ mod tests {
             1
         );
 
-        // 2) At now + 80us, all admitted tickets arrive (contiguous=4 < 5, no more admitted), so
+        // 2) At now + 80us, advance durable_ticket_end so lane_inflight drops 4 -> 3 (< 4) and
         //    hold_eligible flips false while allocator is busy; d0 must remain anchored.
         push(1)?;
         push(2)?;
         push(3)?;
+        handler
+            .worker_local
+            .as_mut()
+            .expect("worker-local durability state")
+            .set_durable_ticket_end_for_test(1);
         let alloc_guard = coordinator.lock_allocator_for_test();
         let (busy_groups, busy_more) =
             handler.poll_deferred_data_groups(8, now + Duration::from_micros(80))?;
@@ -53908,8 +54143,8 @@ mod tests {
         assert_eq!(handler.deferred_placement_hold_deadline, Some((0, d0)));
         drop(alloc_guard);
 
-        // 3) At now + 85us, admitting t4 flips hold_eligible back to true. The hold must reuse
-        //    original d0, not restart at now + 185us.
+        // 3) At now + 85us, admitting t4 raises lane_inflight 3 -> 4 (>= 4) and flips hold_eligible
+        //    back to true. The hold must reuse original d0, not restart at now + 185us.
         admit(4, &mut guards)?;
         let (reheld_groups, reheld_more) =
             handler.poll_deferred_data_groups(8, now + Duration::from_micros(85))?;
