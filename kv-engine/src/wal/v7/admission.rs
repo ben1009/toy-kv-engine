@@ -1633,6 +1633,59 @@ impl WalV7ResourceLedger {
         }))
     }
 
+    /// Atomically split `seal_index_bytes` out of `reservation` into a new
+    /// standalone token without changing `state.charged`.
+    pub(crate) fn split_seal_index(
+        &self,
+        reservation: &mut WalV7Reservation,
+    ) -> Result<Option<WalV7Reservation>, WalV7ReservationError> {
+        if !Arc::ptr_eq(&reservation.ledger, &self.inner) {
+            return Err(WalV7ReservationError::ForeignReservation);
+        }
+        let (_lock_timer, mut state) =
+            mutex_diagnostics::lock(&self.inner.state, MutexLockKind::ResourceLedger);
+        let issued_charge = state
+            .reservations
+            .get(&reservation.id)
+            .copied()
+            .ok_or(WalV7ReservationError::UnknownReservation)?;
+        if issued_charge != reservation.charge {
+            return Err(WalV7ReservationError::ReservationMismatch);
+        }
+        if issued_charge.seal_index_bytes == 0 {
+            return Ok(None);
+        }
+        let next_id = state
+            .next_id
+            .checked_add(1)
+            .ok_or(WalV7ReservationError::ReservationIdExhausted)?;
+        let split_charge = WalV7ResourceCharge {
+            seal_index_bytes: issued_charge.seal_index_bytes,
+            ..WalV7ResourceCharge::default()
+        };
+        let retained = WalV7ResourceCharge {
+            seal_index_bytes: 0,
+            ..issued_charge
+        };
+        let id = state.next_id;
+        state.next_id = next_id;
+        if retained.is_empty() {
+            state.reservations.remove(&reservation.id);
+            reservation.active = false;
+        } else {
+            state.reservations.insert(reservation.id, retained);
+        }
+        state.reservations.insert(id, split_charge);
+        reservation.charge = retained;
+
+        Ok(Some(WalV7Reservation {
+            id,
+            charge: split_charge,
+            ledger: Arc::clone(&self.inner),
+            active: true,
+        }))
+    }
+
     /// Atomically reduce a reservation's buffer-memory charge down to
     /// `keep_buffer_memory_bytes`, releasing the excess immediately.
     pub(crate) fn shrink_buffer_memory(
@@ -2445,13 +2498,16 @@ impl WalV7RetainedResources {
 
     /// Transfer a sealed image owner's persistent reservations directly into
     /// this retained resource map without storing an `Arc<WalV7ReservationOwner>`
-    /// (avoiding reference cycles under LeakSanitizer). The source owner is
+    /// (avoiding reference cycles under LeakSanitizer). Any `seal_index_bytes`
+    /// charges are atomically split out and returned as standalone tokens so
+    /// the caller keeps them scoped to the frozen `MemTable` runtime lifetime
+    /// instead of retaining them until segment reclamation. The source owner is
     /// retired once drained.
     pub(crate) fn transfer_sealed_image_reservations(
         &self,
         segment_id: u64,
         owner: &WalV7ReservationOwner,
-    ) -> Result<(), WalV7ReservationError> {
+    ) -> Result<Vec<WalV7Reservation>, WalV7ReservationError> {
         if !Arc::ptr_eq(&owner.ledger.inner, &self.ledger.inner) {
             return Err(WalV7ReservationError::ForeignReservation);
         }
@@ -2469,15 +2525,24 @@ impl WalV7RetainedResources {
                 .map(|(_, token)| token)
                 .collect()
         };
-        let mut state = self.state.lock();
-        let entry = state.by_segment.entry(segment_id).or_default();
-        for token in tokens {
+        let mut persistent_tokens = Vec::with_capacity(tokens.len());
+        let mut seal_index_tokens = Vec::new();
+        for mut token in tokens {
+            if let Some(seal_token) = self.ledger.split_seal_index(&mut token)? {
+                seal_index_tokens.push(seal_token);
+            }
             if !token.charge.is_empty() {
-                entry.push(token);
+                persistent_tokens.push(token);
             }
         }
+        let mut state = self.state.lock();
+        state
+            .by_segment
+            .entry(segment_id)
+            .or_default()
+            .extend(persistent_tokens);
 
-        Ok(())
+        Ok(seal_index_tokens)
     }
 
     /// Release a segment's reconstructed charges only after its source files
@@ -4819,6 +4884,7 @@ mod tests {
             .reserve(WalV7ResourceCharge {
                 logical_wal_bytes: 8192,
                 source_spool_bytes: 16384,
+                seal_index_bytes: 64,
                 ..WalV7ResourceCharge::default()
             })
             .unwrap();
@@ -4839,19 +4905,28 @@ mod tests {
             }),
         });
 
-        retained
+        let seal_index_tokens = retained
             .transfer_sealed_image_reservations(7, &owner)
             .unwrap();
+        assert!(!seal_index_tokens.is_empty());
         assert!(retained.has_segment_reservation(7));
         assert!(owner.state.lock().retired);
         drop(owner);
 
-        // Charges stay alive after dropping the owner.
+        // Persistent and seal-index charges stay alive after dropping the owner.
         let snap = ledger.snapshot();
         assert_eq!(snap.logical_wal_bytes, 8192);
         assert_eq!(snap.source_spool_bytes, 16384);
+        assert_eq!(snap.seal_index_bytes, 64);
 
-        // Releasing the segment clears charges back to zero.
+        // Dropping the frozen MemTable's seal-index tokens releases only seal_index_bytes.
+        drop(seal_index_tokens);
+        let snap_after_index_drop = ledger.snapshot();
+        assert_eq!(snap_after_index_drop.seal_index_bytes, 0);
+        assert_eq!(snap_after_index_drop.logical_wal_bytes, 8192);
+        assert_eq!(snap_after_index_drop.source_spool_bytes, 16384);
+
+        // Releasing the segment clears remaining persistent charges back to zero.
         retained.release_segment(7);
         assert!(!retained.has_segment_reservation(7));
         assert_eq!(ledger.snapshot(), WalV7ResourceCharge::default());

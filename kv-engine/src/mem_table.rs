@@ -5434,6 +5434,11 @@ pub struct MemTable {
     wal_v8_reservation_owner: Option<Arc<crate::wal::v8::resource::WalV8ReservationOwner>>,
     #[cfg(target_os = "linux")]
     v8_incremental_seal: Mutex<Option<crate::pitr::seal::V8IncrementalSealWorker>>,
+    /// Standalone V8 `seal_index_bytes` reservations transferred off a rotated
+    /// multi-lane runtime so the charge stays live until this frozen MemTable
+    /// is flushed and dropped (instead of accumulating until WAL reclamation).
+    #[cfg(target_os = "linux")]
+    wal_v8_seal_index_reservations: Mutex<Vec<crate::wal::v7::admission::WalV7Reservation>>,
     /// Physical length and ticket count of a read-only sealed v8 source.
     wal_v8_sealed_boundary: Option<crate::pitr::manifest::ImmutableBoundary>,
     /// Terminal cursor retained while a durable Sealing source is recovered
@@ -5513,6 +5518,8 @@ impl MemTable {
             wal_v8_reservation_owner: None,
             #[cfg(target_os = "linux")]
             v8_incremental_seal: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            wal_v8_seal_index_reservations: Mutex::new(Vec::new()),
             wal_v8_sealed_boundary: None,
             wal_v7_sealing_frontier: None,
             wal_v7_reservation_owner: None,
@@ -6466,6 +6473,16 @@ impl MemTable {
     ) -> Option<crate::pitr::seal::V8IncrementalSealOutcome> {
         let mut worker = self.v8_incremental_seal.lock().take()?;
         Some(worker.stop_and_take())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn retain_v8_seal_index_reservations(
+        &self,
+        tokens: Vec<crate::wal::v7::admission::WalV7Reservation>,
+    ) {
+        if !tokens.is_empty() {
+            self.wal_v8_seal_index_reservations.lock().extend(tokens);
+        }
     }
 
     pub(crate) fn quiesce_v8_wal_extent_preparation(&self) {

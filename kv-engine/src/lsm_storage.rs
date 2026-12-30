@@ -10853,10 +10853,11 @@ impl KvEngine {
                     .ok_or_else(|| {
                         anyhow!("lane {} is missing its reservation owner", lane.lane_id)
                     })?;
-                retained_resources.transfer_sealed_image_reservations(
+                let seal_index_tokens = retained_resources.transfer_sealed_image_reservations(
                     lane.segment_id,
                     &lane_owner.image_owner(),
                 )?;
+                active_memtable.retain_v8_seal_index_reservations(seal_index_tokens);
             }
             let mut successor_lanes = Vec::with_capacity(prepared_lanes.len());
             for lane in &prepared_lanes {
@@ -59258,6 +59259,18 @@ mod tests {
                 .image_owner()
                 .retained_resources()
                 .expect("retained resources");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while retained.snapshot().seal_index_bytes != 0 && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let after_drain_snap = retained.snapshot();
+            assert_eq!(
+                after_drain_snap.seal_index_bytes, 0,
+                "flushed multi-lane MemTables must release seal_index_bytes even while unarchived WALs remain retained"
+            );
+            assert!(after_drain_snap.logical_wal_bytes > 0);
+            assert!(after_drain_snap.source_spool_bytes > 0);
             let state = engine.pitr_manifest_state.lock().clone();
             state.validate_for_status()?;
             assert!(
@@ -59457,6 +59470,10 @@ mod tests {
                 .retained_resources()
                 .expect("retained resources");
             let spool_before = retained.snapshot().source_spool_bytes;
+            assert!(
+                retained.snapshot().seal_index_bytes > 0,
+                "seal_index_bytes must remain charged while the frozen multi-lane MemTable is unflushed"
+            );
 
             let to_mark: Vec<u64> = if mark_all {
                 by_lane.iter().map(|&(_, seg_id)| seg_id).collect()
@@ -59505,6 +59522,19 @@ mod tests {
                     "source_spool_bytes must drop after reclaiming all 4 lanes"
                 );
             } else {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                while retained.snapshot().seal_index_bytes != 0
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                let post_flush_snap = retained.snapshot();
+                assert_eq!(
+                    post_flush_snap.seal_index_bytes, 0,
+                    "flushing the frozen multi-lane MemTable must release seal_index_bytes while unarchived WALs remain retained"
+                );
+                assert!(post_flush_snap.logical_wal_bytes > 0);
+                assert!(post_flush_snap.source_spool_bytes > 0);
                 assert_eq!(
                     post_state.obligations.len(),
                     4,
