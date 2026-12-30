@@ -1547,7 +1547,9 @@ pub(crate) fn decode_v8_archive_seal(
             && seal.header.archive_epoch_id == metadata.key.archive_epoch_id
             && seal.header.segment_id == metadata.key.segment_id
             && seal.header.predecessor == metadata.predecessor
-            && seal.header.flags == boundary.active.wal_header_flags,
+            && seal.header.flags == boundary.active.wal_header_flags
+            && seal.header.lane_id == boundary.active.lane_id
+            && seal.header.lane_count == boundary.active.lane_count,
         "v8 archive seal identity mismatch"
     );
     anyhow::ensure!(

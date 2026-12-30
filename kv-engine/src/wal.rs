@@ -2884,6 +2884,9 @@ fn nanos_now() -> u64 {
 
 impl Wal {
     pub(crate) fn logical_length(&self) -> u64 {
+        if let Some(multi) = &self.v8_multi_lane {
+            return multi.total_admitted_length();
+        }
         if let Some(writer) = &self.v8_parallel {
             return self
                 .alloc_offset
@@ -2896,6 +2899,13 @@ impl Wal {
         )
     }
 
+    pub(crate) fn max_lane_logical_length(&self) -> u64 {
+        if let Some(multi) = &self.v8_multi_lane {
+            return multi.max_lane_admitted_length();
+        }
+        self.logical_length()
+    }
+
     #[cfg(test)]
     pub(crate) fn set_file_size_limit_for_test(&self, limit: u64) -> Result<()> {
         self.parallel_runtime
@@ -2906,6 +2916,9 @@ impl Wal {
 
     #[allow(dead_code)]
     pub(crate) fn batch_count(&self) -> u64 {
+        if let Some(multi) = &self.v8_multi_lane {
+            return multi.total_admitted_ticket_count();
+        }
         self.parallel_runtime.as_ref().map_or_else(
             || self.next_ticket.load(Ordering::Acquire),
             |runtime| runtime.batch_count(),

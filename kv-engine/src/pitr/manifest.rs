@@ -301,6 +301,18 @@ fn legacy_active_boundary_format() -> PitrWalFormat {
     PitrWalFormat::V7
 }
 
+/// Per-lane archive progress watermark for multi-lane V8 PITR epochs.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct LaneArchiveWatermark {
+    /// Highest actual write `commit_ts` durably archived on this lane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) archived_max_commit_ts: Option<u64>,
+    /// Highest `commit_ts` durably proven to have no omitted writes on this lane
+    /// (advanced on idle lanes via coordinated rotations/barriers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) archived_resolved_ts: Option<u64>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct PitrObligation {
     pub(crate) state: ObligationState,
@@ -323,6 +335,10 @@ pub(crate) struct PitrObligation {
     /// Multi-lane V8 lane index that owns this segment obligation.
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub(crate) lane_id: u8,
+    /// Global commit high-water resolved by the coordinated multi-lane barrier
+    /// that sealed this obligation (including when this lane was idle).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) sealed_resolved_commit_ts: Option<u64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -353,6 +369,10 @@ pub(crate) struct PitrState {
     /// multi-lane epochs, lane `0` mirrors `predecessor_anchor`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) lane_predecessor_anchors: BTreeMap<u8, PersistedChainAnchor>,
+    /// Per-lane archive watermarks keyed by `lane_id` (`0..wal_lane_count`).
+    /// Omitted on the wire for single-lane epochs (`wal_lane_count == 1`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) lane_archive_watermarks: BTreeMap<u8, LaneArchiveWatermark>,
     pub(crate) next_segment_id: u64,
     pub(crate) epoch_genesis_anchor: Option<PersistedChainAnchor>,
     pub(crate) predecessor_anchor: Option<PersistedChainAnchor>,
@@ -381,6 +401,7 @@ impl Default for PitrState {
             wal_lane_count: 1,
             lane_boundaries: BTreeMap::new(),
             lane_predecessor_anchors: BTreeMap::new(),
+            lane_archive_watermarks: BTreeMap::new(),
             next_segment_id: 0,
             epoch_genesis_anchor: None,
             predecessor_anchor: None,
@@ -437,6 +458,24 @@ impl PitrState {
             return (lane_id == 0).then_some(self.predecessor_anchor).flatten();
         }
         self.lane_predecessor_anchors.get(&lane_id).copied()
+    }
+
+    /// Global non-barrier safe-restore watermark for a multi-lane V8 PITR epoch:
+    /// `min_{l in 0..L}(lane.archived_resolved_ts)`. Returns `None` if single-lane
+    /// or if any lane has not yet durably archived a resolved timestamp.
+    pub(crate) fn multi_lane_safe_archived_commit_ts(&self) -> Option<u64> {
+        if self.wal_lane_count <= 1 {
+            return None;
+        }
+        let mut safe_ts: Option<u64> = None;
+        for lane_id in 0..self.wal_lane_count {
+            let resolved = self
+                .lane_archive_watermarks
+                .get(&lane_id)
+                .and_then(|wm| wm.archived_resolved_ts)?;
+            safe_ts = Some(safe_ts.map_or(resolved, |cur| cur.min(resolved)));
+        }
+        safe_ts
     }
 
     #[allow(dead_code)]
@@ -530,6 +569,7 @@ impl PitrState {
                     && self.active_boundary.is_none()
                     && self.lane_boundaries.is_empty()
                     && self.lane_predecessor_anchors.is_empty()
+                    && self.lane_archive_watermarks.is_empty()
                     && self.wal_lane_count == 1
                     && self.obligations.is_empty()
                     && self.uncertain_segment_id.is_none(),
@@ -590,6 +630,7 @@ impl PitrState {
                     && self.active_boundary.is_none()
                     && self.lane_boundaries.is_empty()
                     && self.lane_predecessor_anchors.is_empty()
+                    && self.lane_archive_watermarks.is_empty()
                     && self.wal_lane_count >= 1
                     && self.obligations.is_empty(),
                 "enabling PITR state has live segments"
@@ -638,8 +679,9 @@ impl PitrState {
             }
             if self.wal_lane_count == 1 {
                 ensure!(
-                    self.lane_predecessor_anchors.is_empty(),
-                    "single-lane PITR state cannot carry lane_predecessor_anchors"
+                    self.lane_predecessor_anchors.is_empty()
+                        && self.lane_archive_watermarks.is_empty(),
+                    "single-lane PITR state cannot carry multi-lane anchors or archive watermarks"
                 );
                 if let Some(boundary) = self.active_boundary {
                     ensure!(
@@ -981,6 +1023,31 @@ impl PitrState {
                 obligation.lane_id < self.wal_lane_count,
                 "PITR obligation lane_id exceeds wal_lane_count"
             );
+            ensure!(
+                self.wal_lane_count > 1 || obligation.sealed_resolved_commit_ts.is_none(),
+                "single-lane PITR obligation cannot carry sealed_resolved_commit_ts"
+            );
+            if let Some(resolved) = obligation.sealed_resolved_commit_ts {
+                ensure!(
+                    obligation.state != ObligationState::Sealing,
+                    "Sealing PITR obligation cannot carry sealed_resolved_commit_ts"
+                );
+                ensure!(
+                    resolved != 0
+                        && self
+                            .last_commit_anchor
+                            .is_some_and(|anchor| resolved <= anchor.commit_ts),
+                    "PITR obligation sealed_resolved_commit_ts exceeds commit high-water or is zero"
+                );
+                if let Some(immutable) = obligation.immutable_boundary
+                    && immutable.active.ticket_end != 0
+                {
+                    ensure!(
+                        resolved >= immutable.active.last_commit_ts,
+                        "PITR obligation sealed_resolved_commit_ts is below its last commit"
+                    );
+                }
+            }
             if self.wal_lane_count > 1 {
                 ensure!(
                     obligation.wal_format == PitrWalFormat::V8
@@ -1166,6 +1233,29 @@ impl PitrState {
                                     && anchor.commit_ts == immutable.active.last_commit_ts)
                         }),
                         "sealed commit anchor does not match its immutable WAL boundary"
+                    );
+                }
+            }
+        }
+        if self.wal_lane_count > 1 {
+            for (&lane_id, wm) in &self.lane_archive_watermarks {
+                ensure!(
+                    lane_id < self.wal_lane_count,
+                    "multi-lane archive watermark lane_id exceeds wal_lane_count"
+                );
+                if let Some(max_ts) = wm.archived_max_commit_ts {
+                    ensure!(
+                        max_ts != 0 && wm.archived_resolved_ts.is_some_and(|res| res >= max_ts),
+                        "multi-lane archive watermark archived_max_commit_ts exceeds archived_resolved_ts or is zero"
+                    );
+                }
+                if let Some(resolved) = wm.archived_resolved_ts {
+                    ensure!(
+                        resolved != 0
+                            && self
+                                .last_commit_anchor
+                                .is_some_and(|anchor| resolved <= anchor.commit_ts),
+                        "multi-lane archive watermark archived_resolved_ts exceeds commit high-water or is zero"
                     );
                 }
             }
@@ -1716,6 +1806,7 @@ fn replay_pitr_records_inner(
                         immutable_boundary,
                         migration_successor_boundary: None,
                         lane_id: immutable_boundary.map_or(0, |boundary| boundary.active.lane_id),
+                        sealed_resolved_commit_ts: None,
                     },
                 );
             }
@@ -1778,6 +1869,7 @@ fn replay_pitr_records_inner(
                         immutable_boundary: None,
                         migration_successor_boundary: Some(successor_active_boundary),
                         lane_id: 0,
+                        sealed_resolved_commit_ts: None,
                     },
                 );
             }
@@ -1838,6 +1930,7 @@ fn replay_pitr_records_inner(
                         immutable_boundary: Some(immutable_boundary),
                         migration_successor_boundary: Some(successor_active_boundary),
                         lane_id: 0,
+                        sealed_resolved_commit_ts: None,
                     },
                 );
             }
@@ -2002,12 +2095,17 @@ fn replay_pitr_records_inner(
                     last_commit_anchor,
                 )?;
             }
-            PitrManifestRecord::SegmentArchived { segment_id } => transition_obligation(
-                &mut state,
-                segment_id,
-                ObligationState::Sealed,
-                ObligationState::Archived,
-            )?,
+            PitrManifestRecord::SegmentArchived { segment_id } => {
+                if state.wal_lane_count >= 2 {
+                    advance_multi_lane_archive_watermark(&mut state, segment_id)?;
+                }
+                transition_obligation(
+                    &mut state,
+                    segment_id,
+                    ObligationState::Sealed,
+                    ObligationState::Archived,
+                )?;
+            }
             PitrManifestRecord::ArchivePublicationUnknown { segment_id } => {
                 ensure!(
                     state.mode == PitrMode::Enabled,
@@ -2033,6 +2131,9 @@ fn replay_pitr_records_inner(
                     "publication resolution does not match uncertainty"
                 );
                 if durable {
+                    if state.wal_lane_count >= 2 {
+                        advance_multi_lane_archive_watermark(&mut state, segment_id)?;
+                    }
                     let obligation = state
                         .obligations
                         .get_mut(&segment_id)
@@ -2246,7 +2347,12 @@ pub(crate) fn decode_pitr_snapshot(bytes: &[u8]) -> Result<PitrState> {
         ensure!(
             state.wal_lane_count == 1
                 && state.lane_boundaries.is_empty()
-                && state.lane_predecessor_anchors.is_empty(),
+                && state.lane_predecessor_anchors.is_empty()
+                && state.lane_archive_watermarks.is_empty()
+                && state
+                    .obligations
+                    .values()
+                    .all(|ob| ob.sealed_resolved_commit_ts.is_none()),
             "pre-v11 PITR snapshot cannot carry multi-lane state"
         );
     }
@@ -2346,7 +2452,12 @@ pub(crate) fn decode_pitr_record(bytes: &[u8]) -> Result<PitrManifestRecord> {
             ensure!(
                 state.wal_lane_count == 1
                     && state.lane_boundaries.is_empty()
-                    && state.lane_predecessor_anchors.is_empty(),
+                    && state.lane_predecessor_anchors.is_empty()
+                    && state.lane_archive_watermarks.is_empty()
+                    && state
+                        .obligations
+                        .values()
+                        .all(|ob| ob.sealed_resolved_commit_ts.is_none()),
                 "pre-v11 PITR snapshot cannot carry multi-lane state"
             );
         }
@@ -2365,9 +2476,19 @@ fn reject_pre_v11_multi_lane_keys(value: &serde_json::Value) -> Result<()> {
         ensure!(
             !object.contains_key("wal_lane_count")
                 && !object.contains_key("lane_boundaries")
-                && !object.contains_key("lane_predecessor_anchors"),
+                && !object.contains_key("lane_predecessor_anchors")
+                && !object.contains_key("lane_archive_watermarks"),
             "pre-v11 PITR snapshot cannot contain multi-lane fields"
         );
+        if let Some(obligations) = object.get("obligations").and_then(|v| v.as_object()) {
+            for ob in obligations.values() {
+                ensure!(
+                    ob.as_object()
+                        .is_none_or(|map| !map.contains_key("sealed_resolved_commit_ts")),
+                    "pre-v11 PITR obligation cannot contain sealed_resolved_commit_ts"
+                );
+            }
+        }
     }
 
     Ok(())
@@ -2570,6 +2691,7 @@ fn disabled_lifecycle_state(state: &PitrState) -> PitrState {
     disabled.wal_lane_count = 1;
     disabled.lane_boundaries.clear();
     disabled.lane_predecessor_anchors.clear();
+    disabled.lane_archive_watermarks.clear();
     disabled.obligations.clear();
     disabled.uncertain_segment_id = None;
 
@@ -2647,6 +2769,7 @@ fn apply_multi_lane_seal_started(
                 immutable_boundary: Some(entry.immutable_boundary),
                 migration_successor_boundary: None,
                 lane_id,
+                sealed_resolved_commit_ts: None,
             },
         );
     }
@@ -2785,6 +2908,7 @@ fn apply_multi_lane_segment_sealed(
         }
     }
 
+    let barrier_resolved_commit_ts = state.last_commit_anchor.map(|anchor| anchor.commit_ts);
     for lane_id in 0..state.wal_lane_count {
         let entry = lanes[&lane_id];
         state
@@ -2799,11 +2923,59 @@ fn apply_multi_lane_segment_sealed(
             .ok_or_else(|| anyhow::anyhow!("multi-lane sealed segment obligation disappeared"))?;
         obligation.state = ObligationState::Sealed;
         obligation.migration_successor_boundary = None;
+        obligation.sealed_resolved_commit_ts = barrier_resolved_commit_ts;
     }
     let lane0 = lanes[&0];
     state.active_segment_id = Some(lane0.successor_active_boundary.segment_id);
     state.active_boundary = Some(lane0.successor_active_boundary);
     state.predecessor_anchor = Some(lane0.segment_anchor);
+
+    Ok(())
+}
+
+fn advance_multi_lane_archive_watermark(state: &mut PitrState, segment_id: u64) -> Result<()> {
+    let obligation = *state
+        .obligations
+        .get(&segment_id)
+        .ok_or_else(|| anyhow::anyhow!("archived segment {segment_id} has no obligation"))?;
+    ensure!(
+        obligation.state == ObligationState::Sealed,
+        "cannot advance archive watermark for non-Sealed segment {segment_id}"
+    );
+    let lane_id = obligation.lane_id;
+    let has_older_unarchived = state.obligations.iter().any(|(&other_id, other)| {
+        other.lane_id == lane_id
+            && other_id < segment_id
+            && matches!(
+                other.state,
+                ObligationState::Sealing | ObligationState::Sealed
+            )
+    });
+    ensure!(
+        !has_older_unarchived,
+        "multi-lane segment {segment_id} on lane {lane_id} archived out of order"
+    );
+    let actual_max = obligation
+        .immutable_boundary
+        .and_then(|imm| (imm.active.ticket_end != 0).then_some(imm.active.last_commit_ts));
+    let resolved = obligation.sealed_resolved_commit_ts.or(actual_max);
+    if actual_max.is_some() || resolved.is_some() {
+        let entry = state.lane_archive_watermarks.entry(lane_id).or_default();
+        if let Some(max_ts) = actual_max {
+            entry.archived_max_commit_ts = Some(
+                entry
+                    .archived_max_commit_ts
+                    .map_or(max_ts, |cur| cur.max(max_ts)),
+            );
+        }
+        if let Some(res_ts) = resolved {
+            entry.archived_resolved_ts = Some(
+                entry
+                    .archived_resolved_ts
+                    .map_or(res_ts, |cur| cur.max(res_ts)),
+            );
+        }
+    }
 
     Ok(())
 }
@@ -5016,6 +5188,7 @@ mod tests {
                     immutable_boundary: None,
                     migration_successor_boundary: None,
                     lane_id: 0,
+                    sealed_resolved_commit_ts: None,
                 },
             );
             assert!(encode_pitr_snapshot(&invalid).is_err());
@@ -5057,6 +5230,7 @@ mod tests {
                     immutable_boundary: None,
                     migration_successor_boundary: None,
                     lane_id: 1,
+                    sealed_resolved_commit_ts: None,
                 },
             );
             assert!(
@@ -7185,5 +7359,192 @@ mod tests {
         })
         .unwrap();
         assert!(decode_pitr_record(&record_fixture(10, &v10_payload)).is_err());
+    }
+
+    #[test]
+    fn multi_lane_archive_watermarks_handle_idle_and_lagging_lanes() {
+        let state = enable_multi_lane_state(2);
+        let l0_g0 = state.lane_boundaries[&0].segment_id;
+        let l1_g0 = state.lane_boundaries[&1].segment_id;
+        // Gen 0: lane 0 writes commit_ts = 100, lane 1 is completely idle (ticket_end = 0).
+        let (rot1_recs, _, _) = build_multi_lane_rotation(&state, &[(0, 1, 100)], 10, 1000);
+        let state_after_rot1 = replay_pitr_records(
+            std::iter::once(PitrManifestRecord::Snapshot(Box::new(state))).chain(rot1_recs),
+        )
+        .unwrap();
+        assert_eq!(
+            state_after_rot1.obligations[&l0_g0].sealed_resolved_commit_ts,
+            Some(100)
+        );
+        assert_eq!(
+            state_after_rot1.obligations[&l1_g0].sealed_resolved_commit_ts,
+            Some(100)
+        );
+        assert_eq!(state_after_rot1.multi_lane_safe_archived_commit_ts(), None);
+
+        // Archive only lane 0: lane 1 has not archived yet, so global safe watermark is still None.
+        let l0_archived = replay_pitr_records([
+            PitrManifestRecord::Snapshot(Box::new(state_after_rot1)),
+            PitrManifestRecord::SegmentArchived { segment_id: l0_g0 },
+        ])
+        .unwrap();
+        assert_eq!(
+            l0_archived.lane_archive_watermarks.get(&0).copied(),
+            Some(LaneArchiveWatermark {
+                archived_max_commit_ts: Some(100),
+                archived_resolved_ts: Some(100),
+            })
+        );
+        assert_eq!(l0_archived.lane_archive_watermarks.get(&1), None);
+        assert_eq!(l0_archived.multi_lane_safe_archived_commit_ts(), None);
+
+        // Archive idle lane 1: archived_max stays None, archived_resolved advances to 100,
+        // and global safe watermark becomes Some(100).
+        let gen0_archived = replay_pitr_records([
+            PitrManifestRecord::Snapshot(Box::new(l0_archived)),
+            PitrManifestRecord::SegmentArchived { segment_id: l1_g0 },
+        ])
+        .unwrap();
+        gen0_archived.validate_for_status().unwrap();
+        assert_eq!(
+            gen0_archived.lane_archive_watermarks.get(&1).copied(),
+            Some(LaneArchiveWatermark {
+                archived_max_commit_ts: None,
+                archived_resolved_ts: Some(100),
+            })
+        );
+        assert_eq!(
+            gen0_archived.multi_lane_safe_archived_commit_ts(),
+            Some(100)
+        );
+
+        // Gen 1: lane 0 writes 150, lane 1 writes 160.
+        let l0_g1 = gen0_archived.lane_boundaries[&0].segment_id;
+        let l1_g1 = gen0_archived.lane_boundaries[&1].segment_id;
+        let (rot2_recs, _, _) =
+            build_multi_lane_rotation(&gen0_archived, &[(0, 1, 150), (1, 1, 160)], 40, 2000);
+        let state_after_rot2 = replay_pitr_records(
+            std::iter::once(PitrManifestRecord::Snapshot(Box::new(gen0_archived))).chain(rot2_recs),
+        )
+        .unwrap();
+        // Gen 2 before Gen 1 is archived: out-of-order per-lane SegmentArchived must fail.
+        let l0_g2 = state_after_rot2.lane_boundaries[&0].segment_id;
+        let (rot3_recs, _, _) =
+            build_multi_lane_rotation(&state_after_rot2, &[(0, 1, 200)], 70, 3000);
+        let state_after_rot3 = replay_pitr_records(
+            std::iter::once(PitrManifestRecord::Snapshot(Box::new(
+                state_after_rot2.clone(),
+            )))
+            .chain(rot3_recs),
+        )
+        .unwrap();
+        assert!(
+            replay_pitr_records([
+                PitrManifestRecord::Snapshot(Box::new(state_after_rot3)),
+                PitrManifestRecord::SegmentArchived { segment_id: l0_g2 },
+            ])
+            .is_err()
+        );
+
+        // Archive only lane 0 Gen 1: global safe watermark stays bounded by lagging lane 1 (100).
+        let l0_g1_archived = replay_pitr_records([
+            PitrManifestRecord::Snapshot(Box::new(state_after_rot2)),
+            PitrManifestRecord::SegmentArchived { segment_id: l0_g1 },
+        ])
+        .unwrap();
+        assert_eq!(
+            l0_g1_archived.multi_lane_safe_archived_commit_ts(),
+            Some(100)
+        );
+
+        // Resolve lane 1 Gen 1 via ArchivePublicationResolved { durable: true }.
+        let both_g1_archived = replay_pitr_records([
+            PitrManifestRecord::Snapshot(Box::new(l0_g1_archived)),
+            PitrManifestRecord::ArchivePublicationUnknown { segment_id: l1_g1 },
+            PitrManifestRecord::ArchivePublicationResolved {
+                segment_id: l1_g1,
+                durable: true,
+            },
+        ])
+        .unwrap();
+        both_g1_archived.validate_for_status().unwrap();
+        assert_eq!(
+            both_g1_archived.multi_lane_safe_archived_commit_ts(),
+            Some(160)
+        );
+
+        // Watermarks persist across MultiLaneSegmentsReclaimed and snapshot round-trip.
+        let reclaimed = replay_pitr_records([
+            PitrManifestRecord::Snapshot(Box::new(both_g1_archived)),
+            PitrManifestRecord::SegmentReclaimable { segment_id: l0_g0 },
+            PitrManifestRecord::SegmentReclaimable { segment_id: l1_g0 },
+            PitrManifestRecord::MultiLaneSegmentsReclaimed {
+                segment_ids: vec![l0_g0, l1_g0],
+            },
+        ])
+        .unwrap();
+        assert_eq!(reclaimed.multi_lane_safe_archived_commit_ts(), Some(160));
+        let encoded_snap = encode_pitr_snapshot(&reclaimed).unwrap();
+        assert_eq!(decode_pitr_snapshot(&encoded_snap).unwrap(), reclaimed);
+
+        // Pre-v11 snapshot rejects lane_archive_watermarks and sealed_resolved_commit_ts.
+        let mut legacy = serde_json::to_value(PitrState::default()).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .insert("lane_archive_watermarks".into(), serde_json::json!({}));
+        assert!(
+            decode_pitr_snapshot(&snapshot_fixture(10, &serde_json::to_vec(&legacy).unwrap()))
+                .is_err()
+        );
+
+        let genesis = PersistedChainAnchor::Genesis {
+            archive_epoch_id: [3; 16],
+        };
+        let mut legacy_ob = PitrState {
+            mode: PitrMode::Enabled,
+            database_timeline_id: Some([2; 16]),
+            repository_id: Some([1; 16]),
+            timeline_id: Some([2; 16]),
+            archive_epoch_id: Some([3; 16]),
+            config: Some(PersistedPitrConfig {
+                archive_interval_ms: 1000,
+                max_segment_bytes: 256 * 1024,
+                max_unarchived_bytes: 4 * 1024 * 1024,
+                max_source_spool_bytes: 8 * 1024 * 1024,
+            }),
+            active_segment_id: Some(2),
+            next_segment_id: 3,
+            epoch_genesis_anchor: Some(genesis),
+            predecessor_anchor: Some(genesis),
+            ..Default::default()
+        };
+        legacy_ob.obligations.insert(
+            0,
+            PitrObligation {
+                state: ObligationState::Sealed,
+                successor_segment_id: 2,
+                logical_length: 4096,
+                wal_format: PitrWalFormat::LegacyV5V6,
+                immutable_boundary: None,
+                migration_successor_boundary: None,
+                lane_id: 0,
+                sealed_resolved_commit_ts: None,
+            },
+        );
+        let mut legacy_ob_json = serde_json::to_value(&legacy_ob).unwrap();
+        legacy_ob_json["obligations"]["0"]
+            .as_object_mut()
+            .unwrap()
+            .insert("sealed_resolved_commit_ts".into(), serde_json::json!(1));
+        assert!(
+            decode_pitr_snapshot(&snapshot_fixture(
+                10,
+                &serde_json::to_vec(&legacy_ob_json).unwrap(),
+            ))
+            .is_err()
+        );
+        let state4 = enable_multi_lane_state(4);
+        assert_eq!(state4.multi_lane_safe_archived_commit_ts(), None);
     }
 }

@@ -20541,6 +20541,10 @@ impl WalV8LeaderWriter {
         Arc::clone(&self.durable_seal_end)
     }
 
+    pub(crate) fn segment_id(&self) -> crate::pitr::SegmentId {
+        self.header.segment_id
+    }
+
     pub(crate) fn active_boundaries(
         &self,
     ) -> Result<(
@@ -24348,6 +24352,10 @@ impl WalV8ParallelWriter {
 
     pub(crate) fn durable_seal_end(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.durable_seal_end)
+    }
+
+    pub(crate) fn segment_id(&self) -> crate::pitr::SegmentId {
+        self.header.segment_id
     }
 
     pub(crate) fn active_boundaries(

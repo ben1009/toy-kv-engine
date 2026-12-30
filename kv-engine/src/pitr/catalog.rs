@@ -122,6 +122,20 @@ pub(crate) struct SegmentMetadata {
 }
 
 impl SegmentMetadata {
+    /// Multi-lane V8 lane index (`0` for single-lane segments).
+    pub(crate) fn lane_id(&self) -> u8 {
+        self.immutable_boundary
+            .as_deref()
+            .map_or(0, |b| b.active.lane_id)
+    }
+
+    /// Multi-lane V8 total lane count (`0` for single-lane segments).
+    pub(crate) fn lane_count(&self) -> u8 {
+        self.immutable_boundary
+            .as_deref()
+            .map_or(0, |b| b.active.lane_count)
+    }
+
     /// The rule this segment's `wal_digest` follows. Taken from the segment's own
     /// recorded version, so a repository holding segments from before the
     /// logical-batch digest keeps verifying each under the rule it was written with.
@@ -1006,7 +1020,7 @@ fn decoded_state_bytes(
         .chain_heads
         .len()
         .checked_mul(std::mem::size_of::<(
-            (TimelineId, ArchiveEpochId),
+            (TimelineId, ArchiveEpochId, u8),
             (SegmentAnchor, Option<u64>),
         )>())
         .and_then(|bytes| bytes.checked_mul(HASH_ENTRY_OVERHEAD_FACTOR))
@@ -1015,9 +1029,15 @@ fn decoded_state_bytes(
         .chain_starts
         .len()
         .checked_mul(std::mem::size_of::<(
-            (TimelineId, ArchiveEpochId),
+            (TimelineId, ArchiveEpochId, u8),
             ChainAnchor,
         )>())
+        .and_then(|bytes| bytes.checked_mul(HASH_ENTRY_OVERHEAD_FACTOR))
+        .ok_or_else(|| anyhow::anyhow!("catalog decoded-state size overflow"))?;
+    let epoch_lane_count_bytes = validator
+        .epoch_lane_counts
+        .len()
+        .checked_mul(std::mem::size_of::<((TimelineId, ArchiveEpochId), u8)>())
         .and_then(|bytes| bytes.checked_mul(HASH_ENTRY_OVERHEAD_FACTOR))
         .ok_or_else(|| anyhow::anyhow!("catalog decoded-state size overflow"))?;
 
@@ -1027,6 +1047,7 @@ fn decoded_state_bytes(
         .and_then(|bytes| bytes.checked_add(broken_bytes))
         .and_then(|bytes| bytes.checked_add(chain_bytes))
         .and_then(|bytes| bytes.checked_add(chain_start_bytes))
+        .and_then(|bytes| bytes.checked_add(epoch_lane_count_bytes))
         .ok_or_else(|| anyhow::anyhow!("catalog decoded-state size overflow"))
 }
 
@@ -1062,19 +1083,43 @@ struct ReplayValidator {
     repository_id: Option<[u8; 16]>,
     seen_segments: HashSet<SegmentKey>,
     broken: HashSet<(TimelineId, ArchiveEpochId)>,
-    chain_starts: HashMap<(TimelineId, ArchiveEpochId), ChainAnchor>,
-    chain_heads: HashMap<(TimelineId, ArchiveEpochId), (SegmentAnchor, Option<u64>)>,
+    epoch_lane_counts: HashMap<(TimelineId, ArchiveEpochId), u8>,
+    chain_starts: HashMap<(TimelineId, ArchiveEpochId, u8), ChainAnchor>,
+    chain_heads: HashMap<(TimelineId, ArchiveEpochId, u8), (SegmentAnchor, Option<u64>)>,
 }
 
 impl ReplayValidator {
+    fn validate_epoch_lane_count(
+        &mut self,
+        epoch: (TimelineId, ArchiveEpochId),
+        lane_count: u8,
+    ) -> Result<()> {
+        if let Some(&expected) = self.epoch_lane_counts.get(&epoch) {
+            ensure!(
+                expected == lane_count,
+                "catalog epoch mixes incompatible WAL lane counts"
+            );
+        } else {
+            self.epoch_lane_counts.insert(epoch, lane_count);
+        }
+
+        Ok(())
+    }
+
     fn apply(&mut self, record: &PitrCatalogRecord) -> Result<()> {
         match record {
             PitrCatalogRecord::CommitSegment { metadata } => {
                 self.validate_repository(metadata.key.repository_id)?;
-                let chain = (metadata.key.timeline_id, metadata.key.archive_epoch_id);
+                let epoch = (metadata.key.timeline_id, metadata.key.archive_epoch_id);
                 ensure!(
-                    !self.broken.contains(&chain),
+                    !self.broken.contains(&epoch),
                     "segment committed after coverage break"
+                );
+                self.validate_epoch_lane_count(epoch, metadata.lane_count())?;
+                let chain = (
+                    metadata.key.timeline_id,
+                    metadata.key.archive_epoch_id,
+                    metadata.lane_id(),
                 );
                 if let Some((previous, previous_last)) = self.chain_heads.get(&chain) {
                     ensure!(
@@ -1110,10 +1155,15 @@ impl ReplayValidator {
             }
             PitrCatalogRecord::CoverageBreak(break_record) => {
                 self.validate_repository(break_record.repository_id)?;
-                let chain = (break_record.timeline_id, break_record.archive_epoch_id);
+                let epoch = (break_record.timeline_id, break_record.archive_epoch_id);
                 ensure!(
-                    self.broken.insert(chain),
+                    self.broken.insert(epoch),
                     "coverage break was already recorded"
+                );
+                let chain = (
+                    break_record.timeline_id,
+                    break_record.archive_epoch_id,
+                    0_u8,
                 );
                 if let Some((previous, previous_last)) = self.chain_heads.get(&chain) {
                     ensure!(
@@ -1138,11 +1188,12 @@ impl ReplayValidator {
             PitrCatalogRecord::RetentionSnapshot(snapshot) => {
                 self.validate_repository(snapshot.repository_id)?;
                 self.seen_segments.clear();
+                self.epoch_lane_counts.clear();
                 self.chain_starts.clear();
                 self.chain_heads.clear();
                 self.broken.clear();
                 for start in &snapshot.chain_starts {
-                    let chain = (start.timeline_id, start.archive_epoch_id);
+                    let chain = (start.timeline_id, start.archive_epoch_id, 0_u8);
                     ensure!(
                         self.chain_starts.insert(chain, start.predecessor).is_none(),
                         "duplicate snapshot chain start"
@@ -1150,7 +1201,13 @@ impl ReplayValidator {
                 }
                 for metadata in &snapshot.segments {
                     self.validate_repository(metadata.key.repository_id)?;
-                    let chain = (metadata.key.timeline_id, metadata.key.archive_epoch_id);
+                    let epoch = (metadata.key.timeline_id, metadata.key.archive_epoch_id);
+                    self.validate_epoch_lane_count(epoch, metadata.lane_count())?;
+                    let chain = (
+                        metadata.key.timeline_id,
+                        metadata.key.archive_epoch_id,
+                        metadata.lane_id(),
+                    );
                     if let Some((previous, previous_last)) = self.chain_heads.get(&chain) {
                         ensure!(
                             metadata.predecessor == ChainAnchor::Segment(*previous),
@@ -1189,10 +1246,15 @@ impl ReplayValidator {
                 }
                 for break_record in &snapshot.breaks {
                     self.validate_repository(break_record.repository_id)?;
-                    let chain = (break_record.timeline_id, break_record.archive_epoch_id);
+                    let epoch = (break_record.timeline_id, break_record.archive_epoch_id);
                     ensure!(
-                        self.broken.insert(chain),
+                        self.broken.insert(epoch),
                         "duplicate snapshot coverage break"
+                    );
+                    let chain = (
+                        break_record.timeline_id,
+                        break_record.archive_epoch_id,
+                        0_u8,
                     );
                     if let Some((previous, previous_last)) = self.chain_heads.get(&chain) {
                         ensure!(
@@ -2761,5 +2823,236 @@ mod tests {
             let bad_boundary = ImmutableBoundary { active, ..boundary };
             assert!(encode_immutable_boundary(&mut Vec::new(), bad_boundary, false).is_err());
         }
+    }
+
+    #[test]
+    fn replay_catalog_validates_per_lane_chains_and_epoch_lane_counts() {
+        use crate::wal::v8::codec::{WAL_V8_HEADER_FLAG_MULTI_LANE, WalV8Header};
+
+        let repo_id = [10; 16];
+        let timeline = TimelineId([11; 16]);
+        let epoch = ArchiveEpochId([12; 16]);
+        let make_seg = |segment_id: u64,
+                        lane_id: u8,
+                        lane_count: u8,
+                        predecessor: ChainAnchor,
+                        commit_range: Option<(u64, u64)>| {
+            let flags = if lane_count >= 2 {
+                WAL_V8_HEADER_FLAG_MULTI_LANE
+            } else {
+                0
+            };
+            let header = WalV8Header {
+                timeline_id: timeline,
+                archive_epoch_id: epoch,
+                segment_id: SegmentId(segment_id),
+                predecessor,
+                incarnation: [20 + lane_id; 16],
+                flags,
+                lane_id,
+                lane_count,
+            };
+            let (first_commit_ts, last_commit_ts, batch_count, durable_end, prefix_digest) =
+                match commit_range {
+                    None => (
+                        None,
+                        None,
+                        0_u64,
+                        4096_u64,
+                        header.initial_prefix_digest().unwrap(),
+                    ),
+                    Some((first, last)) => (
+                        Some(first),
+                        Some(last),
+                        if first == last { 1 } else { 2 },
+                        4 * 4096_u64,
+                        [30 + u8::try_from(segment_id).unwrap(); 32],
+                    ),
+                };
+            let sealed_end = durable_end + 4096;
+            let wal_digest = [40 + u8::try_from(segment_id).unwrap(); 32];
+            let seal_digest = [50 + u8::try_from(segment_id).unwrap(); 32];
+            let boundary = ImmutableBoundary {
+                active: crate::pitr::manifest::ActiveBoundary {
+                    timeline_id: timeline.0,
+                    archive_epoch_id: epoch.0,
+                    segment_id,
+                    incarnation: header.incarnation,
+                    wal_format: crate::pitr::manifest::PitrWalFormat::V8,
+                    wal_header_flags: flags,
+                    lane_id,
+                    lane_count,
+                    ticket_end: batch_count,
+                    durable_end,
+                    last_commit_ts: last_commit_ts.unwrap_or(0),
+                    prefix_digest,
+                },
+                sealed_end,
+                terminal_frontier_digest: [60 + u8::try_from(segment_id).unwrap(); 32],
+                wal_digest,
+            };
+            SegmentMetadata {
+                key: SegmentKey {
+                    repository_id: repo_id,
+                    timeline_id: timeline,
+                    archive_epoch_id: epoch,
+                    segment_id: SegmentId(segment_id),
+                },
+                wal_format_version: crate::wal::format::WAL_FORMAT_VERSION_V8,
+                seal_format_version: 3,
+                immutable_boundary: Some(Box::new(boundary)),
+                anchor: SegmentAnchor {
+                    segment_id: SegmentId(segment_id),
+                    wal_digest,
+                    seal_digest,
+                },
+                predecessor,
+                first_commit_ts,
+                last_commit_ts,
+                batch_count,
+                logical_bytes: sealed_end,
+                wal_bytes: sealed_end,
+                wal_digest,
+                seal_digest,
+                source_identity: [70 + u8::try_from(segment_id).unwrap(); 32],
+            }
+        };
+
+        for lane_count in [2_u8, 4_u8] {
+            let genesis = ChainAnchor::Genesis {
+                archive_epoch_id: epoch,
+            };
+            let mut gen0 = Vec::new();
+            let mut records = Vec::new();
+            for lane_id in 0..lane_count {
+                // Interleaved timestamps across sibling lanes, with lane 1 idle in gen 0.
+                let range = if lane_id == 1 {
+                    None
+                } else {
+                    Some((10 + u64::from(lane_id), 20 + u64::from(lane_id)))
+                };
+                let seg = make_seg(u64::from(lane_id), lane_id, lane_count, genesis, range);
+                gen0.push(seg.clone());
+                records.push(PitrCatalogRecord::CommitSegment { metadata: seg });
+            }
+            for lane_id in 0..lane_count {
+                let seg_id = u64::from(lane_count) + u64::from(lane_id);
+                let pred = ChainAnchor::Segment(gen0[usize::from(lane_id)].anchor);
+                let range = Some((
+                    30 + u64::from(lane_count - 1 - lane_id),
+                    40 + u64::from(lane_count - 1 - lane_id),
+                ));
+                let seg = make_seg(seg_id, lane_id, lane_count, pred, range);
+                records.push(PitrCatalogRecord::CommitSegment { metadata: seg });
+            }
+            let encoded = encode_catalog(&records).unwrap();
+            let replayed = replay_catalog(&encoded).unwrap();
+            assert_eq!(replayed.records, records);
+
+            let mut snap_segments: Vec<SegmentMetadata> = records
+                .iter()
+                .map(|r| match r {
+                    PitrCatalogRecord::CommitSegment { metadata } => metadata.clone(),
+                    _ => unreachable!(),
+                })
+                .collect();
+            snap_segments.sort_by_key(|m| m.key.segment_id.0);
+            let snapshot = PitrCatalogRecord::RetentionSnapshot(RetentionSnapshot {
+                repository_id: repo_id,
+                replaced_prefix_high_water: 0,
+                replaced_prefix_digest: [0; 32],
+                chain_starts: Vec::new(),
+                segments: snap_segments,
+                breaks: Vec::new(),
+                retention_cutoff: None,
+                oldest_advertised_commit_ts: Some(10),
+                backup_catalog_high_water: 0,
+                backup_catalog_digest: [0; 32],
+            });
+            let snap_bytes = encode_catalog(std::slice::from_ref(&snapshot)).unwrap();
+            assert_eq!(replay_catalog(&snap_bytes).unwrap().records, vec![snapshot]);
+        }
+
+        // Negative cases on L = 2.
+        let genesis = ChainAnchor::Genesis {
+            archive_epoch_id: epoch,
+        };
+        let l0_g0 = make_seg(0, 0, 2, genesis, Some((10, 20)));
+        let l1_g0 = make_seg(1, 1, 2, genesis, Some((15, 25)));
+
+        // Cross-lane predecessor link rejected.
+        let cross_lane = make_seg(2, 1, 2, ChainAnchor::Segment(l0_g0.anchor), Some((30, 35)));
+        assert!(
+            encode_catalog(&[
+                PitrCatalogRecord::CommitSegment {
+                    metadata: l0_g0.clone()
+                },
+                PitrCatalogRecord::CommitSegment {
+                    metadata: l1_g0.clone()
+                },
+                PitrCatalogRecord::CommitSegment {
+                    metadata: cross_lane
+                },
+            ])
+            .is_err()
+        );
+
+        // Per-lane timestamp overlap/regression rejected.
+        let regressed = make_seg(2, 0, 2, ChainAnchor::Segment(l0_g0.anchor), Some((20, 30)));
+        assert!(
+            encode_catalog(&[
+                PitrCatalogRecord::CommitSegment {
+                    metadata: l0_g0.clone()
+                },
+                PitrCatalogRecord::CommitSegment {
+                    metadata: regressed
+                },
+            ])
+            .is_err()
+        );
+
+        // Mixing single-lane and multi-lane in one epoch rejected.
+        let single = make_seg(2, 0, 0, genesis, Some((30, 35)));
+        assert!(
+            encode_catalog(&[
+                PitrCatalogRecord::CommitSegment {
+                    metadata: l0_g0.clone()
+                },
+                PitrCatalogRecord::CommitSegment { metadata: single },
+            ])
+            .is_err()
+        );
+
+        // Mixing different lane counts (2 vs 4) in one epoch rejected.
+        let four_lane = make_seg(2, 0, 4, genesis, Some((30, 35)));
+        assert!(
+            encode_catalog(&[
+                PitrCatalogRecord::CommitSegment {
+                    metadata: l0_g0.clone()
+                },
+                PitrCatalogRecord::CommitSegment {
+                    metadata: four_lane
+                },
+            ])
+            .is_err()
+        );
+
+        // Committing after an epoch CoverageBreak rejected.
+        let brk = CoverageBreak {
+            repository_id: repo_id,
+            timeline_id: timeline,
+            archive_epoch_id: epoch,
+            after: ChainAnchor::Segment(l0_g0.anchor),
+            first_uncovered_commit_ts: Some(21),
+            reason: CoverageBreakReason::SourceLoss,
+        };
+        assert!(
+            encode_catalog(&[
+                PitrCatalogRecord::CommitSegment { metadata: l0_g0 },
+                PitrCatalogRecord::CoverageBreak(brk),
+                PitrCatalogRecord::CommitSegment { metadata: l1_g0 },
+            ])
+            .is_err()
+        );
     }
 }

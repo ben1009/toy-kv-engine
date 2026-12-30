@@ -1517,6 +1517,7 @@ mod tests {
             immutable_boundary: None,
             migration_successor_boundary: None,
             lane_id: 0,
+            sealed_resolved_commit_ts: None,
         };
         let reclaimable = PitrObligation {
             state: ObligationState::Reclaimable,
@@ -1526,6 +1527,7 @@ mod tests {
             immutable_boundary: None,
             migration_successor_boundary: None,
             lane_id: 0,
+            sealed_resolved_commit_ts: None,
         };
         let previous = BTreeMap::from([(1, archived), (2, reclaimable)]);
         let current = BTreeMap::from([(1, archived)]);
@@ -1672,6 +1674,7 @@ mod tests {
                 immutable_boundary: None,
                 migration_successor_boundary: None,
                 lane_id: 0,
+                sealed_resolved_commit_ts: None,
             },
         )]);
         let mut manager =
@@ -1706,6 +1709,7 @@ mod tests {
                 immutable_boundary: None,
                 migration_successor_boundary: None,
                 lane_id: 0,
+                sealed_resolved_commit_ts: None,
             },
         )]);
         let mut manager =
@@ -1732,6 +1736,7 @@ mod tests {
                 immutable_boundary: None,
                 migration_successor_boundary: None,
                 lane_id: 0,
+                sealed_resolved_commit_ts: None,
             },
         )]);
         let mut manager =
@@ -1759,6 +1764,7 @@ mod tests {
                 immutable_boundary: None,
                 migration_successor_boundary: None,
                 lane_id: 0,
+                sealed_resolved_commit_ts: None,
             },
         )]);
         let mut manager =
@@ -1798,6 +1804,7 @@ mod tests {
                 immutable_boundary: None,
                 migration_successor_boundary: None,
                 lane_id: 0,
+                sealed_resolved_commit_ts: None,
             },
         )]);
         let mut reconciled = obligations.clone();
@@ -1824,6 +1831,7 @@ mod tests {
                 immutable_boundary: None,
                 migration_successor_boundary: None,
                 lane_id: 0,
+                sealed_resolved_commit_ts: None,
             },
         )]);
         let mut manager =
@@ -1856,6 +1864,7 @@ mod tests {
                 immutable_boundary: None,
                 migration_successor_boundary: None,
                 lane_id: 0,
+                sealed_resolved_commit_ts: None,
             },
         )]);
         let mut manager =

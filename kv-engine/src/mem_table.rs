@@ -8125,6 +8125,13 @@ impl MemTable {
         })
     }
 
+    pub(crate) fn wal_max_lane_logical_length(&self) -> Option<u64> {
+        self.wal
+            .as_ref()
+            .map(Wal::max_lane_logical_length)
+            .or_else(|| self.wal_logical_length())
+    }
+
     #[allow(dead_code)]
     pub(crate) fn wal_batch_count(&self) -> Option<u64> {
         self.wal.as_ref().map(Wal::batch_count).or_else(|| {

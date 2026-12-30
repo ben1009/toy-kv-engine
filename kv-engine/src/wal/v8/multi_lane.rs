@@ -700,6 +700,26 @@ impl MultiLaneV8Wal {
         self.lanes[0].owner.max_inflight_tickets()
     }
 
+    pub(crate) fn total_admitted_length(&self) -> u64 {
+        self.lanes.iter().fold(0_u64, |acc, slot| {
+            acc.saturating_add(slot.owner.admitted_length())
+        })
+    }
+
+    pub(crate) fn max_lane_admitted_length(&self) -> u64 {
+        self.lanes
+            .iter()
+            .map(|slot| slot.owner.admitted_length())
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn total_admitted_ticket_count(&self) -> u64 {
+        self.lanes.iter().fold(0_u64, |acc, slot| {
+            acc.saturating_add(slot.owner.admitted_ticket_end())
+        })
+    }
+
     pub(crate) fn header_flags(&self) -> u16 {
         self.lanes
             .iter()
