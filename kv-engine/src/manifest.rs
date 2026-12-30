@@ -2145,9 +2145,28 @@ mod v8_compatibility_guard_tests {
         let (_dir, path) = write_and_append_tail(&base_records, &sealed_encoded[..LANES_LEN]);
         assert!(Manifest::recover(&path).is_err());
 
-        // Authorized cuts when all lanes are in Sealing.
+        // Authorized cuts when all lanes are in Sealing: verify every single byte boundary
+        // directly, plus end-to-end Manifest::recover on representative cuts.
         let mut sealing_records = base_records;
         sealing_records.push(seal_start_record);
+        for cut in DISC_LEN..sealed_encoded.len() {
+            assert!(
+                Manifest::is_recoverable_multi_lane_segment_sealed_tail(
+                    &sealing_records,
+                    &sealed_encoded[..cut],
+                ),
+                "expected authorized cut {cut}/{} to be recoverable: {:?}",
+                sealed_encoded.len(),
+                String::from_utf8_lossy(&sealed_encoded[..cut])
+            );
+        }
+        assert!(
+            !Manifest::is_recoverable_multi_lane_segment_sealed_tail(
+                &sealing_records,
+                &sealed_encoded,
+            ),
+            "complete MultiLaneSegmentSealed record is not a truncated tail"
+        );
         for cut in [
             DISC_LEN,
             LANES_LEN,
@@ -2164,14 +2183,212 @@ mod v8_compatibility_guard_tests {
             ));
         }
 
-        // Unauthorized: malformed field key and ambiguous short prefixes.
+        // Empty multi-lane rotation (ticket_end == 0, null commit metadata) at every byte cut.
+        {
+            let empty_boundaries: std::collections::BTreeMap<u8, ActiveBoundary> = (0_u8..2_u8)
+                .map(|lane_id| {
+                    let seg_id = u64::from(lane_id);
+                    let header = crate::wal::v8::codec::WalV8Header {
+                        timeline_id: crate::pitr::TimelineId(timeline_id),
+                        archive_epoch_id: crate::pitr::ArchiveEpochId(epoch_id),
+                        segment_id: crate::pitr::SegmentId(seg_id),
+                        predecessor: crate::pitr::ChainAnchor::Genesis {
+                            archive_epoch_id: crate::pitr::ArchiveEpochId(epoch_id),
+                        },
+                        incarnation: [20 + lane_id; 16],
+                        flags: crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE,
+                        lane_id,
+                        lane_count: 2,
+                    };
+                    (
+                        lane_id,
+                        ActiveBoundary {
+                            timeline_id,
+                            archive_epoch_id: epoch_id,
+                            segment_id: seg_id,
+                            incarnation: [20 + lane_id; 16],
+                            wal_format: PitrWalFormat::V8,
+                            wal_header_flags: crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE,
+                            lane_id,
+                            lane_count: 2,
+                            ticket_end: 0,
+                            durable_end: 4096,
+                            last_commit_ts: 0,
+                            prefix_digest: header.initial_prefix_digest().unwrap(),
+                        },
+                    )
+                })
+                .collect();
+            let empty_seal_start = (0_u8..2_u8)
+                .map(|lane_id| {
+                    let seg_id = u64::from(lane_id);
+                    let active = empty_boundaries[&lane_id];
+                    let imm = ImmutableBoundary {
+                        active,
+                        sealed_end: 8192,
+                        terminal_frontier_digest: [40 + lane_id; 32],
+                        wal_digest: [50 + lane_id; 32],
+                    };
+                    (
+                        lane_id,
+                        MultiLaneSealStartEntry {
+                            segment_id: seg_id,
+                            successor_segment_id: 2 + u64::from(lane_id),
+                            immutable_boundary: imm,
+                        },
+                    )
+                })
+                .collect();
+            let empty_sealing_records = vec![
+                ManifestRecord::Pitr(PitrManifestRecord::EnableIntentMultiLane {
+                    repository_id: repo_id,
+                    timeline_id,
+                    archive_epoch_id: epoch_id,
+                    config: PersistedPitrConfig {
+                        archive_interval_ms: 1000,
+                        max_segment_bytes: 256 * 1024,
+                        max_unarchived_bytes: 4 * 1024 * 1024,
+                        max_source_spool_bytes: 8 * 1024 * 1024,
+                    },
+                    wal_lane_count: 2,
+                }),
+                ManifestRecord::NewPitrMemtable {
+                    id: 1,
+                    segment_id: 0,
+                },
+                ManifestRecord::Pitr(PitrManifestRecord::EnableCompleteMultiLane {
+                    lane_boundaries: empty_boundaries,
+                }),
+                ManifestRecord::Pitr(PitrManifestRecord::MultiLaneSealStarted {
+                    lanes: empty_seal_start,
+                }),
+            ];
+            let empty_sealed_lanes = (0_u8..2_u8)
+                .map(|lane_id| {
+                    let seg_id = u64::from(lane_id);
+                    let succ_id = 2 + u64::from(lane_id);
+                    let header = crate::wal::v8::codec::WalV8Header {
+                        timeline_id: crate::pitr::TimelineId(timeline_id),
+                        archive_epoch_id: crate::pitr::ArchiveEpochId(epoch_id),
+                        segment_id: crate::pitr::SegmentId(succ_id),
+                        predecessor: crate::pitr::ChainAnchor::Segment(
+                            crate::pitr::SegmentAnchor {
+                                segment_id: crate::pitr::SegmentId(seg_id),
+                                wal_digest: [50 + lane_id; 32],
+                                seal_digest: [60 + lane_id; 32],
+                            },
+                        ),
+                        incarnation: [70 + lane_id; 16],
+                        flags: crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE,
+                        lane_id,
+                        lane_count: 2,
+                    };
+                    (
+                        lane_id,
+                        MultiLaneSegmentSealedEntry {
+                            segment_id: seg_id,
+                            segment_anchor: PersistedChainAnchor::Segment {
+                                segment_id: seg_id,
+                                wal_digest: [50 + lane_id; 32],
+                                seal_digest: [60 + lane_id; 32],
+                            },
+                            successor_active_boundary: ActiveBoundary {
+                                timeline_id,
+                                archive_epoch_id: epoch_id,
+                                segment_id: succ_id,
+                                incarnation: [70 + lane_id; 16],
+                                wal_format: PitrWalFormat::V8,
+                                wal_header_flags:
+                                    crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE,
+                                lane_id,
+                                lane_count: 2,
+                                ticket_end: 0,
+                                durable_end: 4096,
+                                last_commit_ts: 0,
+                                prefix_digest: header.initial_prefix_digest().unwrap(),
+                            },
+                        },
+                    )
+                })
+                .collect();
+            let empty_sealed_encoded = serde_json::to_vec(&ManifestRecord::Pitr(
+                PitrManifestRecord::MultiLaneSegmentSealed {
+                    lanes: empty_sealed_lanes,
+                    last_recorded_at: None,
+                    last_commit_anchor: None,
+                },
+            ))
+            .unwrap();
+            for cut in DISC_LEN..empty_sealed_encoded.len() {
+                assert!(
+                    Manifest::is_recoverable_multi_lane_segment_sealed_tail(
+                        &empty_sealing_records,
+                        &empty_sealed_encoded[..cut],
+                    ),
+                    "expected empty rotation cut {cut}/{} to be recoverable",
+                    empty_sealed_encoded.len()
+                );
+            }
+            assert!(!Manifest::is_recoverable_multi_lane_segment_sealed_tail(
+                &empty_sealing_records,
+                &empty_sealed_encoded,
+            ));
+        }
+
+        // Unauthorized: malformed keys, wrong lane/segment/digest/anchor, tampered prefix_digest,
+        // trailing garbage, and ambiguous short prefixes.
+        let sealed_text = String::from_utf8(sealed_encoded.clone()).unwrap();
+        let wrong_wal_digest = sealed_text.replace(
+            &serde_json::to_string(&[50_u8; 32]).unwrap(),
+            &serde_json::to_string(&[99_u8; 32]).unwrap(),
+        );
+        let wrong_succ_seg = sealed_text.replacen("\"segment_id\":2,", "\"segment_id\":9,", 1);
+        let wrong_anchor_seg = sealed_text.replacen(
+            "\"last_commit_anchor\":{\"segment_id\":1,\"commit_ts\":21",
+            "\"last_commit_anchor\":{\"segment_id\":0,\"commit_ts\":21",
+            1,
+        );
+        let wrong_anchor_ts = sealed_text.replacen(
+            "\"last_commit_anchor\":{\"segment_id\":1,\"commit_ts\":21",
+            "\"last_commit_anchor\":{\"segment_id\":1,\"commit_ts\":99",
+            1,
+        );
+        let tampered_lane0_prefix = {
+            let lane0_marker = "\"prefix_digest\":[";
+            let pos = sealed_text.find(lane0_marker).unwrap() + lane0_marker.len();
+            let end = sealed_text[pos..].find(']').unwrap() + pos;
+            let mut s = sealed_text.clone();
+            s.replace_range(
+                pos..end,
+                "0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0",
+            );
+            s
+        };
+        let wrong_wal_len = wrong_wal_digest.len() - 4;
+        let wrong_succ_len = wrong_succ_seg.len() - 4;
+        let wrong_anchor_seg_len = wrong_anchor_seg.len() - 4;
+        let wrong_anchor_ts_len = wrong_anchor_ts.len() - 4;
+        let tampered_prefix_len = tampered_lane0_prefix.len() - 4;
         for bad_tail in [
             b"{\"Pitr\":{\"MultiLaneSegmentSealed\":{\"bogus\":".as_slice(),
+            b"{\"Pitr\":{\"MultiLaneSegmentSealed\":{\"lanes\":{\"1\":".as_slice(),
+            b"{\"Pitr\":{\"MultiLaneSegmentSealed\":{\"lanes\":{\"0\":{\"segment_id\":99,"
+                .as_slice(),
+            b"{\"Pitr\":{\"MultiLaneSegmentSealed\":{\"lanes\":{garbage".as_slice(),
+            &wrong_wal_digest.as_bytes()[..wrong_wal_len],
+            &wrong_succ_seg.as_bytes()[..wrong_succ_len],
+            &wrong_anchor_seg.as_bytes()[..wrong_anchor_seg_len],
+            &wrong_anchor_ts.as_bytes()[..wrong_anchor_ts_len],
+            &tampered_lane0_prefix.as_bytes()[..tampered_prefix_len],
             b"{".as_slice(),
             b"{\"Pitr\":{\"MultiLane".as_slice(),
         ] {
             let (_dir, path) = write_and_append_tail(&sealing_records, bad_tail);
-            assert!(Manifest::recover(&path).is_err());
+            assert!(
+                Manifest::recover(&path).is_err(),
+                "expected bad tail to be rejected: {:?}",
+                String::from_utf8_lossy(bad_tail)
+            );
         }
 
         // Unauthorized: already MultiLaneSegmentSealed.
@@ -3351,15 +3568,119 @@ impl Manifest {
         records: &[ManifestRecord],
         tail: &[u8],
     ) -> bool {
-        use crate::pitr::manifest::{ObligationState, PitrMode, PitrWalFormat};
+        use crate::pitr::manifest::{
+            MultiLaneSegmentSealedEntry, ObligationState, PersistedChainAnchor, PitrMode,
+            PitrWalFormat,
+        };
+        use crate::wal::v8::codec::{
+            WAL_V8_HEADER_FLAG_MULTI_LANE, WAL_V8_HEADER_KNOWN_FLAGS, WalV8Header,
+        };
+
+        #[derive(Clone, Copy, Eq, PartialEq)]
+        enum PrefixStep {
+            Matched,
+            Truncated,
+            Mismatch,
+        }
+
+        fn match_literal(rest: &mut &[u8], expected: &[u8]) -> PrefixStep {
+            if rest.is_empty() {
+                return PrefixStep::Truncated;
+            }
+            if let Some(next) = rest.strip_prefix(expected) {
+                *rest = next;
+                PrefixStep::Matched
+            } else if expected.starts_with(rest) {
+                *rest = &[];
+                PrefixStep::Truncated
+            } else {
+                PrefixStep::Mismatch
+            }
+        }
+
+        fn match_u64_decimal(rest: &mut &[u8], allow_negative: bool) -> (PrefixStep, Option<i128>) {
+            let bytes = *rest;
+            if bytes.is_empty() {
+                return (PrefixStep::Truncated, None);
+            }
+            let mut idx = 0_usize;
+            if allow_negative && bytes[idx] == b'-' {
+                idx += 1;
+                if idx == bytes.len() {
+                    *rest = &[];
+                    return (PrefixStep::Truncated, None);
+                }
+            }
+            let digit_start = idx;
+            while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+                idx += 1;
+            }
+            if idx == digit_start {
+                return (PrefixStep::Mismatch, None);
+            }
+            let digits = &bytes[digit_start..idx];
+            if digits.len() > 1 && digits[0] == b'0' {
+                return (PrefixStep::Mismatch, None);
+            }
+            if allow_negative && bytes[0] == b'-' && digits == b"0" {
+                return (PrefixStep::Mismatch, None);
+            }
+            let std::result::Result::Ok(text) = std::str::from_utf8(&bytes[..idx]) else {
+                return (PrefixStep::Mismatch, None);
+            };
+            let std::result::Result::Ok(value) = text.parse::<i128>() else {
+                return (PrefixStep::Mismatch, None);
+            };
+            *rest = &bytes[idx..];
+            if rest.is_empty() {
+                (PrefixStep::Truncated, Some(value))
+            } else {
+                (PrefixStep::Matched, Some(value))
+            }
+        }
+
+        fn match_u8_array(rest: &mut &[u8], count: usize) -> PrefixStep {
+            match match_literal(rest, b"[") {
+                PrefixStep::Matched => {}
+                other => return other,
+            }
+            for i in 0..count {
+                if i > 0 {
+                    match match_literal(rest, b",") {
+                        PrefixStep::Matched => {}
+                        other => return other,
+                    }
+                }
+                let (step, val) = match_u64_decimal(rest, false);
+                if val.is_none_or(|v| !(0..=255).contains(&v)) {
+                    return if step == PrefixStep::Truncated && val.is_none() {
+                        PrefixStep::Truncated
+                    } else {
+                        PrefixStep::Mismatch
+                    };
+                }
+                if step == PrefixStep::Truncated {
+                    return PrefixStep::Truncated;
+                }
+            }
+            match_literal(rest, b"]")
+        }
+
+        macro_rules! step_or_return {
+            ($expr:expr) => {
+                match $expr {
+                    PrefixStep::Matched => {}
+                    PrefixStep::Truncated => return true,
+                    PrefixStep::Mismatch => return false,
+                }
+            };
+        }
 
         const DISCRIMINATOR: &[u8] = b"{\"Pitr\":{\"MultiLaneSegmentSealed\"";
         const LANES_PREFIX: &[u8] = b"{\"Pitr\":{\"MultiLaneSegmentSealed\":{\"lanes\":{";
 
         let tail = tail.trim_ascii_start();
-        if !tail.starts_with(DISCRIMINATOR)
-            || (!LANES_PREFIX.starts_with(tail) && !tail.starts_with(LANES_PREFIX))
-        {
+        if !tail.starts_with(DISCRIMINATOR) {
             return false;
         }
 
@@ -3377,20 +3698,245 @@ impl Manifest {
             return false;
         }
 
-        (0..lane_count).all(|lane_id| {
+        let mut sealing_lanes = Vec::with_capacity(usize::from(lane_count));
+        let mut max_sealed_commit: Option<(u64, u64)> = None;
+        for lane_id in 0..lane_count {
             let Some(boundary) = pitr_state.lane_boundaries.get(&lane_id) else {
                 return false;
             };
-            pitr_state
-                .obligations
-                .get(&boundary.segment_id)
-                .is_some_and(|ob| {
-                    ob.state == ObligationState::Sealing
-                        && ob.lane_id == lane_id
-                        && ob.wal_format == PitrWalFormat::V8
-                        && ob.immutable_boundary.is_some()
-                })
-        })
+            let Some(ob) = pitr_state.obligations.get(&boundary.segment_id) else {
+                return false;
+            };
+            if ob.state != ObligationState::Sealing
+                || ob.lane_id != lane_id
+                || ob.wal_format != PitrWalFormat::V8
+            {
+                return false;
+            }
+            let Some(immutable) = ob.immutable_boundary else {
+                return false;
+            };
+            if immutable.active.ticket_end != 0 {
+                let ts = immutable.active.last_commit_ts;
+                if max_sealed_commit.is_none_or(|(_, max_ts)| ts > max_ts) {
+                    max_sealed_commit = Some((boundary.segment_id, ts));
+                }
+            }
+            sealing_lanes.push((
+                lane_id,
+                boundary.segment_id,
+                ob.successor_segment_id,
+                immutable,
+            ));
+        }
+        let Some(timeline_id) = pitr_state.timeline_id else {
+            return false;
+        };
+        let Some(archive_epoch_id) = pitr_state.archive_epoch_id else {
+            return false;
+        };
+        let std::result::Result::Ok(timeline_json) = serde_json::to_string(&timeline_id) else {
+            return false;
+        };
+        let std::result::Result::Ok(epoch_json) = serde_json::to_string(&archive_epoch_id) else {
+            return false;
+        };
+
+        let mut rest = tail;
+        step_or_return!(match_literal(&mut rest, LANES_PREFIX));
+
+        for &(lane_id, seg_id, succ_id, immutable) in &sealing_lanes {
+            if lane_id > 0 {
+                step_or_return!(match_literal(&mut rest, b","));
+            }
+            let lane_key = format!("\"{lane_id}\":");
+            step_or_return!(match_literal(&mut rest, lane_key.as_bytes()));
+            let entry_start = rest;
+
+            let std::result::Result::Ok(wal_digest_json) =
+                serde_json::to_string(&immutable.wal_digest)
+            else {
+                return false;
+            };
+            let entry_prefix = format!(
+                "{{\"segment_id\":{seg_id},\"segment_anchor\":{{\"Segment\":{{\"segment_id\":{seg_id},\"wal_digest\":{wal_digest_json},\"seal_digest\":"
+            );
+            step_or_return!(match_literal(&mut rest, entry_prefix.as_bytes()));
+            step_or_return!(match_u8_array(&mut rest, 32));
+
+            let succ_prefix = format!(
+                "}}}},\"successor_active_boundary\":{{\"timeline_id\":{timeline_json},\"archive_epoch_id\":{epoch_json},\"segment_id\":{succ_id},\"incarnation\":"
+            );
+            step_or_return!(match_literal(&mut rest, succ_prefix.as_bytes()));
+            step_or_return!(match_u8_array(&mut rest, 16));
+
+            step_or_return!(match_literal(
+                &mut rest,
+                b",\"wal_format\":\"V8\",\"wal_header_flags\":"
+            ));
+            let (flags_step, flags_val) = match_u64_decimal(&mut rest, false);
+            match flags_step {
+                PrefixStep::Truncated => {
+                    if let Some(v) = flags_val
+                        && (v < 0 || v > i128::from(u16::MAX))
+                    {
+                        return false;
+                    }
+                    return true;
+                }
+                PrefixStep::Mismatch => return false,
+                PrefixStep::Matched => {
+                    let Some(v) = flags_val.and_then(|v| u16::try_from(v).ok()) else {
+                        return false;
+                    };
+                    if v & WAL_V8_HEADER_FLAG_MULTI_LANE == 0 || v & !WAL_V8_HEADER_KNOWN_FLAGS != 0
+                    {
+                        return false;
+                    }
+                }
+            }
+            if lane_id > 0 {
+                let lane_id_field = format!(",\"lane_id\":{lane_id}");
+                step_or_return!(match_literal(&mut rest, lane_id_field.as_bytes()));
+            }
+            let fixed_tail = format!(
+                ",\"lane_count\":{lane_count},\"ticket_end\":0,\"durable_end\":4096,\"last_commit_ts\":0,\"prefix_digest\":"
+            );
+            step_or_return!(match_literal(&mut rest, fixed_tail.as_bytes()));
+            step_or_return!(match_u8_array(&mut rest, 32));
+            step_or_return!(match_literal(&mut rest, b"}}"));
+
+            let entry_bytes = &entry_start[..entry_start.len() - rest.len()];
+            let std::result::Result::Ok(entry) =
+                serde_json::from_slice::<MultiLaneSegmentSealedEntry>(entry_bytes)
+            else {
+                return false;
+            };
+            if entry.successor_active_boundary.validate().is_err() {
+                return false;
+            }
+            let PersistedChainAnchor::Segment {
+                segment_id: anchor_seg,
+                wal_digest,
+                seal_digest,
+            } = entry.segment_anchor
+            else {
+                return false;
+            };
+            if anchor_seg != seg_id || wal_digest != immutable.wal_digest {
+                return false;
+            }
+            let succ = entry.successor_active_boundary;
+            let header = WalV8Header {
+                timeline_id: crate::pitr::TimelineId(succ.timeline_id),
+                archive_epoch_id: crate::pitr::ArchiveEpochId(succ.archive_epoch_id),
+                segment_id: crate::pitr::SegmentId(succ.segment_id),
+                predecessor: crate::pitr::ChainAnchor::Segment(crate::pitr::SegmentAnchor {
+                    segment_id: crate::pitr::SegmentId(anchor_seg),
+                    wal_digest,
+                    seal_digest,
+                }),
+                incarnation: succ.incarnation,
+                flags: succ.wal_header_flags,
+                lane_id: succ.lane_id,
+                lane_count: succ.lane_count,
+            };
+            if header.initial_prefix_digest().ok() != Some(succ.prefix_digest) {
+                return false;
+            }
+        }
+
+        step_or_return!(match_literal(&mut rest, b"},\"last_recorded_at\":"));
+        match max_sealed_commit {
+            None => {
+                step_or_return!(match_literal(
+                    &mut rest,
+                    b"null,\"last_commit_anchor\":null"
+                ));
+            }
+            Some((max_seg_id, max_ts)) => {
+                step_or_return!(match_literal(&mut rest, b"{\"secs\":"));
+                let (secs_step, secs_val) = match_u64_decimal(&mut rest, true);
+                match secs_step {
+                    PrefixStep::Truncated => {
+                        if let Some(v) = secs_val
+                            && i64::try_from(v).is_err()
+                        {
+                            return false;
+                        }
+                        return true;
+                    }
+                    PrefixStep::Mismatch => return false,
+                    PrefixStep::Matched => {
+                        if secs_val.and_then(|v| i64::try_from(v).ok()).is_none() {
+                            return false;
+                        }
+                    }
+                }
+                step_or_return!(match_literal(&mut rest, b",\"nanos\":"));
+                let (nanos_step, nanos_val) = match_u64_decimal(&mut rest, false);
+                match nanos_step {
+                    PrefixStep::Truncated => {
+                        if let Some(v) = nanos_val
+                            && !(0..1_000_000_000).contains(&v)
+                        {
+                            return false;
+                        }
+                        return true;
+                    }
+                    PrefixStep::Mismatch => return false,
+                    PrefixStep::Matched => {
+                        if nanos_val.is_none_or(|v| !(0..1_000_000_000).contains(&v)) {
+                            return false;
+                        }
+                    }
+                }
+                let anchor_prefix = format!(
+                    "}},\"last_commit_anchor\":{{\"segment_id\":{max_seg_id},\"commit_ts\":{max_ts},\"recorded_at\":{{\"secs\":"
+                );
+                step_or_return!(match_literal(&mut rest, anchor_prefix.as_bytes()));
+                let (a_secs_step, a_secs_val) = match_u64_decimal(&mut rest, true);
+                match a_secs_step {
+                    PrefixStep::Truncated => {
+                        if let Some(v) = a_secs_val
+                            && i64::try_from(v).is_err()
+                        {
+                            return false;
+                        }
+                        return true;
+                    }
+                    PrefixStep::Mismatch => return false,
+                    PrefixStep::Matched => {
+                        if a_secs_val.and_then(|v| i64::try_from(v).ok()).is_none() {
+                            return false;
+                        }
+                    }
+                }
+                step_or_return!(match_literal(&mut rest, b",\"nanos\":"));
+                let (a_nanos_step, a_nanos_val) = match_u64_decimal(&mut rest, false);
+                match a_nanos_step {
+                    PrefixStep::Truncated => {
+                        if let Some(v) = a_nanos_val
+                            && !(0..1_000_000_000).contains(&v)
+                        {
+                            return false;
+                        }
+                        return true;
+                    }
+                    PrefixStep::Mismatch => return false,
+                    PrefixStep::Matched => {
+                        if a_nanos_val.is_none_or(|v| !(0..1_000_000_000).contains(&v)) {
+                            return false;
+                        }
+                    }
+                }
+                step_or_return!(match_literal(&mut rest, b"},\"entry_digest\":"));
+                step_or_return!(match_u8_array(&mut rest, 32));
+                step_or_return!(match_literal(&mut rest, b"}"));
+            }
+        }
+
+        rest.len() < 3 && b"}}}".starts_with(rest)
     }
 
     fn is_recoverable_multi_lane_reclaimed_tail(records: &[ManifestRecord], tail: &[u8]) -> bool {

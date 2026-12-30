@@ -10730,9 +10730,18 @@ impl KvEngine {
 
             let mut deferred_drops = Vec::with_capacity(prepared_lanes.len());
             for lane in &mut prepared_lanes {
+                use std::os::unix::fs::OpenOptionsExt;
+
                 let sealed_end = lane.seal.boundary.sealed_end;
+                let lane_owner = multi_lane
+                    .lane(lane.lane_id)?
+                    .reservation_owner()
+                    .ok_or_else(|| {
+                        anyhow!("lane {} is missing its reservation owner", lane.lane_id)
+                    })?;
                 let wal = fs::OpenOptions::new()
                     .write(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
                     .open(&lane.wal_path)
                     .with_context(|| {
                         format!(
@@ -10740,7 +10749,20 @@ impl KvEngine {
                             lane.wal_path.display()
                         )
                     })?;
-                let physical_len = wal.metadata()?.len();
+                let wal_fd_meta = wal.metadata()?;
+                let wal_path_meta = fs::symlink_metadata(&lane.wal_path)?;
+                ensure!(
+                    wal_fd_meta.file_type().is_file()
+                        && wal_path_meta.file_type().is_file()
+                        && wal_fd_meta.dev() == wal_path_meta.dev()
+                        && wal_fd_meta.ino() == wal_path_meta.ino(),
+                    "frozen multi-lane v8 WAL lane {} identity changed before truncation",
+                    lane.lane_id
+                );
+                lane_owner
+                    .image_owner()
+                    .validate_image(wal_fd_meta.dev(), wal_fd_meta.ino())?;
+                let physical_len = wal_fd_meta.len();
                 ensure!(
                     physical_len >= sealed_end,
                     "multi-lane v8 WAL lane {} is shorter than durable Sealing boundary",
@@ -10781,12 +10803,6 @@ impl KvEngine {
                     "frozen multi-lane v8 WAL lane {} identity changed after seal install",
                     lane.lane_id
                 );
-                let lane_owner = multi_lane
-                    .lane(lane.lane_id)?
-                    .reservation_owner()
-                    .ok_or_else(|| {
-                        anyhow!("lane {} is missing its reservation owner", lane.lane_id)
-                    })?;
                 lane_owner
                     .image_owner()
                     .validate_image(wal_fd_meta.dev(), wal_fd_meta.ino())?;
@@ -11149,9 +11165,12 @@ impl KvEngine {
                 segment_id,
             );
 
+            use std::os::unix::fs::OpenOptionsExt;
+
             let wal = fs::OpenOptions::new()
                 .read(true)
                 .write(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
                 .open(&wal_path)
                 .with_context(|| {
                     format!(
@@ -11159,7 +11178,19 @@ impl KvEngine {
                         wal_path.display()
                     )
                 })?;
-            let physical_len = wal.metadata()?.len();
+            let wal_fd_meta = wal.metadata()?;
+            let wal_path_meta = fs::symlink_metadata(&wal_path)?;
+            ensure!(
+                wal_fd_meta.file_type().is_file()
+                    && wal_path_meta.file_type().is_file()
+                    && wal_fd_meta.dev() == wal_path_meta.dev()
+                    && wal_fd_meta.ino() == wal_path_meta.ino(),
+                "frozen multi-lane v8 WAL lane {lane_id} identity changed before truncation"
+            );
+            lane_owner
+                .image_owner()
+                .validate_image(wal_fd_meta.dev(), wal_fd_meta.ino())?;
+            let physical_len = wal_fd_meta.len();
             ensure!(
                 physical_len >= immutable.sealed_end,
                 "multi-lane v8 WAL lane {lane_id} is shorter than durable Sealing boundary"
@@ -62225,6 +62256,144 @@ mod tests {
         );
         assert_eq!(reopened.get(b"sa-0000")?.as_deref(), Some(value.as_slice()));
         reopened.close()?;
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "chaos-testing"))]
+    #[test]
+    fn failpoint_multi_lane_resume_rejects_replaced_or_symlinked_wal_without_truncating()
+    -> anyhow::Result<()> {
+        const CHILD_DIR_ENV: &str = "TOYKV_TEST_ML_RESUME_REPLACE_WAL_DIR";
+        const TEST_NAME: &str = "lsm_storage::tests::failpoint_multi_lane_resume_rejects_replaced_or_symlinked_wal_without_truncating";
+
+        if let Some(child_dir) = std::env::var_os(CHILD_DIR_ENV) {
+            let child_dir = std::path::PathBuf::from(child_dir);
+            let db = child_dir.join("db");
+            let repo = child_dir.join("repo");
+            let skip_marker = child_dir.join("skip.marker");
+            let opts = LsmStorageOptions {
+                enable_wal: true,
+                pitr_repository: Some(repo.clone()),
+                pitr_writer_format: crate::PitrWriterFormat::V8,
+                wal_v8_lane_count: 2,
+                ..LsmStorageOptions::default_for_test()
+            };
+            let engine =
+                match KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel) {
+                    Ok(engine) => engine,
+                    Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                        std::fs::write(&skip_marker, format!("{error:#}"))?;
+                        std::process::exit(0);
+                    }
+                    Err(error) => return Err(error),
+                };
+            engine.enable_pitr(crate::pitr::api::PitrOptions {
+                repository: repo,
+                config: crate::pitr::api::PersistedPitrConfig {
+                    archive_interval: std::time::Duration::from_secs(3600),
+                    max_segment_bytes: 256 * 1024,
+                    max_unarchived_bytes: 4 * 1024 * 1024,
+                    max_source_spool_bytes: 8 * 1024 * 1024,
+                },
+                runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+            })?;
+            let _scenario = crate::chaos::failpoint::FailScenario::setup();
+            fail::cfg("pitr.multi_lane_after_seal_started", "return")
+                .map_err(anyhow::Error::msg)?;
+            let value = vec![b'r'; 8 * 1024];
+            let mut hit = false;
+            for i in 0..256_u32 {
+                if engine.put(format!("rw-{i:04}").as_bytes(), &value).is_err() {
+                    hit = true;
+                    break;
+                }
+            }
+            fail::remove("pitr.multi_lane_after_seal_started");
+            assert!(hit, "must hit pitr.multi_lane_after_seal_started");
+            std::mem::forget(engine);
+            std::process::exit(0);
+        }
+
+        for mode in ["replaced_regular_file", "symlink"] {
+            let dir = tempdir()?;
+            let db = dir.path().join("db");
+            let repo = dir.path().join("repo");
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", TEST_NAME, "--nocapture"])
+                .env(CHILD_DIR_ENV, dir.path())
+                .status()?;
+            assert!(status.success(), "child failed for {mode}: {status}");
+            if dir.path().join("skip.marker").exists() {
+                eprintln!(
+                    "skipping multi-lane replaced/symlinked WAL resume test (io_uring unavailable)"
+                );
+                return Ok(());
+            }
+
+            let opts = LsmStorageOptions {
+                enable_wal: true,
+                pitr_repository: Some(repo.clone()),
+                pitr_writer_format: crate::PitrWriterFormat::V8,
+                wal_v8_lane_count: 2,
+                ..LsmStorageOptions::default_for_test()
+            };
+            let reopened =
+                KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel)?;
+            assert!(
+                !reopened
+                    .inner
+                    .mvcc
+                    .as_ref()
+                    .expect("mvcc")
+                    .commit_admission_is_open()
+            );
+            let lane0_seg = reopened.pitr_manifest_state.lock().lane_boundaries[&0].segment_id;
+            let sealed_end = reopened.pitr_manifest_state.lock().obligations[&lane0_seg]
+                .immutable_boundary
+                .expect("lane 0 immutable boundary")
+                .sealed_end;
+            let lane0_wal = crate::wal::v8::multi_lane::lane_wal_path(&db, &[], 0, lane0_seg);
+            let sentinel_len = usize::try_from(sealed_end + 4096)?;
+
+            if mode == "replaced_regular_file" {
+                let sentinel = vec![0x5A_u8; sentinel_len];
+                std::fs::remove_file(&lane0_wal)?;
+                std::fs::write(&lane0_wal, &sentinel)?;
+                assert!(
+                    reopened.resume_pitr(&repo).is_err(),
+                    "resume must reject a replaced WAL file"
+                );
+                let after = std::fs::read(&lane0_wal)?;
+                assert_eq!(
+                    after.len(),
+                    sentinel.len(),
+                    "replaced WAL file must not be truncated"
+                );
+                assert_eq!(
+                    after, sentinel,
+                    "replaced WAL file contents must stay intact"
+                );
+            } else {
+                let target = dir.path().join("symlink_target.dat");
+                let sentinel = vec![0xA5_u8; sentinel_len];
+                std::fs::write(&target, &sentinel)?;
+                std::fs::remove_file(&lane0_wal)?;
+                std::os::unix::fs::symlink(&target, &lane0_wal)?;
+                assert!(
+                    reopened.resume_pitr(&repo).is_err(),
+                    "resume must reject a symlinked WAL path"
+                );
+                let after = std::fs::read(&target)?;
+                assert_eq!(
+                    after.len(),
+                    sentinel.len(),
+                    "symlink target must not be truncated"
+                );
+                assert_eq!(after, sentinel, "symlink target contents must stay intact");
+            }
+            reopened.close()?;
+        }
+
         Ok(())
     }
 
