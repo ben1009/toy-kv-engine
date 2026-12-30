@@ -58278,6 +58278,179 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn multi_lane_v8_shared_workers_adaptive_h4_low_and_high_concurrency_and_reopen()
+    -> anyhow::Result<()> {
+        use crate::wal::v8::leader::{
+            WalV8CoalesceTargetPolicy, with_test_wal_v8_adaptive_h4_overrides,
+        };
+        use crate::wal::v8::multi_lane::with_test_wal_v8_worker_count;
+        use std::collections::HashSet;
+        use std::time::Duration;
+
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let lane_dirs: Vec<_> = (0..4)
+            .map(|i| dir.path().join(format!("lane{i}")))
+            .collect();
+
+        let opts = LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo.clone()),
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            wal_v8_lane_count: 4,
+            wal_v8_lane_dirs: lane_dirs,
+            ..LsmStorageOptions::default_for_test()
+        };
+
+        let engine = match with_test_wal_v8_worker_count(2, || {
+            with_test_wal_v8_adaptive_h4_overrides(
+                Some((6, 100, 16)),
+                Some(WalV8CoalesceTargetPolicy::PointOnly(20)),
+                Some(200),
+                Some(16),
+                || {
+                    let engine = KvEngine::open_with_wal_io_mode(
+                        &db,
+                        opts.clone(),
+                        crate::wal::WalIoMode::Parallel,
+                    )?;
+                    engine.enable_pitr(crate::pitr::api::PitrOptions {
+                        repository: repo.clone(),
+                        config: crate::pitr::api::PersistedPitrConfig {
+                            archive_interval: Duration::from_secs(3600),
+                            max_segment_bytes: 4 * 1024 * 1024,
+                            max_unarchived_bytes: 16 * 1024 * 1024,
+                            max_source_spool_bytes: 32 * 1024 * 1024,
+                        },
+                        runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+                    })?;
+                    Ok::<_, anyhow::Error>(engine)
+                },
+            )
+        }) {
+            Ok(engine) => Arc::new(engine),
+            Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                eprintln!(
+                    "skipping shared multi-lane adaptive H4 E2E test (io_uring unavailable): {error:#}"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+
+        let shared_tids = engine
+            .inner
+            .state
+            .load()
+            .memtable
+            .v8_wal_worker_thread_ids_for_test()
+            .expect("multi-lane V8 WAL must expose worker thread ids");
+        assert_eq!(shared_tids.len(), 4);
+        assert!(shared_tids.iter().all(Option::is_some));
+        assert_eq!(shared_tids[0], shared_tids[2]);
+        assert_eq!(shared_tids[1], shared_tids[3]);
+        assert_ne!(shared_tids[0], shared_tids[1]);
+
+        // Low-concurrency staggered puts bypass adaptive H4 and must complete promptly.
+        for idx in 0..5_usize {
+            std::thread::sleep(Duration::from_millis(2));
+            let key = format!("ah4-stagger-{idx}");
+            let val = format!("ah4-stagger-v{idx}");
+            let engine_for_put = Arc::clone(&engine);
+            let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+            let handle = std::thread::spawn(move || {
+                let result = engine_for_put.put(key.as_bytes(), val.as_bytes());
+                let _ = done_tx.send(result);
+            });
+            let put_result = done_rx.recv_timeout(Duration::from_secs(5)).map_err(|_| {
+                anyhow::anyhow!("adaptive H4 staggered single-ticket put {idx} timed out")
+            })?;
+            handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("adaptive H4 staggered put {idx} thread panicked"))?;
+            put_result?;
+        }
+
+        // High-concurrency burst exercises adaptive H4 gating under load.
+        std::thread::scope(|scope| -> anyhow::Result<()> {
+            let handles: Vec<_> = (0..8_usize)
+                .map(|writer_idx| {
+                    let engine = Arc::clone(&engine);
+                    scope.spawn(move || -> anyhow::Result<()> {
+                        for seq in 0..64_usize {
+                            let key = format!("ah4-w{writer_idx}-k{seq:03}");
+                            let val = format!("ah4-v{writer_idx}-{seq:03}");
+                            engine.put(key.as_bytes(), val.as_bytes())?;
+                        }
+                        Ok(())
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("adaptive H4 writer thread panicked"))??;
+            }
+            Ok(())
+        })?;
+
+        engine.put_async(b"ah4-async-k1", b"ah4-async-v1").await?;
+        engine.put(b"ah4-del-k", b"gone")?;
+        engine.put(b"ah4-r-02", b"gone")?;
+        engine.write_batch(&[
+            WriteBatchRecord::Put(b"ah4-batch-k1".as_slice(), b"ah4-batch-v1".as_slice()),
+            WriteBatchRecord::Del(b"ah4-del-k".as_slice()),
+        ])?;
+        engine.write_batch(&[WriteBatchRecord::DelRange(
+            b"ah4-r-00".as_slice(),
+            b"ah4-r-09".as_slice(),
+        )])?;
+        engine.close()?;
+        drop(engine);
+
+        // Reopen under default 4L+4W and confirm 100% recovery.
+        let reopened = KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel)?;
+        let reopened_tids = reopened
+            .inner
+            .state
+            .load()
+            .memtable
+            .v8_wal_worker_thread_ids_for_test()
+            .expect("multi-lane V8 WAL must expose worker thread ids");
+        assert_eq!(reopened_tids.len(), 4);
+        assert!(reopened_tids.iter().all(Option::is_some));
+        let unique_tids: HashSet<_> = reopened_tids.into_iter().collect();
+        assert_eq!(unique_tids.len(), 4);
+
+        for idx in 0..5_usize {
+            let key = format!("ah4-stagger-{idx}");
+            let val = format!("ah4-stagger-v{idx}");
+            assert_eq!(reopened.get(key.as_bytes())?, Some(Bytes::from(val)));
+        }
+        for writer_idx in 0..8_usize {
+            for seq in 0..64_usize {
+                let key = format!("ah4-w{writer_idx}-k{seq:03}");
+                let val = format!("ah4-v{writer_idx}-{seq:03}");
+                assert_eq!(reopened.get(key.as_bytes())?, Some(Bytes::from(val)));
+            }
+        }
+        assert_eq!(
+            reopened.get(b"ah4-async-k1")?,
+            Some(Bytes::from_static(b"ah4-async-v1"))
+        );
+        assert_eq!(
+            reopened.get(b"ah4-batch-k1")?,
+            Some(Bytes::from_static(b"ah4-batch-v1"))
+        );
+        assert_eq!(reopened.get(b"ah4-del-k")?, None);
+        assert_eq!(reopened.get(b"ah4-r-02")?, None);
+        reopened.close()?;
+        Ok(())
+    }
+
     #[cfg(all(feature = "bench", target_os = "linux"))]
     #[test]
     fn wal_cpu_attribution_records_sequencer_substages_for_single_and_multi_lane_async()
