@@ -63482,6 +63482,9 @@ mod tests {
             },
             runtime: crate::pitr::api::PitrRuntimeOptions::default(),
         })?;
+        // Prevent background PITR maintenance from racing with the explicit
+        // archiver detach/reattach below via `PitrArchiverLease`.
+        suspend_pitr_maintenance_for_test(&engine);
 
         // Gen 0: single point put leaves exactly one lane completely idle (ticket_end == 0).
         engine.put(b"only-one", b"v1")?;
@@ -63510,6 +63513,7 @@ mod tests {
         // Gen 1: detach archiver so we can archive ONLY lane 0 and assert the global
         // safe watermark stays bounded at `first_ts` until lane 1 archives.
         let saved_archiver = engine.pitr_archiver.lock().take();
+        assert!(saved_archiver.is_some(), "expected PITR archiver attached");
         engine.put(b"gen1-k", b"v2")?;
         let second_ts = engine.inner.mvcc.as_ref().expect("mvcc").latest_commit_ts();
         assert!(second_ts > first_ts);
@@ -63792,6 +63796,9 @@ mod tests {
             },
             runtime: crate::pitr::api::PitrRuntimeOptions::default(),
         })?;
+        // Prevent background PITR maintenance from racing with the explicit
+        // archiver detach/reattach below via `PitrArchiverLease`.
+        suspend_pitr_maintenance_for_test(&engine);
         while engine
             .inner
             .state
@@ -63805,6 +63812,7 @@ mod tests {
 
         // Detach archiver so the rotated generation stays Sealed while we flush it.
         let saved_archiver = engine.pitr_archiver.lock().take();
+        assert!(saved_archiver.is_some(), "expected PITR archiver attached");
         for i in 0..8_u32 {
             engine.put(format!("rc-{i:04}").as_bytes(), b"val")?;
         }
