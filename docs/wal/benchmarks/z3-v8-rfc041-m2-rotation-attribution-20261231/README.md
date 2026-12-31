@@ -51,7 +51,7 @@ Parent spans (`V8SealPrepare`, `V8SealInstallSidecar`, `V8SealInstallSuccessor`,
 - `seal_total_ms`: med **`8.64`**, mean `9.29` (min `7.24`, max `21.23`).
 - `prepare_ms`: med `5.36`, mean `5.57` | `install_successor_ms`: med `1.73`, mean `2.26` | `wait_state_lock_ms`: med `0.00`.
 
-### Multi-Lane Mutually Exclusive Breakdown (Medians / Mean Share of `admission_stopped`)
+### Multi-Lane Mutually Exclusive Breakdown (Medians / Median Share of `admission_stopped`)
 
 | Phase | `2L2W` (`21/24` in, `3` excl.) | `4L2W` (`24/25` in, `1` excl.) | `4L4W` (`21/24` in, `3` excl.) |
 | --- | ---: | ---: | ---: |
@@ -83,16 +83,16 @@ Parent spans (`V8SealPrepare`, `V8SealInstallSidecar`, `V8SealInstallSuccessor`,
 | `4L2W` | 25 | 0.02 | 1.41 | 0.00 | 0.64 | 1,944.01 | 3.56 | 0.27 | 0.50 | 0.34 | 0.21 | 2.47 | 1.93 | 0.13 | 1,957.58 |
 | `4L4W` | 24 | 0.01 | 0.98 | 0.00 | 0.89 | 2,074.94 | 3.35 | 0.22 | 0.43 | 0.30 | 0.18 | 2.15 | 1.73 | 0.11 | 2,087.19 |
 
-### Run-Level Pipeline Totals (`20 s` Window, Diagnostic `bench` Build)
+### Run-Level Pipeline Totals (`20 s` Window) & Post-Exit Inventories (Diagnostic `bench` Build)
 
-| Arm | TPS (mean) | P50 / P99 / P99.9 / Max (ms) | `admStop` total (ms / n) | `stopAdm` total (ms / n) | `flush_wait_state_lock` (ms / n) | `flush_build_sst` (ms / n) | `archive_total` (ms / n) | `SST` | `remW` | `archWal` | `archSeal` |
+| Arm | TPS (mean) | P50 / P99 / P99.9 / Max (ms) | `admStop` total (ms / n) | `stopAdm` total (ms / n) | `flush_wait_state_lock` (ms / n) | `flush_build_sst` (ms / n) | `archive_total` (ms / n) | `SST`* | `remW`* | `archWal`* | `archSeal`* |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `1L1W` | 201,473.3 | 4.33 / 13.47 / 22.49 / 1,108.99 | 204.7 / 22.0 | 35.21 / 22.0 | 1,718.1 / 45.0 | 10,179.1 / 23.0 | 7,828.2 / 23.0 | 103.0 | 0.0 | 28.0 | 28.0 |
 | `2L2W` | 58,311.3 | 3.01 / 9.77 / 2,299.50 / 2,338.52 | **16,139.2** / 8.0 | 8.10 / 8.0 | 12,481.7 / 14.3 | 2,413.9 / 7.0 | 2,668.4 / 15.3 | 28.3 | 6.0 | 17.7 | 17.7 |
 | `4L2W` | 58,252.4 | 2.87 / 11.69 / 2,124.89 / 2,215.57 | **16,313.2** / 8.3 | 14.84 / 8.3 | 9,436.4 / 15.3 | 2,420.1 / 8.0 | 2,827.0 / 35.3 | 25.0 | 13.3 | 39.7 | 39.7 |
 | `4L4W` | 47,110.3 | 3.20 / 19.18 / 2,206.24 / 2,238.19 | **16,697.6** / 8.0 | 7.15 / 8.0 | 3,664.4 / 14.0 | 2,036.6 / 7.0 | 2,680.0 / 32.0 | 17.7 | 14.7 | 37.0 | 37.0 |
 
-Note that `runs.csv` separates `archived_wal_files` (`*.wal`) and `archived_seal_files` (`*.seal`) cleanly and uses lane-parity directory selection in `audit_storage`.
+\* *Post-exit on-disk inventories:* `SST`, `remW`, `archWal`, and `archSeal` are counted after the benchmark process exits (not strictly inside the `20 s` measurement window). `SST` (`sst_count`) reflects remaining `.sst` files after leveled compaction, distinct from the in-window `flush_build_sst` count (`7.0`, `8.0`, `7.0` on Multi-Lane). `runs.csv` separates `archived_wal_files` (`*.wal`) and `archived_seal_files` (`*.seal`) cleanly and uses lane-parity directory selection in `audit_storage`.
 
 ## Measurement Caveats & Provenance
 
