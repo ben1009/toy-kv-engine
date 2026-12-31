@@ -190,9 +190,24 @@ confirm whether hashing explains the bulk of the `449–1,109.71 ms` hold.
   which uses `0s` warmup and `2s` measurement to match `#973`).
 - **SSH interruption & same-VM resume**: After run 20/28 completed and saved to
   `runs.partial.csv`, the SSH session dropped, causing `BrokenPipeError` on stdout print at run 21.
-  No results were lost; the remaining 8 runs (Phase 2 + Phase 3) were completed detached on the same
-  VM reusing the exact same binaries (`builds.json`). All 28/28 runs passed local SHA-256 and
-  completeness checks before VM destruction.
+  No results were lost. Because `run_z3_m2_param_and_lock_attr.py` does not itself support
+  `--resume`, the remaining 8 runs (Phase 2 + Phase 3) were completed detached on the same VM via
+  the archived [`resume_remaining_8.py`](./resume_remaining_8.py) helper:
+  - Invocation: `nohup python3 ~/resume_remaining_8.py </dev/null >~/resume.log 2>&1 &`.
+  - Preservation of runs 1–20: `run_z3_m2_param_and_lock_attr.py` flushed each completed run into
+    `runs.partial.csv` and per-run directories `runs/<run_id>/`. Those intermediate artifacts are
+    retained in the local SHA-256-verified `.tgz` archive; the tracked report stores the merged
+    28-row CSVs.
+  - Binary reuse: `resume_remaining_8.py` loaded `builds.json` and reused the already-compiled
+    `write-perf-release-3dcf9abc` and `write-perf-bench-3dcf9abc` binaries under `~/bench-work/bins/`
+    without re-running `run_z3_m2_param_and_lock_attr.py` or rebuilding.
+  - Output generation: `resume_remaining_8.py` imported `run_z3_m2_param_and_lock_attr`, skipped
+    the 20 completed `run_id`s from `runs.partial.csv`, executed runs 21–28 (`p2_r1_C_ext_*`
+    through `p3_r3_F_diag_*`; all Phase 3 diagnostic runs were in the remaining 8, so
+    `events_out`, `holder_stats_out`, and `lock_events_out` started empty), and wrote the final
+    `runs.csv`, `rotation_events.csv`, `lock_holder_stats.csv`, `lock_events.csv`, `summary.json`,
+    and `remote-exit.json`.
+  All 28/28 runs passed local SHA-256 and completeness checks before VM destruction.
 - **Cleanup**: All Terraform-managed resources (VM, boot disk, `/32` SSH firewall, isolated VPC, and
   subnet) were destroyed and confirmed absent (`[]`) across all 6 `gcloud` resource checks.
 
