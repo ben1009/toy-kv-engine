@@ -3402,7 +3402,7 @@ struct V8AuxSealHelper {
 
 #[cfg(target_os = "linux")]
 impl V8AuxSealHelper {
-    fn spawn() -> Result<Self> {
+    fn spawn(lane_id: Option<u8>) -> Result<Self> {
         let shared = std::sync::Arc::new((
             parking_lot::Mutex::new(AuxSealControl {
                 stop: false,
@@ -3412,8 +3412,12 @@ impl V8AuxSealHelper {
             parking_lot::Condvar::new(),
         ));
         let worker_shared = std::sync::Arc::clone(&shared);
+        let thread_name = match lane_id {
+            Some(id) => format!("v8-inc-aux-l{id:02}"),
+            None => "v8-inc-seal-aux".to_string(),
+        };
         let handle = std::thread::Builder::new()
-            .name("v8-inc-seal-aux".into())
+            .name(thread_name)
             .spawn(move || {
                 // Ensure `wait_result()` never deadlocks if this thread panics.
                 let _exit_guard = AuxExitGuard {
@@ -3918,6 +3922,30 @@ impl V8IncrementalSealWorker {
             limits,
             durable_seal_end,
             reservation_owner,
+            None,
+            Self::CHUNK_BYTES,
+            #[cfg(test)]
+            None,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    pub(crate) fn spawn_for_lane(
+        lane_id: u8,
+        wal_path: std::path::PathBuf,
+        expected_predecessor: ChainAnchor,
+        limits: crate::pitr::WalV5Limits,
+        durable_seal_end: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        reservation_owner: std::sync::Arc<crate::wal::v8::resource::WalV8ReservationOwner>,
+    ) -> Result<Self> {
+        Self::spawn_inner(
+            wal_path,
+            expected_predecessor,
+            limits,
+            durable_seal_end,
+            reservation_owner,
+            Some(lane_id),
             Self::CHUNK_BYTES,
             #[cfg(test)]
             None,
@@ -3944,6 +3972,7 @@ impl V8IncrementalSealWorker {
             limits,
             durable_seal_end,
             reservation_owner,
+            None,
             chunk_bytes,
             reader_buf_bytes_override,
             after_advance_hook,
@@ -3957,6 +3986,7 @@ impl V8IncrementalSealWorker {
         limits: crate::pitr::WalV5Limits,
         durable_seal_end: std::sync::Arc<std::sync::atomic::AtomicU64>,
         reservation_owner: std::sync::Arc<crate::wal::v8::resource::WalV8ReservationOwner>,
+        lane_id: Option<u8>,
         chunk_bytes: u64,
         #[cfg(test)] reader_buf_bytes_override: Option<usize>,
         #[cfg(test)] mut after_advance_hook: Option<Box<dyn FnMut(u64) + Send>>,
@@ -3993,8 +4023,12 @@ impl V8IncrementalSealWorker {
         ));
         let worker_shared = std::sync::Arc::clone(&shared);
 
+        let thread_name = match lane_id {
+            Some(id) => format!("v8-inc-seal-l{id:02}"),
+            None => "v8-inc-seal".to_string(),
+        };
         let handle = std::thread::Builder::new()
-            .name("v8-inc-seal".into())
+            .name(thread_name)
             .spawn(move || {
                 let mut state = Some(initial_state);
                 let mut resident_reserved_bytes: u64 = 0;
@@ -4010,7 +4044,7 @@ impl V8IncrementalSealWorker {
                 let mut batch_buf_cap: usize = 0;
                 let mut aux_helper: Option<V8AuxSealHelper> =
                     if state.as_ref().is_some_and(|st| st.header().supports_packed_data()) {
-                        V8AuxSealHelper::spawn().ok()
+                        V8AuxSealHelper::spawn(lane_id).ok()
                     } else {
                         None
                     };
@@ -4534,7 +4568,11 @@ impl V8IncrementalSealWorker {
 
     #[cfg(test)]
     pub(crate) fn wait_for_quota_pause(&self, timeout: std::time::Duration) -> bool {
-        let deadline = std::time::Instant::now() + timeout;
+        self.wait_for_quota_pause_until(std::time::Instant::now() + timeout)
+    }
+
+    #[cfg(test)]
+    fn wait_for_quota_pause_until(&self, deadline: std::time::Instant) -> bool {
         let (lock, cvar) = &*self.shared;
         let mut guard = lock.lock();
         while guard.quota_pause_count == 0 && !guard.worker_failed && !guard.stop {
@@ -4551,7 +4589,15 @@ impl V8IncrementalSealWorker {
         min_bytes: u64,
         timeout: std::time::Duration,
     ) -> bool {
-        let deadline = std::time::Instant::now() + timeout;
+        self.wait_for_background_scanned_until(min_bytes, std::time::Instant::now() + timeout)
+    }
+
+    #[cfg(test)]
+    fn wait_for_background_scanned_until(
+        &self,
+        min_bytes: u64,
+        deadline: std::time::Instant,
+    ) -> bool {
         let (lock, cvar) = &*self.shared;
         let mut guard = lock.lock();
         while guard.background_scanned_bytes < min_bytes && !guard.worker_failed && !guard.stop {
@@ -4562,17 +4608,18 @@ impl V8IncrementalSealWorker {
         guard.background_scanned_bytes >= min_bytes
     }
 
-    pub(crate) fn stop_and_take(&mut self) -> V8IncrementalSealOutcome {
+    pub(crate) fn signal_stop(&self) {
         let (lock, cvar) = &*self.shared;
-        {
-            let mut guard = lock.lock();
-            guard.stop = true;
-            cvar.notify_all();
-        }
+        let mut guard = lock.lock();
+        guard.stop = true;
+        cvar.notify_all();
+    }
+
+    pub(crate) fn join_and_take(&mut self) -> V8IncrementalSealOutcome {
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
-        let mut guard = lock.lock();
+        let mut guard = self.shared.0.lock();
         V8IncrementalSealOutcome {
             completed: guard.completed.take(),
             background_scanned_bytes: guard.background_scanned_bytes,
@@ -4580,12 +4627,159 @@ impl V8IncrementalSealWorker {
             worker_failed: guard.worker_failed,
         }
     }
+
+    pub(crate) fn stop_and_take(&mut self) -> V8IncrementalSealOutcome {
+        self.signal_stop();
+        self.join_and_take()
+    }
 }
 
 #[cfg(target_os = "linux")]
 impl Drop for V8IncrementalSealWorker {
     fn drop(&mut self) {
         let _ = self.stop_and_take();
+    }
+}
+
+/// Per-lane parameters for spawning a parallel incremental seal worker.
+#[cfg(target_os = "linux")]
+pub(crate) struct MultiLaneV8IncrementalSealLaneSpec {
+    pub(crate) lane_id: u8,
+    pub(crate) wal_path: std::path::PathBuf,
+    pub(crate) expected_predecessor: ChainAnchor,
+    pub(crate) limits: crate::pitr::WalV5Limits,
+    pub(crate) durable_seal_end: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) reservation_owner: std::sync::Arc<crate::wal::v8::resource::WalV8ReservationOwner>,
+}
+
+/// Coordinates per-lane background incremental seal workers for a multi-lane
+/// active V8 PITR MemTable, stopping all lanes in parallel on handover or drop.
+#[cfg(target_os = "linux")]
+pub(crate) struct MultiLaneV8IncrementalSeal {
+    lanes: std::collections::BTreeMap<u8, Option<V8IncrementalSealWorker>>,
+}
+
+#[cfg(target_os = "linux")]
+impl MultiLaneV8IncrementalSeal {
+    /// Spawns one incremental seal worker per lane on a best-effort basis.
+    /// Any lane whose worker fails to spawn is recorded as `None` so healthy
+    /// sibling lanes still scan in parallel and the failed lane falls back to
+    /// full synchronous sealing on rotation.
+    pub(crate) fn spawn(specs: Vec<MultiLaneV8IncrementalSealLaneSpec>) -> Self {
+        let mut lanes = std::collections::BTreeMap::new();
+        for spec in specs {
+            let lane_id = spec.lane_id;
+            let worker = V8IncrementalSealWorker::spawn_for_lane(
+                lane_id,
+                spec.wal_path,
+                spec.expected_predecessor,
+                spec.limits,
+                spec.durable_seal_end,
+                spec.reservation_owner,
+            )
+            .ok();
+            lanes.insert(lane_id, worker);
+        }
+
+        Self { lanes }
+    }
+
+    #[cfg(test)]
+    fn spawn_with_chunk_for_test(
+        specs: Vec<MultiLaneV8IncrementalSealLaneSpec>,
+        chunk_bytes: u64,
+        reader_buf_bytes_override: Option<usize>,
+    ) -> Self {
+        let mut lanes = std::collections::BTreeMap::new();
+        for spec in specs {
+            let lane_id = spec.lane_id;
+            let worker = V8IncrementalSealWorker::spawn_inner(
+                spec.wal_path,
+                spec.expected_predecessor,
+                spec.limits,
+                spec.durable_seal_end,
+                spec.reservation_owner,
+                Some(lane_id),
+                chunk_bytes,
+                reader_buf_bytes_override,
+                None,
+            )
+            .ok();
+            lanes.insert(lane_id, worker);
+        }
+
+        Self { lanes }
+    }
+
+    /// Broadcasts stop to all lane workers first, then joins each thread so
+    /// handover latency scales with `max(T_lane)` instead of `sum(T_lane)`.
+    pub(crate) fn stop_and_take_all(
+        &mut self,
+    ) -> std::collections::BTreeMap<u8, V8IncrementalSealOutcome> {
+        let lanes = std::mem::take(&mut self.lanes);
+        for worker in lanes.values().flatten() {
+            worker.signal_stop();
+        }
+        let mut outcomes = std::collections::BTreeMap::new();
+        for (lane_id, opt_worker) in lanes {
+            let outcome = match opt_worker {
+                Some(mut worker) => worker.join_and_take(),
+                None => V8IncrementalSealOutcome {
+                    completed: None,
+                    background_scanned_bytes: 0,
+                    quota_pause_count: 0,
+                    worker_failed: true,
+                },
+            };
+            outcomes.insert(lane_id, outcome);
+        }
+
+        outcomes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_all_lanes_background_scanned(
+        &self,
+        min_bytes_per_lane: u64,
+        timeout: std::time::Duration,
+    ) -> bool {
+        if self.lanes.is_empty() {
+            return false;
+        }
+        let deadline = std::time::Instant::now() + timeout;
+        for opt_worker in self.lanes.values() {
+            let Some(worker) = opt_worker else {
+                return false;
+            };
+            if !worker.wait_for_background_scanned_until(min_bytes_per_lane, deadline) {
+                return false;
+            }
+        }
+
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_any_quota_pause(&self, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            for worker in self.lanes.values().flatten() {
+                if worker.shared.0.lock().quota_pause_count > 0 {
+                    return true;
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for MultiLaneV8IncrementalSeal {
+    fn drop(&mut self) {
+        let _ = self.stop_and_take_all();
     }
 }
 
@@ -9616,6 +9810,436 @@ mod tests {
         let mut mismatched = multi_seal;
         mismatched.boundary.active.lane_id = 1;
         assert!(mismatched.validate().is_err());
+
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn build_multi_lane_test_wal(
+        lane_id: u8,
+        lane_count: u8,
+        segment_id: u64,
+        corrupt_packed_frame: bool,
+    ) -> Result<(
+        crate::wal::v8::codec::WalV8Header,
+        ActiveBoundary,
+        Vec<u8>,
+        u64,
+        u64,
+    )> {
+        use crate::wal::v8::{
+            WAL_V8_HEADER_LEN,
+            codec::{
+                WAL_V8_FRAME_LEN, WAL_V8_HEADER_FLAG_MULTI_LANE, WAL_V8_HEADER_FLAG_PACKED_DATA,
+                WalV8DataFragmentHeader, WalV8Frontier, WalV8Header, decode_frame_structural,
+                encode_data_fragment_frame_into, encode_frontier_successor,
+                encode_generation_zero_frontier, encode_packed_data_frame, frame_record_digest,
+            },
+            digest,
+        };
+
+        let header_len = WAL_V8_HEADER_LEN as u64;
+        let frame_len = WAL_V8_FRAME_LEN as u64;
+        let archive_epoch_id = crate::pitr::ArchiveEpochId([0xd2; 16]);
+        let header = WalV8Header {
+            timeline_id: crate::pitr::TimelineId([0xd1; 16]),
+            archive_epoch_id,
+            segment_id: crate::pitr::SegmentId(segment_id),
+            predecessor: ChainAnchor::Genesis { archive_epoch_id },
+            incarnation: [0xd3 + lane_id; 16],
+            flags: WAL_V8_HEADER_FLAG_MULTI_LANE | WAL_V8_HEADER_FLAG_PACKED_DATA,
+            lane_id,
+            lane_count,
+        };
+        let phys = header.physical_digest()?;
+        let p0 = header.initial_prefix_digest()?;
+        let f0_bytes = encode_generation_zero_frontier(phys, p0)?;
+        let mut last_frontier = WalV8Frontier::decode_body(
+            &decode_frame_structural(&f0_bytes, header_len, &phys, &p0)?.body,
+        )?;
+        let mut last_frontier_offset = header_len;
+        let mut last_frontier_digest = frame_record_digest(&f0_bytes)?;
+        let mut wal_bytes = Vec::new();
+        wal_bytes.extend_from_slice(&header.encode()?);
+        wal_bytes.extend_from_slice(&f0_bytes);
+
+        let mut offset = header_len + frame_len;
+        let mut ticket = 0_u64;
+        let mut commit_ts = 1_u64 + u64::from(lane_id) * 1_000;
+        let mut prefix_digest = p0;
+        let mut corrupt_offset = None;
+
+        for (gen_idx, batch_frames) in [6_usize, 4_usize].into_iter().enumerate() {
+            let generation = u64::try_from(gen_idx + 1)?;
+            for f_idx in 0..batch_frames {
+                let first_ticket = ticket;
+                let (r0, _, d0) = encode_v8_test_record(ticket, commit_ts)?;
+                prefix_digest =
+                    digest::advance_prefix(&prefix_digest, ticket, u64::try_from(r0.len())?, &d0);
+                ticket += 1;
+                commit_ts += 1;
+                let (r1, _, d1) = encode_v8_test_record(ticket, commit_ts)?;
+                prefix_digest =
+                    digest::advance_prefix(&prefix_digest, ticket, u64::try_from(r1.len())?, &d1);
+                ticket += 1;
+                commit_ts += 1;
+                let frame = encode_packed_data_frame(phys, p0, offset, first_ticket, &[&r0, &r1])?;
+                if batch_frames == 6 && f_idx == 4 {
+                    corrupt_offset = Some(wal_bytes.len());
+                }
+                wal_bytes.extend_from_slice(&frame);
+                offset += frame_len;
+            }
+            let frontier = WalV8Frontier {
+                generation,
+                ticket_end: ticket,
+                durable_end: offset,
+                last_commit_ts: commit_ts - 1,
+                prefix_digest,
+                previous_frontier_offset: last_frontier_offset,
+                previous_frontier_digest: last_frontier_digest,
+            };
+            let f_bytes = encode_frontier_successor(
+                frontier,
+                last_frontier,
+                last_frontier_offset,
+                &last_frontier_digest,
+                offset,
+                phys,
+                p0,
+            )?;
+            wal_bytes.extend_from_slice(&f_bytes);
+            last_frontier = frontier;
+            last_frontier_offset = offset;
+            last_frontier_digest = frame_record_digest(&f_bytes)?;
+            offset += frame_len;
+
+            if batch_frames == 6 {
+                let (r, _, d) = encode_v8_test_record(ticket, commit_ts)?;
+                prefix_digest =
+                    digest::advance_prefix(&prefix_digest, ticket, u64::try_from(r.len())?, &d);
+                let mut d_frame = vec![0_u8; WAL_V8_FRAME_LEN];
+                encode_data_fragment_frame_into::<true>(
+                    phys,
+                    p0,
+                    offset,
+                    WalV8DataFragmentHeader {
+                        segment_ticket: ticket,
+                        fragment_index: 0,
+                        fragment_count: 1,
+                        batch_bytes: u64::try_from(r.len())?,
+                    },
+                    &r,
+                    &mut d_frame,
+                )?;
+                wal_bytes.extend_from_slice(&d_frame);
+                ticket += 1;
+                commit_ts += 1;
+                offset += frame_len;
+            }
+        }
+
+        let sealed_end = offset;
+        let active = ActiveBoundary {
+            timeline_id: header.timeline_id.0,
+            archive_epoch_id: header.archive_epoch_id.0,
+            segment_id: header.segment_id.0,
+            incarnation: header.incarnation,
+            wal_format: crate::pitr::manifest::PitrWalFormat::V8,
+            ticket_end: ticket,
+            durable_end: sealed_end - frame_len,
+            last_commit_ts: commit_ts - 1,
+            prefix_digest,
+            wal_header_flags: header.flags,
+            lane_id,
+            lane_count,
+        };
+        if corrupt_packed_frame {
+            let off = corrupt_offset.expect("corrupt offset recorded");
+            wal_bytes[off + 120] ^= 0xff;
+        }
+        let initial_cursor = header_len + frame_len;
+        let total_scanned = sealed_end.saturating_sub(initial_cursor);
+
+        Ok((header, active, wal_bytes, sealed_end, total_scanned))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn multi_lane_v8_incremental_seal_parallel_scan_matches_full_build() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        use std::sync::{Arc, atomic::AtomicU64};
+
+        use crate::wal::{
+            v7::admission::{WalV7ResourceLedger, WalV7ResourceLimits, WalV7RetainedResources},
+            v8::resource::WalV8ReservationOwner,
+        };
+
+        let lane_count = 4_u8;
+        let dir = tempfile::tempdir()?;
+        let ledger = WalV7ResourceLedger::new_with_maintenance_buffer_reserve(
+            WalV7ResourceLimits {
+                max_logical_wal_bytes: 64 * 1024 * 1024,
+                max_source_spool_bytes: 64 * 1024 * 1024,
+                max_recovery_workspace_bytes: 16 * 1024 * 1024,
+                max_buffer_memory_bytes: 32 * 1024 * 1024,
+                max_seal_index_bytes: 16 * 1024 * 1024,
+            },
+            0,
+        )?;
+        let retained = WalV7RetainedResources::new(ledger);
+        let mut specs = Vec::new();
+        let mut expected = std::collections::BTreeMap::new();
+        let mut min_scanned = u64::MAX;
+
+        for lane_id in 0..lane_count {
+            let seg_id = u64::from(lane_id);
+            let (header, active, wal_bytes, sealed_end, total_scanned) =
+                build_multi_lane_test_wal(lane_id, lane_count, seg_id, false)?;
+            let (exp_seal, exp_bytes) = build_v8_seal_from_reader(
+                &mut std::io::Cursor::new(&wal_bytes),
+                sealed_end,
+                active,
+                header.predecessor,
+            )?;
+            let wal_path = dir.path().join(format!("lane-{lane_id}.wal"));
+            std::fs::write(&wal_path, &wal_bytes)?;
+            let meta = std::fs::metadata(&wal_path)?;
+            let owner = Arc::new(WalV8ReservationOwner::new_sealing_with_retained_resources(
+                retained.clone(),
+                meta.dev(),
+                meta.ino(),
+                sealed_end,
+                sealed_end,
+                4 * 1024 * 1024,
+                4096,
+            )?);
+            min_scanned = min_scanned.min(total_scanned);
+            specs.push(MultiLaneV8IncrementalSealLaneSpec {
+                lane_id,
+                wal_path: wal_path.clone(),
+                expected_predecessor: header.predecessor,
+                limits: crate::pitr::LIVE_WAL_V5_LIMITS,
+                durable_seal_end: Arc::new(AtomicU64::new(sealed_end)),
+                reservation_owner: owner,
+            });
+            expected.insert(
+                lane_id,
+                (
+                    wal_path,
+                    header,
+                    active,
+                    sealed_end,
+                    total_scanned,
+                    exp_seal,
+                    exp_bytes,
+                ),
+            );
+        }
+
+        let mut multi = MultiLaneV8IncrementalSeal::spawn(specs);
+        assert!(
+            multi.wait_for_all_lanes_background_scanned(
+                min_scanned,
+                std::time::Duration::from_secs(5),
+            )
+        );
+        let mut outcomes = multi.stop_and_take_all();
+        assert_eq!(outcomes.len(), usize::from(lane_count));
+        // Repeated stop_and_take_all is an idempotent no-op.
+        assert!(multi.stop_and_take_all().is_empty());
+
+        for lane_id in 0..lane_count {
+            let (wal_path, header, active, sealed_end, total_scanned, exp_seal, exp_bytes) =
+                expected.remove(&lane_id).unwrap();
+            let outcome = outcomes.remove(&lane_id).unwrap();
+            assert!(!outcome.worker_failed, "lane {lane_id} failed");
+            assert_eq!(outcome.background_scanned_bytes, total_scanned);
+            let mut completed = outcome.completed.expect("completed state");
+            completed.reservations.clear();
+            let mut f = File::open(&wal_path)?;
+            let (seal, bytes) =
+                completed
+                    .state
+                    .finish(&mut f, sealed_end, active, header.predecessor)?;
+            assert_eq!(seal, exp_seal);
+            assert_eq!(bytes, exp_bytes);
+        }
+        assert_eq!(retained.ledger().snapshot().buffer_memory_bytes, 0);
+
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn multi_lane_v8_incremental_seal_corrupt_lane_isolates_fallback() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        use std::sync::{Arc, atomic::AtomicU64};
+
+        use crate::wal::{
+            v7::admission::{WalV7ResourceLedger, WalV7ResourceLimits, WalV7RetainedResources},
+            v8::resource::WalV8ReservationOwner,
+        };
+
+        let lane_count = 4_u8;
+        let corrupt_lane = 2_u8;
+        let dir = tempfile::tempdir()?;
+        let ledger = WalV7ResourceLedger::new_with_maintenance_buffer_reserve(
+            WalV7ResourceLimits {
+                max_logical_wal_bytes: 64 * 1024 * 1024,
+                max_source_spool_bytes: 64 * 1024 * 1024,
+                max_recovery_workspace_bytes: 16 * 1024 * 1024,
+                max_buffer_memory_bytes: 32 * 1024 * 1024,
+                max_seal_index_bytes: 16 * 1024 * 1024,
+            },
+            0,
+        )?;
+        let retained = WalV7RetainedResources::new(ledger);
+        let mut specs = Vec::new();
+        let mut expected = std::collections::BTreeMap::new();
+
+        for lane_id in 0..lane_count {
+            let is_corrupt = lane_id == corrupt_lane;
+            let (header, active, wal_bytes, sealed_end, total_scanned) =
+                build_multi_lane_test_wal(lane_id, lane_count, u64::from(lane_id), is_corrupt)?;
+            let wal_path = dir.path().join(format!("lane-{lane_id}.wal"));
+            std::fs::write(&wal_path, &wal_bytes)?;
+            let meta = std::fs::metadata(&wal_path)?;
+            let owner = Arc::new(WalV8ReservationOwner::new_sealing_with_retained_resources(
+                retained.clone(),
+                meta.dev(),
+                meta.ino(),
+                sealed_end,
+                sealed_end,
+                4 * 1024 * 1024,
+                4096,
+            )?);
+            let exp = if is_corrupt {
+                None
+            } else {
+                Some(build_v8_seal_from_reader(
+                    &mut std::io::Cursor::new(&wal_bytes),
+                    sealed_end,
+                    active,
+                    header.predecessor,
+                )?)
+            };
+            specs.push(MultiLaneV8IncrementalSealLaneSpec {
+                lane_id,
+                wal_path: wal_path.clone(),
+                expected_predecessor: header.predecessor,
+                limits: crate::pitr::LIVE_WAL_V5_LIMITS,
+                durable_seal_end: Arc::new(AtomicU64::new(sealed_end)),
+                reservation_owner: owner,
+            });
+            expected.insert(
+                lane_id,
+                (wal_path, header, active, sealed_end, total_scanned, exp),
+            );
+        }
+
+        let mut multi = MultiLaneV8IncrementalSeal::spawn(specs);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        for lane_id in 0..lane_count {
+            let (_, _, _, _, total_scanned, _) = &expected[&lane_id];
+            if lane_id == corrupt_lane {
+                let worker = multi.lanes[&lane_id].as_ref().unwrap();
+                assert!(!worker.wait_for_background_scanned_until(*total_scanned, deadline));
+            } else {
+                let worker = multi.lanes[&lane_id].as_ref().unwrap();
+                assert!(worker.wait_for_background_scanned_until(*total_scanned, deadline));
+            }
+        }
+
+        let mut outcomes = multi.stop_and_take_all();
+        for lane_id in 0..lane_count {
+            let (wal_path, header, active, sealed_end, total_scanned, exp) =
+                expected.remove(&lane_id).unwrap();
+            let outcome = outcomes.remove(&lane_id).unwrap();
+            if lane_id == corrupt_lane {
+                assert!(outcome.worker_failed);
+                assert!(outcome.completed.is_none());
+            } else {
+                assert!(!outcome.worker_failed);
+                assert_eq!(outcome.background_scanned_bytes, total_scanned);
+                let (exp_seal, exp_bytes) = exp.unwrap();
+                let mut completed = outcome.completed.expect("healthy lane completed");
+                completed.reservations.clear();
+                let mut f = File::open(&wal_path)?;
+                let (seal, bytes) =
+                    completed
+                        .state
+                        .finish(&mut f, sealed_end, active, header.predecessor)?;
+                assert_eq!(seal, exp_seal);
+                assert_eq!(bytes, exp_bytes);
+            }
+        }
+        assert_eq!(retained.ledger().snapshot().buffer_memory_bytes, 0);
+
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn multi_lane_v8_incremental_seal_shared_ledger_quota_pause_and_drop_releases_memory()
+    -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        use std::sync::{Arc, atomic::AtomicU64};
+
+        use crate::wal::{
+            v7::admission::{WalV7ResourceLedger, WalV7ResourceLimits, WalV7RetainedResources},
+            v8::resource::WalV8ReservationOwner,
+        };
+
+        let lane_count = 4_u8;
+        let dir = tempfile::tempdir()?;
+        // Tiny non-maintenance buffer budget so background scanning pauses on
+        // shared quota without poisoning workers.
+        let ledger = WalV7ResourceLedger::new_with_maintenance_buffer_reserve(
+            WalV7ResourceLimits {
+                max_logical_wal_bytes: 64 * 1024 * 1024,
+                max_source_spool_bytes: 64 * 1024 * 1024,
+                max_recovery_workspace_bytes: 16 * 1024 * 1024,
+                max_buffer_memory_bytes: 4096,
+                max_seal_index_bytes: 16 * 1024 * 1024,
+            },
+            0,
+        )?;
+        let retained = WalV7RetainedResources::new(ledger);
+        let mut specs = Vec::new();
+        for lane_id in 0..lane_count {
+            let (header, _, wal_bytes, sealed_end, _) =
+                build_multi_lane_test_wal(lane_id, lane_count, u64::from(lane_id), false)?;
+            let wal_path = dir.path().join(format!("lane-{lane_id}.wal"));
+            std::fs::write(&wal_path, &wal_bytes)?;
+            let meta = std::fs::metadata(&wal_path)?;
+            let owner = Arc::new(WalV8ReservationOwner::new_sealing_with_retained_resources(
+                retained.clone(),
+                meta.dev(),
+                meta.ino(),
+                sealed_end,
+                sealed_end,
+                4 * 1024 * 1024,
+                4096,
+            )?);
+            specs.push(MultiLaneV8IncrementalSealLaneSpec {
+                lane_id,
+                wal_path,
+                expected_predecessor: header.predecessor,
+                limits: crate::pitr::LIVE_WAL_V5_LIMITS,
+                durable_seal_end: Arc::new(AtomicU64::new(sealed_end)),
+                reservation_owner: owner,
+            });
+        }
+
+        let multi = MultiLaneV8IncrementalSeal::spawn_with_chunk_for_test(
+            specs,
+            64 * 1024,
+            Some(16 * 1024),
+        );
+        assert!(multi.wait_for_any_quota_pause(std::time::Duration::from_secs(5)));
+        drop(multi);
+        assert_eq!(retained.ledger().snapshot().buffer_memory_bytes, 0);
 
         Ok(())
     }

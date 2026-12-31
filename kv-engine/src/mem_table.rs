@@ -5434,6 +5434,8 @@ pub struct MemTable {
     wal_v8_reservation_owner: Option<Arc<crate::wal::v8::resource::WalV8ReservationOwner>>,
     #[cfg(target_os = "linux")]
     v8_incremental_seal: Mutex<Option<crate::pitr::seal::V8IncrementalSealWorker>>,
+    #[cfg(target_os = "linux")]
+    v8_multi_lane_incremental_seal: Mutex<Option<crate::pitr::seal::MultiLaneV8IncrementalSeal>>,
     /// Standalone V8 `seal_index_bytes` reservations transferred off a rotated
     /// multi-lane runtime so the charge stays live until this frozen MemTable
     /// is flushed and dropped (instead of accumulating until WAL reclamation).
@@ -5523,6 +5525,8 @@ impl MemTable {
             wal_v8_reservation_owner: None,
             #[cfg(target_os = "linux")]
             v8_incremental_seal: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            v8_multi_lane_incremental_seal: Mutex::new(None),
             #[cfg(target_os = "linux")]
             wal_v8_seal_index_reservations: Mutex::new(Vec::new()),
             #[cfg(target_os = "linux")]
@@ -6154,6 +6158,7 @@ impl MemTable {
         let mut max_commit_ts = 0_u64;
         let mut recovered_recorded_at: Option<crate::pitr::RecordedAt> = None;
         let mut owners = Vec::with_capacity(lanes.len());
+        let mut lane_inc_meta = Vec::with_capacity(lanes.len());
         let mut lane0_owner: Option<Arc<crate::wal::v8::resource::WalV8ReservationOwner>> = None;
         let mut lane0_path: Option<PathBuf> = None;
         let resolved_max_inflight = wal_v8_config.resolved_max_inflight_tickets();
@@ -6222,6 +6227,12 @@ impl MemTable {
                 lane0_owner = Some(Arc::clone(&reservation_owner));
                 lane0_path = Some(path.clone());
             }
+            lane_inc_meta.push((
+                lane_id,
+                path.clone(),
+                installed.selection.header.predecessor,
+                Arc::clone(&reservation_owner),
+            ));
             let writer = crate::wal::v8::leader::WalV8LeaderWriter::new_with_reservation_owner_and_max_inflight_tickets(
                 write_file,
                 sync_file,
@@ -6279,7 +6290,30 @@ impl MemTable {
         }
 
         let multi_lane = crate::wal::v8::multi_lane::MultiLaneV8Wal::new(owners)?;
+        let incremental_seal = if crate::pitr::seal::v8_incremental_seal_enabled_from_env() {
+            let mut specs = Vec::with_capacity(lane_inc_meta.len());
+            for (lane_id, wal_path, expected_predecessor, reservation_owner) in lane_inc_meta {
+                if let std::result::Result::Ok(lane_owner) = multi_lane.lane(lane_id) {
+                    specs.push(crate::pitr::seal::MultiLaneV8IncrementalSealLaneSpec {
+                        lane_id,
+                        wal_path,
+                        expected_predecessor,
+                        limits: crate::pitr::LIVE_WAL_V5_LIMITS,
+                        durable_seal_end: lane_owner.durable_seal_end(),
+                        reservation_owner,
+                    });
+                }
+            }
+            if specs.is_empty() {
+                None
+            } else {
+                Some(crate::pitr::seal::MultiLaneV8IncrementalSeal::spawn(specs))
+            }
+        } else {
+            None
+        };
         ret.wal = Some(Wal::from_v8_multi_lane(multi_lane)?);
+        *ret.v8_multi_lane_incremental_seal.lock() = incremental_seal;
         ret.wal_v8_reservation_owner = lane0_owner;
         ret.wal_path = lane0_path;
         ret.recovered_recorded_at = recovered_recorded_at;
@@ -6510,6 +6544,28 @@ impl MemTable {
     ) -> Option<crate::pitr::seal::V8IncrementalSealOutcome> {
         let mut worker = self.v8_incremental_seal.lock().take()?;
         Some(worker.stop_and_take())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn take_v8_multi_lane_incremental_seal_states(
+        &self,
+    ) -> Option<std::collections::BTreeMap<u8, crate::pitr::seal::V8IncrementalSealOutcome>> {
+        let mut workers = self.v8_multi_lane_incremental_seal.lock().take()?;
+        Some(workers.stop_and_take_all())
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn wait_for_v8_multi_lane_incremental_seal_scanned(
+        &self,
+        min_bytes_per_lane: u64,
+        timeout: std::time::Duration,
+    ) -> bool {
+        let guard = self.v8_multi_lane_incremental_seal.lock();
+        let Some(workers) = guard.as_ref() else {
+            return false;
+        };
+
+        workers.wait_for_all_lanes_background_scanned(min_bytes_per_lane, timeout)
     }
 
     #[cfg(target_os = "linux")]
@@ -8071,6 +8127,7 @@ impl MemTable {
         #[cfg(target_os = "linux")]
         {
             let _ = self.take_v8_incremental_seal_state();
+            let _ = self.take_v8_multi_lane_incremental_seal_states();
         }
         wal_result
     }
