@@ -102,6 +102,29 @@ fn scopeguard_reset(previous: Option<u8>) -> TestWorkerCountReset {
     TestWorkerCountReset(previous)
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_WAL_V8_PREFERRED_LANE_OVERRIDE: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+struct TestPreferredLaneReset(Option<usize>);
+
+#[cfg(test)]
+impl Drop for TestPreferredLaneReset {
+    fn drop(&mut self) {
+        TEST_WAL_V8_PREFERRED_LANE_OVERRIDE.with(|slot| slot.set(self.0));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_wal_v8_preferred_lane<R>(lane: usize, f: impl FnOnce() -> R) -> R {
+    let previous = TEST_WAL_V8_PREFERRED_LANE_OVERRIDE.with(|slot| slot.replace(Some(lane)));
+    let _reset = TestPreferredLaneReset(previous);
+    f()
+}
+
 /// Resolve the effective V8 WAL I/O worker thread count from `TOYKV_WAL_V8_WORKERS`.
 ///
 /// Defaults to `lane_count` (one dedicated worker per lane) when unset.
@@ -252,6 +275,10 @@ pub(crate) struct LaneSelector;
 
 impl LaneSelector {
     pub(crate) fn preferred_lane(&self) -> usize {
+        #[cfg(test)]
+        if let Some(lane) = TEST_WAL_V8_PREFERRED_LANE_OVERRIDE.with(std::cell::Cell::get) {
+            return lane;
+        }
         THREAD_PREFERRED_LANE.with(|lane| *lane)
     }
 

@@ -11462,7 +11462,10 @@ impl KvEngine {
                                     }
                                 }
                             }
-                            Some(_inc) => {
+                            Some(inc) => {
+                                // Release the stale incremental seal state before full synchronous
+                                // rebuild allocates its own buffers so peak memory stays bounded.
+                                drop(inc);
                                 #[cfg(test)]
                                 self.inner
                                     .v8_seal_incremental_fallback_count
@@ -69674,33 +69677,30 @@ mod tests {
         }
         assert!(verified_sidecars >= 4, "expected retained sealed sidecars");
 
-        // Write small tail keys from 8 threads so every lane receives durable
-        // frames in the current active generation, then assert all 4 background
-        // incremental scanners make progress before the recovery-point rotation.
-        for i in 0..64_u32 {
-            expected.insert(
-                format!("ml-inc-tail-{i:04}").into_bytes(),
-                b"tail-value".to_vec(),
-            );
-        }
-        std::thread::scope(|s| -> anyhow::Result<()> {
-            let mut handles = Vec::new();
-            for tid in 0..8_u32 {
-                let engine = &engine;
-                handles.push(s.spawn(move || -> anyhow::Result<()> {
-                    for i in (tid..64_u32).step_by(8) {
-                        engine.put(format!("ml-inc-tail-{i:04}").as_bytes(), b"tail-value")?;
-                    }
-                    Ok(())
-                }));
+        // Deterministically write one durable tail key to each lane in the
+        // same active generation before asserting all 4 background incremental
+        // scanners make progress. Repeating if a write triggers a size rotation
+        // ensures all 4 lanes have frames in the returned `active` memtable.
+        let mut tail_seq = 0_u32;
+        let active = loop {
+            let target_memtable = engine.inner.state.load().memtable.clone();
+            for lane_id in 0..4_u8 {
+                crate::wal::v8::multi_lane::with_test_wal_v8_preferred_lane(
+                    usize::from(lane_id),
+                    || -> anyhow::Result<()> {
+                        let key = format!("ml-inc-tail-l{lane_id}-{tail_seq:03}").into_bytes();
+                        tail_seq += 1;
+                        engine.put(&key, b"tail-value")?;
+                        expected.insert(key, b"tail-value".to_vec());
+                        Ok(())
+                    },
+                )?;
             }
-            for h in handles {
-                h.join().expect("tail writer thread panicked")?;
+            if Arc::ptr_eq(&engine.inner.state.load().memtable, &target_memtable) {
+                break target_memtable;
             }
-            Ok(())
-        })?;
+        };
         if crate::pitr::seal::v8_incremental_seal_enabled_from_env() {
-            let active = engine.inner.state.load().memtable.clone();
             assert!(
                 active.wait_for_v8_multi_lane_incremental_seal_scanned(
                     1,
