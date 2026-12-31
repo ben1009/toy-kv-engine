@@ -586,6 +586,25 @@ pub(crate) struct RetentionSnapshot {
     pub(crate) v9_breaks: Vec<CoverageBreakV9>,
 }
 
+impl RetentionSnapshot {
+    /// Return `true` when this snapshot carries any V9 catalog state.
+    pub(crate) fn has_v9_entries(&self) -> bool {
+        !self.v9_chain_starts.is_empty()
+            || !self.v9_segments.is_empty()
+            || !self.v9_breaks.is_empty()
+    }
+
+    /// Fail closed in legacy-only paths until V9 snapshot handling is wired in.
+    pub(crate) fn ensure_legacy_only(&self, operation: &str) -> Result<()> {
+        ensure!(
+            !self.has_v9_entries(),
+            "v9 PITR retention snapshot entries are not supported by {operation} yet"
+        );
+
+        Ok(())
+    }
+}
+
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum PitrCatalogRecord {
@@ -678,6 +697,18 @@ pub(crate) fn encode_catalog_with_limits(
             ensure!(
                 snapshot.breaks.len() <= limits.max_snapshot_items,
                 "snapshot break limit exceeded"
+            );
+            ensure!(
+                snapshot.v9_chain_starts.len() <= limits.max_snapshot_items,
+                "snapshot v9 chain-start limit exceeded"
+            );
+            ensure!(
+                snapshot.v9_segments.len() <= limits.max_snapshot_items,
+                "snapshot v9 segment limit exceeded"
+            );
+            ensure!(
+                snapshot.v9_breaks.len() <= limits.max_snapshot_items,
+                "snapshot v9 break limit exceeded"
             );
         }
     }
@@ -850,11 +881,7 @@ pub(crate) fn replay_catalog_with_limits(
 fn record_requires_v3(record: &PitrCatalogRecord) -> bool {
     match record {
         PitrCatalogRecord::CommitSegmentV9 { .. } | PitrCatalogRecord::CoverageBreakV9(_) => true,
-        PitrCatalogRecord::RetentionSnapshot(snapshot) => {
-            !snapshot.v9_chain_starts.is_empty()
-                || !snapshot.v9_segments.is_empty()
-                || !snapshot.v9_breaks.is_empty()
-        }
+        PitrCatalogRecord::RetentionSnapshot(snapshot) => snapshot.has_v9_entries(),
         PitrCatalogRecord::CommitSegment { .. } | PitrCatalogRecord::CoverageBreak(_) => false,
     }
 }
@@ -973,9 +1000,7 @@ fn encode_record(record: &PitrCatalogRecord, catalog_version: u16) -> Result<Vec
                 }
             } else {
                 ensure!(
-                    snapshot.v9_chain_starts.is_empty()
-                        && snapshot.v9_segments.is_empty()
-                        && snapshot.v9_breaks.is_empty(),
+                    !snapshot.has_v9_entries(),
                     "v9 retention snapshot entries require catalog v3 frame"
                 );
             }
@@ -1532,6 +1557,25 @@ impl ReplayValidator {
         Ok(())
     }
 
+    fn validate_break_v9_lane(
+        &self,
+        epoch: (TimelineId, ArchiveEpochId),
+        lane_id: u8,
+        has_retained_chain_start: bool,
+    ) -> Result<()> {
+        if let Some(&lane_count) = self.epoch_lane_counts.get(&epoch) {
+            let effective_lanes = if lane_count == 0 { 1 } else { lane_count };
+            ensure!(
+                lane_id < effective_lanes,
+                "v9 coverage break lane_id out of bounds for epoch"
+            );
+        } else if !has_retained_chain_start {
+            ensure!(lane_id == 0, "v9 genesis coverage break requires lane_id 0");
+        }
+
+        Ok(())
+    }
+
     fn apply(&mut self, record: &PitrCatalogRecord) -> Result<()> {
         match record {
             PitrCatalogRecord::CommitSegment { metadata } => {
@@ -1673,6 +1717,7 @@ impl ReplayValidator {
             PitrCatalogRecord::CoverageBreakV9(break_record) => {
                 self.validate_repository(break_record.repository_id)?;
                 let epoch = (break_record.timeline_id, break_record.archive_epoch_id);
+                self.validate_break_v9_lane(epoch, break_record.lane_id, false)?;
                 ensure!(
                     self.broken.insert(epoch),
                     "v9 coverage break was already recorded"
@@ -1884,6 +1929,7 @@ impl ReplayValidator {
                         break_record.lane_id,
                     );
                     if let Some((previous, previous_last)) = self.chain_heads.get(&chain) {
+                        self.validate_break_v9_lane(epoch, break_record.lane_id, false)?;
                         ensure!(
                             break_record.after == *previous,
                             "snapshot v9 coverage break predecessor mismatch"
@@ -1897,13 +1943,15 @@ impl ReplayValidator {
                             );
                         }
                     } else {
-                        let expected = if let Some(expected) = self.chain_starts.remove(&chain) {
-                            expected
-                        } else {
-                            ArchiveChainAnchor::Genesis {
-                                archive_epoch_id: break_record.archive_epoch_id,
-                            }
-                        };
+                        let retained = self.chain_starts.remove(&chain);
+                        self.validate_break_v9_lane(
+                            epoch,
+                            break_record.lane_id,
+                            retained.is_some(),
+                        )?;
+                        let expected = retained.unwrap_or(ArchiveChainAnchor::Genesis {
+                            archive_epoch_id: break_record.archive_epoch_id,
+                        });
                         ensure!(
                             break_record.after == expected,
                             "snapshot v9 coverage break has no retained predecessor"
@@ -4271,8 +4319,263 @@ mod tests {
         conflict_wal_digest.wal_digest[0] ^= 1;
         assert!(reconcile_v9_segment_commit(&replay, &conflict_wal_digest).is_err());
 
-        let mut conflict_idx_digest = v9_l0_g1;
+        let mut conflict_idx_digest = v9_l0_g1.clone();
         conflict_idx_digest.index_digest[0] ^= 1;
         assert!(reconcile_v9_segment_commit(&replay, &conflict_idx_digest).is_err());
+
+        // RetentionSnapshot::ensure_legacy_only rejects any populated V9 collection.
+        let empty_snap = RetentionSnapshot {
+            repository_id: repo_id,
+            replaced_prefix_high_water: 0,
+            replaced_prefix_digest: [0; 32],
+            chain_starts: Vec::new(),
+            segments: Vec::new(),
+            breaks: Vec::new(),
+            retention_cutoff: None,
+            oldest_advertised_commit_ts: None,
+            backup_catalog_high_water: 0,
+            backup_catalog_digest: [0; 32],
+            v9_chain_starts: Vec::new(),
+            v9_segments: Vec::new(),
+            v9_breaks: Vec::new(),
+        };
+        assert!(empty_snap.ensure_legacy_only("test").is_ok());
+
+        let mut with_v9_start = empty_snap.clone();
+        with_v9_start.v9_chain_starts.push(RetainedChainStartV9 {
+            timeline_id: timeline,
+            archive_epoch_id: epoch,
+            lane_id: 0,
+            predecessor: ArchiveChainAnchor::LogicalSegmentV9(v9_l0_g1.anchor),
+        });
+        assert!(with_v9_start.ensure_legacy_only("test").is_err());
+
+        let mut with_v9_seg = empty_snap.clone();
+        with_v9_seg.v9_segments.push(v9_l0_g1.clone());
+        assert!(with_v9_seg.ensure_legacy_only("test").is_err());
+
+        let mut with_v9_brk = empty_snap.clone();
+        with_v9_brk.v9_breaks.push(CoverageBreakV9 {
+            repository_id: repo_id,
+            timeline_id: timeline,
+            archive_epoch_id: epoch,
+            lane_id: 0,
+            after: ArchiveChainAnchor::Genesis {
+                archive_epoch_id: epoch,
+            },
+            first_uncovered_commit_ts: None,
+            reason: CoverageBreakReason::SourceLoss,
+        });
+        assert!(with_v9_brk.ensure_legacy_only("test").is_err());
+
+        // Symmetric max_snapshot_items enforcement on encode for all three V9 collections.
+        let tight_limits = PitrCatalogLimits {
+            max_snapshot_items: 1,
+            ..PitrCatalogLimits::default()
+        };
+        let mut too_many_starts = empty_snap.clone();
+        too_many_starts.v9_chain_starts = vec![
+            RetainedChainStartV9 {
+                timeline_id: timeline,
+                archive_epoch_id: epoch,
+                lane_id: 0,
+                predecessor: ArchiveChainAnchor::LogicalSegmentV9(SegmentAnchorV9 {
+                    segment_id: SegmentId(90),
+                    logical_anchor_digest: [0x11; 32],
+                }),
+            },
+            RetainedChainStartV9 {
+                timeline_id: timeline,
+                archive_epoch_id: epoch,
+                lane_id: 1,
+                predecessor: ArchiveChainAnchor::LogicalSegmentV9(SegmentAnchorV9 {
+                    segment_id: SegmentId(91),
+                    logical_anchor_digest: [0x12; 32],
+                }),
+            },
+        ];
+        assert!(
+            encode_catalog_with_limits(
+                &[PitrCatalogRecord::RetentionSnapshot(too_many_starts)],
+                tight_limits
+            )
+            .is_err()
+        );
+
+        let mut too_many_segs = empty_snap.clone();
+        too_many_segs.v9_segments = vec![
+            v9_l0_g1.clone(),
+            make_v9_meta(
+                repo_id,
+                timeline,
+                epoch,
+                10,
+                flags,
+                1,
+                2,
+                ArchiveChainAnchor::Genesis {
+                    archive_epoch_id: epoch,
+                },
+                Some((40, 41)),
+            ),
+        ];
+        assert!(
+            encode_catalog_with_limits(
+                &[PitrCatalogRecord::RetentionSnapshot(too_many_segs)],
+                tight_limits
+            )
+            .is_err()
+        );
+
+        let epoch2 = ArchiveEpochId([0x22; 16]);
+        let mut too_many_breaks = empty_snap.clone();
+        too_many_breaks.v9_breaks = vec![
+            CoverageBreakV9 {
+                repository_id: repo_id,
+                timeline_id: timeline,
+                archive_epoch_id: epoch,
+                lane_id: 0,
+                after: ArchiveChainAnchor::Genesis {
+                    archive_epoch_id: epoch,
+                },
+                first_uncovered_commit_ts: None,
+                reason: CoverageBreakReason::SourceLoss,
+            },
+            CoverageBreakV9 {
+                repository_id: repo_id,
+                timeline_id: timeline,
+                archive_epoch_id: epoch2,
+                lane_id: 0,
+                after: ArchiveChainAnchor::Genesis {
+                    archive_epoch_id: epoch2,
+                },
+                first_uncovered_commit_ts: None,
+                reason: CoverageBreakReason::SourceLoss,
+            },
+        ];
+        assert!(
+            encode_catalog_with_limits(
+                &[PitrCatalogRecord::RetentionSnapshot(too_many_breaks)],
+                tight_limits
+            )
+            .is_err()
+        );
+
+        // CoverageBreakV9 lane bounds validation in both live stream and RetentionSnapshot.
+        let unseen_epoch = ArchiveEpochId([0x33; 16]);
+        // Unseen genesis epoch with non-zero lane_id rejected.
+        let bad_genesis_break = CoverageBreakV9 {
+            repository_id: repo_id,
+            timeline_id: timeline,
+            archive_epoch_id: unseen_epoch,
+            lane_id: 255,
+            after: ArchiveChainAnchor::Genesis {
+                archive_epoch_id: unseen_epoch,
+            },
+            first_uncovered_commit_ts: None,
+            reason: CoverageBreakReason::SourceLoss,
+        };
+        assert!(
+            encode_catalog(&[PitrCatalogRecord::CoverageBreakV9(
+                bad_genesis_break.clone()
+            )])
+            .is_err()
+        );
+        let mut bad_snap_genesis = empty_snap.clone();
+        bad_snap_genesis.v9_breaks.push(bad_genesis_break);
+        assert!(encode_catalog(&[PitrCatalogRecord::RetentionSnapshot(bad_snap_genesis)]).is_err());
+
+        // Known 2-lane epoch rejects lane_id=2 and lane_id=255, accepts lane_id=1.
+        for bad_lane in [2_u8, 255_u8] {
+            let bad_break = CoverageBreakV9 {
+                repository_id: repo_id,
+                timeline_id: timeline,
+                archive_epoch_id: epoch,
+                lane_id: bad_lane,
+                after: ArchiveChainAnchor::Genesis {
+                    archive_epoch_id: epoch,
+                },
+                first_uncovered_commit_ts: None,
+                reason: CoverageBreakReason::SourceLoss,
+            };
+            assert!(
+                encode_catalog(&[
+                    PitrCatalogRecord::CommitSegmentV9 {
+                        metadata: Box::new(v9_l1_g0.clone()),
+                    },
+                    PitrCatalogRecord::CoverageBreakV9(bad_break.clone()),
+                ])
+                .is_err()
+            );
+            let mut bad_snap_lane = empty_snap.clone();
+            bad_snap_lane.v9_segments.push(v9_l1_g0.clone());
+            bad_snap_lane.v9_breaks.push(bad_break);
+            assert!(
+                encode_catalog(&[PitrCatalogRecord::RetentionSnapshot(bad_snap_lane)]).is_err()
+            );
+        }
+        // Valid lane_id=1 on the 2-lane epoch passes.
+        let valid_lane1_break = CoverageBreakV9 {
+            repository_id: repo_id,
+            timeline_id: timeline,
+            archive_epoch_id: epoch,
+            lane_id: 1,
+            after: ArchiveChainAnchor::LogicalSegmentV9(v9_l1_g0.anchor),
+            first_uncovered_commit_ts: Some(22),
+            reason: CoverageBreakReason::SourceLoss,
+        };
+        assert!(
+            encode_catalog(&[
+                PitrCatalogRecord::CommitSegmentV9 {
+                    metadata: Box::new(v9_l1_g0.clone()),
+                },
+                PitrCatalogRecord::CoverageBreakV9(valid_lane1_break.clone()),
+            ])
+            .is_ok()
+        );
+        let mut valid_snap_lane = empty_snap.clone();
+        valid_snap_lane.v9_segments.push(v9_l1_g0);
+        valid_snap_lane.v9_breaks.push(valid_lane1_break);
+        assert!(encode_catalog(&[PitrCatalogRecord::RetentionSnapshot(valid_snap_lane)]).is_ok());
+
+        // Known single-lane epoch rejects lane_id=1.
+        let single_epoch = ArchiveEpochId([0x44; 16]);
+        let single_seg = make_v9_meta(
+            repo_id,
+            timeline,
+            single_epoch,
+            1,
+            0,
+            0,
+            0,
+            ArchiveChainAnchor::Genesis {
+                archive_epoch_id: single_epoch,
+            },
+            Some((1, 2)),
+        );
+        let bad_single_break = CoverageBreakV9 {
+            repository_id: repo_id,
+            timeline_id: timeline,
+            archive_epoch_id: single_epoch,
+            lane_id: 1,
+            after: ArchiveChainAnchor::Genesis {
+                archive_epoch_id: single_epoch,
+            },
+            first_uncovered_commit_ts: None,
+            reason: CoverageBreakReason::SourceLoss,
+        };
+        assert!(
+            encode_catalog(&[
+                PitrCatalogRecord::CommitSegmentV9 {
+                    metadata: Box::new(single_seg.clone()),
+                },
+                PitrCatalogRecord::CoverageBreakV9(bad_single_break.clone()),
+            ])
+            .is_err()
+        );
+        let mut bad_single_snap = empty_snap;
+        bad_single_snap.v9_segments.push(single_seg);
+        bad_single_snap.v9_breaks.push(bad_single_break);
+        assert!(encode_catalog(&[PitrCatalogRecord::RetentionSnapshot(bad_single_snap)]).is_err());
     }
 }
