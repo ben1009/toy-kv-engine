@@ -1682,8 +1682,14 @@ impl LsmStorageInner {
         new_ssts: &[Arc<SsTable>],
         new_range_only_ssts: &[Arc<SsTable>],
     ) {
+        let mut removed_ids = HashSet::with_capacity(new_ssts.len() + new_range_only_ssts.len());
         for sst in new_ssts.iter().chain(new_range_only_ssts.iter()) {
-            let _ = std::fs::remove_file(self.path_of_sst(sst.sst_id()));
+            let sst_id = sst.sst_id();
+            removed_ids.insert(sst_id);
+            let _ = std::fs::remove_file(self.path_of_sst(sst_id));
+        }
+        if !removed_ids.is_empty() {
+            self.block_cache.invalidate_ssts(&removed_ids);
         }
     }
 
@@ -3510,6 +3516,7 @@ mod tests {
                 max_levels: 1,
                 base_level_size_mb: 1,
             }),
+            enable_cache_backfill: true,
             ..LsmStorageOptions::default_for_test()
         };
         let storage = Arc::new(LsmStorageInner::open(&dir, options).unwrap());
@@ -3526,6 +3533,7 @@ mod tests {
 
         let sst_files_before = list_sst_files(dir.path());
         let l0_before = storage.state.load().l0_sstables.clone();
+        let cache_entries_before = storage.block_cache.entry_count();
         let task = storage
             .compaction_controller
             .generate_compaction_task(storage.state.load().as_ref())
@@ -3539,7 +3547,12 @@ mod tests {
         let (resume_tx, resume_rx) = mpsc::channel();
         let hashed_tx = Arc::new(parking_lot::Mutex::new(Some(hashed_tx)));
         let resume_rx = Arc::new(parking_lot::Mutex::new(Some(resume_rx)));
+        let hook_storage = Arc::clone(&storage);
         *storage.compaction_pre_publish_hash_hook.lock() = Some(Arc::new(move || {
+            assert!(
+                hook_storage.block_cache.entry_count() > cache_entries_before,
+                "compaction output blocks must be backfilled before aborting publication"
+            );
             if let Some(tx) = hashed_tx.lock().take() {
                 let _ = tx.send(());
             }
@@ -3565,6 +3578,7 @@ mod tests {
 
         assert_eq!(storage.state.load().l0_sstables, l0_before);
         assert_eq!(list_sst_files(dir.path()), sst_files_before);
+        assert_eq!(storage.block_cache.entry_count(), cache_entries_before);
         assert_eq!(
             reader.get(b"old:drop").unwrap(),
             Some(Bytes::from_static(b"v1"))
