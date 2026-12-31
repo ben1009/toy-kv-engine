@@ -1,0 +1,21 @@
+{
+  "bench": {
+    "sha": "401e4cb2727299e30d06247498c83ddf00aba51e",
+    "key": "bench",
+    "path": "/home/tester/bench-work/bins/write-perf-bench-401e4cb2",
+    "sha256": "beeb624b44e50847bba0dce760b6aee077979e9a35f8c6fa923fca611615aaf6",
+    "build_secs": 52.26,
+    "feature_args": [
+      "--no-default-features",
+      "--features",
+      "bench"
+    ],
+    "rustc_version": "rustc 1.102.0-nightly (75a3786af 2026-11-30)",
+    "patches": [
+      {
+        "name": "main-prod-pipeline-cli.patch",
+        "sha256": "9563f919317440c9084243ebd276a673efbed739db7edfb642f3ea912c3f9133"
+      }
+    ]
+  }
+}
