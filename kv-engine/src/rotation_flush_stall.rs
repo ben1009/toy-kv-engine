@@ -6,9 +6,20 @@
 //! still in progress at `window_start` or `window_end`) is clipped to the exact
 //! `[window_start, window_end]` intersection.
 
-use std::time::{Duration, Instant};
+use std::{
+    cell::RefCell,
+    marker::PhantomData,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
+};
 
 use parking_lot::Mutex;
+
+static NEXT_PROFILE_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static ROTATION_SCOPE_STACK: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
+}
 
 const MAX_ROTATION_EVENTS: usize = 256;
 const MAX_LOCK_EVENTS: usize = 256;
@@ -291,16 +302,26 @@ impl Drop for LockHoldGuard<'_> {
     }
 }
 
-/// RAII guard associating nested lock acquisitions with the active rotation segment ID.
+/// RAII guard associating nested lock acquisitions on the current thread with
+/// the active rotation segment ID for a specific [`RotationFlushStallProfile`].
 pub struct RotationScopeGuard<'a> {
-    profile: &'a RotationFlushStallProfile,
-    prev_rotation_id: Option<u64>,
+    profile_id: u64,
+    segment_id: u64,
+    _marker: PhantomData<(&'a RotationFlushStallProfile, *const ())>,
 }
 
 impl Drop for RotationScopeGuard<'_> {
     #[inline]
     fn drop(&mut self) {
-        self.profile.state.lock().current_rotation_id = self.prev_rotation_id;
+        ROTATION_SCOPE_STACK.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            if let Some(idx) = stack
+                .iter()
+                .rposition(|&(pid, seg)| pid == self.profile_id && seg == self.segment_id)
+            {
+                stack.remove(idx);
+            }
+        });
     }
 }
 
@@ -426,9 +447,10 @@ pub enum StallPhaseId {
     V8SealStartSuccessorWorkers = 36,
     V8SealPersistNewMemtable = 37,
     PitrSyncArchiveUnderBarrier = 38,
+    PitrArchiveLockWait = 39,
 }
 
-const NUM_STALL_PHASES: usize = 39;
+const NUM_STALL_PHASES: usize = 40;
 
 #[derive(Debug)]
 struct StallProfileState {
@@ -442,7 +464,6 @@ struct StallProfileState {
     lock_stats: [[LockHolderAccum; NUM_LOCK_HOLDERS]; 2],
     active_locks: Vec<ActiveLockHold>,
     current_holder: [Option<(u64, LockHolderId)>; 2],
-    current_rotation_id: Option<u64>,
     lock_events: Vec<LockEventSnapshot>,
 }
 
@@ -459,7 +480,6 @@ impl Default for StallProfileState {
             lock_stats: [[LockHolderAccum::default(); NUM_LOCK_HOLDERS]; 2],
             active_locks: Vec::new(),
             current_holder: [None; 2],
-            current_rotation_id: None,
             lock_events: Vec::new(),
         }
     }
@@ -507,6 +527,7 @@ pub struct RotationFlushStallSnapshot {
     pub archive_verify_objects: StallPhaseSnapshot,
     pub archive_stage_and_sync: StallPhaseSnapshot,
     pub pitr_sync_archive_under_barrier: StallPhaseSnapshot,
+    pub pitr_archive_lock_wait: StallPhaseSnapshot,
     pub admission_stopped_in_progress_ns: u64,
     pub rotation_events: Vec<RotationEventSnapshot>,
     pub lock_holder_stats: Vec<LockHolderStatSnapshot>,
@@ -515,9 +536,19 @@ pub struct RotationFlushStallSnapshot {
 
 /// Bench-only profile collecting wall-time breakdowns across PITR barrier,
 /// V8 WAL rotation/seal, archive, and memtable flush paths.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct RotationFlushStallProfile {
+    id: u64,
     state: Mutex<StallProfileState>,
+}
+
+impl Default for RotationFlushStallProfile {
+    fn default() -> Self {
+        Self {
+            id: NEXT_PROFILE_ID.fetch_add(1, Ordering::Relaxed),
+            state: Mutex::new(StallProfileState::default()),
+        }
+    }
 }
 
 impl RotationFlushStallProfile {
@@ -668,16 +699,30 @@ impl RotationFlushStallProfile {
         }
     }
 
-    /// Start attributing nested lock acquisitions to `segment_id` until the
-    /// returned guard drops.
+    /// Start attributing nested lock acquisitions on the current thread to
+    /// `segment_id` for this profile until the returned guard drops.
     #[inline]
     pub fn enter_rotation_scope(&self, segment_id: u64) -> RotationScopeGuard<'_> {
-        let mut state = self.state.lock();
-        let prev_rotation_id = state.current_rotation_id.replace(segment_id);
+        ROTATION_SCOPE_STACK.with(|stack| {
+            stack.borrow_mut().push((self.id, segment_id));
+        });
         RotationScopeGuard {
-            profile: self,
-            prev_rotation_id,
+            profile_id: self.id,
+            segment_id,
+            _marker: PhantomData,
         }
+    }
+
+    #[inline]
+    fn current_thread_rotation_id(&self) -> Option<u64> {
+        ROTATION_SCOPE_STACK.with(|stack| {
+            stack
+                .borrow()
+                .iter()
+                .rev()
+                .find(|&&(pid, _)| pid == self.id)
+                .map(|&(_, seg)| seg)
+        })
     }
 
     /// Acquire `mutex` while attributing wait time, hold time, holder identity,
@@ -693,13 +738,44 @@ impl RotationFlushStallProfile {
         holder: LockHolderId,
         rotation_id: Option<u64>,
     ) -> (LockHoldGuard<'a>, parking_lot::MutexGuard<'a, T>) {
+        self.lock_tracked_inner(
+            mutex,
+            lock_id,
+            holder,
+            rotation_id,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    fn lock_tracked_with_contended_hook<'a, T>(
+        &'a self,
+        mutex: &'a Mutex<T>,
+        lock_id: TrackedLockId,
+        holder: LockHolderId,
+        rotation_id: Option<u64>,
+        on_contended: &dyn Fn(),
+    ) -> (LockHoldGuard<'a>, parking_lot::MutexGuard<'a, T>) {
+        self.lock_tracked_inner(mutex, lock_id, holder, rotation_id, Some(on_contended))
+    }
+
+    #[inline]
+    fn lock_tracked_inner<'a, T>(
+        &'a self,
+        mutex: &'a Mutex<T>,
+        lock_id: TrackedLockId,
+        holder: LockHolderId,
+        rotation_id: Option<u64>,
+        #[cfg(test)] on_contended: Option<&dyn Fn()>,
+    ) -> (LockHoldGuard<'a>, parking_lot::MutexGuard<'a, T>) {
+        let eff_rotation_id = rotation_id.or_else(|| self.current_thread_rotation_id());
         if let Some(guard) = mutex.try_lock() {
             let now = Instant::now();
             let mut state = self.state.lock();
             let token = state.next_token;
             state.next_token = state.next_token.wrapping_add(1);
             let other_lock_holder = state.current_holder[lock_id.other() as usize].map(|(_, h)| h);
-            let eff_rotation_id = rotation_id.or(state.current_rotation_id);
             state.current_holder[lock_id as usize] = Some((token, holder));
             state.active_locks.push(ActiveLockHold {
                 token,
@@ -731,6 +807,10 @@ impl RotationFlushStallProfile {
                 state.current_holder[lock_id.other() as usize].map(|(_, h)| h),
             )
         };
+        #[cfg(test)]
+        if let Some(hook) = on_contended {
+            hook();
+        }
         let guard = mutex.lock();
         let acquired = Instant::now();
         let wait_ns = u64::try_from(acquired.saturating_duration_since(wait_started).as_nanos())
@@ -738,7 +818,6 @@ impl RotationFlushStallProfile {
         let mut state = self.state.lock();
         let token = state.next_token;
         state.next_token = state.next_token.wrapping_add(1);
-        let eff_rotation_id = rotation_id.or(state.current_rotation_id);
         state.current_holder[lock_id as usize] = Some((token, holder));
         state.active_locks.push(ActiveLockHold {
             token,
@@ -1022,6 +1101,7 @@ impl RotationFlushStallProfile {
             archive_stage_and_sync: stats[StallPhaseId::ArchiveStageAndSync as usize],
             pitr_sync_archive_under_barrier: stats
                 [StallPhaseId::PitrSyncArchiveUnderBarrier as usize],
+            pitr_archive_lock_wait: stats[StallPhaseId::PitrArchiveLockWait as usize],
             admission_stopped_in_progress_ns,
             rotation_events: state.rotation_events.clone(),
             lock_holder_stats,
@@ -1230,19 +1310,24 @@ mod tests {
         });
 
         entered_rx.recv().unwrap();
+        let (contended_tx, contended_rx) = std::sync::mpsc::channel();
         let p_waiter = std::sync::Arc::clone(&profile);
         let b_waiter = std::sync::Arc::clone(&pitr_barrier);
         let waiter_thread = std::thread::spawn(move || {
-            let (trace, guard) = p_waiter.lock_tracked(
+            let (trace, guard) = p_waiter.lock_tracked_with_contended_hook(
                 &b_waiter,
                 TrackedLockId::PitrBarrier,
                 LockHolderId::RotateMultiLane,
                 Some(44),
+                &|| {
+                    contended_tx.send(()).unwrap();
+                },
             );
             assert!(trace.wait_ns() >= 5_000_000);
             drop(guard);
             drop(trace);
         });
+        contended_rx.recv().unwrap();
         std::thread::sleep(Duration::from_millis(15));
         release_tx.send(()).unwrap();
 
@@ -1310,5 +1395,112 @@ mod tests {
         let max_ns = events.iter().map(|e| e.wait_ns).max().unwrap();
         assert_eq!(min_ns, 6_000_000);
         assert_eq!(max_ns, (MAX_LOCK_EVENTS as u64 + 5) * 1_000_000);
+    }
+
+    #[test]
+    fn rotation_scope_is_thread_local_and_profile_isolated() {
+        let profile_a = std::sync::Arc::new(RotationFlushStallProfile::default());
+        let profile_b = std::sync::Arc::new(RotationFlushStallProfile::default());
+        let lock_a = std::sync::Arc::new(Mutex::new(()));
+        let lock_b = Mutex::new(());
+        profile_a.reset();
+        profile_b.reset();
+
+        let outer = profile_a.enter_rotation_scope(77);
+
+        // Same thread, same profile -> inherits Some(77).
+        {
+            let (_trace, _guard) = profile_a.lock_tracked(
+                &lock_a,
+                TrackedLockId::State,
+                LockHolderId::SealRotateMultiLane,
+                None,
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // Same thread, different profile -> isolated (None).
+        {
+            let (_trace, _guard) = profile_b.lock_tracked(
+                &lock_b,
+                TrackedLockId::State,
+                LockHolderId::FlushPhase1Select,
+                None,
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // Different thread while outer scope is still active -> must NOT inherit Some(77).
+        let p_other = std::sync::Arc::clone(&profile_a);
+        let l_other = std::sync::Arc::clone(&lock_a);
+        std::thread::spawn(move || {
+            let (_trace, _guard) = p_other.lock_tracked(
+                &l_other,
+                TrackedLockId::State,
+                LockHolderId::FlushPhase3Publish,
+                None,
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        })
+        .join()
+        .unwrap();
+
+        // Nested scope overrides to Some(88), popping restores Some(77).
+        {
+            let _inner = profile_a.enter_rotation_scope(88);
+            let (_trace, _guard) = profile_a.lock_tracked(
+                &lock_a,
+                TrackedLockId::State,
+                LockHolderId::CompactionPublish,
+                None,
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        {
+            let (_trace, _guard) = profile_a.lock_tracked(
+                &lock_a,
+                TrackedLockId::State,
+                LockHolderId::ForceFlush,
+                None,
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        drop(outer);
+
+        // After dropping outer scope -> None.
+        {
+            let (_trace, _guard) = profile_a.lock_tracked(
+                &lock_a,
+                TrackedLockId::State,
+                LockHolderId::TryFreezeMemtable,
+                None,
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let snap_a = profile_a.snapshot();
+        let rot_of = |holder: &str| {
+            snap_a
+                .lock_events
+                .iter()
+                .find(|e| e.holder == holder)
+                .unwrap_or_else(|| {
+                    panic!("missing lock event for {holder}: {:?}", snap_a.lock_events)
+                })
+                .rotation_id
+        };
+        assert_eq!(rot_of("seal_rotate_multi_lane"), Some(77));
+        assert_eq!(rot_of("flush_phase3_publish"), None);
+        assert_eq!(rot_of("compaction_publish"), Some(88));
+        assert_eq!(rot_of("force_flush"), Some(77));
+        assert_eq!(rot_of("try_freeze_memtable"), None);
+
+        let snap_b = profile_b.snapshot();
+        let ev_b = snap_b
+            .lock_events
+            .iter()
+            .find(|e| e.holder == "flush_phase1_select")
+            .expect("missing profile_b event");
+        assert_eq!(ev_b.rotation_id, None);
     }
 }

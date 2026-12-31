@@ -10059,9 +10059,13 @@ impl KvEngine {
         #[cfg(feature = "bench")]
         {
             drop(_archive_guard);
+            let _archive_elapsed = _archive_t0.elapsed();
             self.inner
                 .rotation_flush_stall
                 .record_rotation_archive(active_segment_id, _archive_t0);
+            self.inner
+                .rotation_flush_stall
+                .record_sync_archive_under_barrier(_archive_t0, _archive_elapsed);
         }
         match archive {
             crate::pitr::archiver::ArchiveTransactionOutcome::Committed { .. }
@@ -10596,6 +10600,8 @@ impl KvEngine {
                     .unwrap_or_else(std::time::SystemTime::now),
             };
             check_pitr_cancellation(cancellation)?;
+            #[cfg(feature = "bench")]
+            let _archive_t0 = std::time::Instant::now();
             let archive = self.archive_pitr_segment_from_paths_cancellable(
                 metadata,
                 &wal_path,
@@ -10603,6 +10609,10 @@ impl KvEngine {
                 cancellation,
                 None,
             )?;
+            #[cfg(feature = "bench")]
+            self.inner
+                .rotation_flush_stall
+                .record_sync_archive_under_barrier(_archive_t0, _archive_t0.elapsed());
             match archive {
                 crate::pitr::archiver::ArchiveTransactionOutcome::Committed { .. }
                 | crate::pitr::archiver::ArchiveTransactionOutcome::AlreadyCommitted { .. } => {}
@@ -10741,7 +10751,14 @@ impl KvEngine {
             self.pitr_barrier_lock,
             crate::rotation_flush_stall::LockHolderId::ReconcileSourceSpoolWait
         );
+        #[cfg(feature = "bench")]
+        let _archive_wait_guard = self
+            .inner
+            .rotation_flush_stall
+            .start_phase(crate::rotation_flush_stall::StallPhaseId::PitrArchiveLockWait);
         let _archive_guard = self.pitr_archive_lock.lock();
+        #[cfg(feature = "bench")]
+        drop(_archive_wait_guard);
         let mut state = self.pitr_manifest_state.lock().clone();
         if !matches!(
             state.mode,
@@ -13370,9 +13387,16 @@ impl KvEngine {
             crate::rotation_flush_stall::LockHolderId::MaintenanceInner,
             Some(requested_segment_id)
         );
-        let _archive_guard = self.pitr_archive_lock.lock();
         #[cfg(feature = "bench")]
         drop(_barrier_wait_guard);
+        #[cfg(feature = "bench")]
+        let _archive_wait_guard = self
+            .inner
+            .rotation_flush_stall
+            .start_phase(crate::rotation_flush_stall::StallPhaseId::PitrArchiveLockWait);
+        let _archive_guard = self.pitr_archive_lock.lock();
+        #[cfg(feature = "bench")]
+        drop(_archive_wait_guard);
         // Close changes lifecycle under this barrier too. Queued maintenance
         // must not replace the Active WAL or reopen admission after close has
         // established its final boundary.
@@ -60081,6 +60105,18 @@ mod tests {
         assert!(ev.successor_segment_id > ev.segment_id);
         assert!(ev.seal_total_ns > 0);
         assert!(ev.archive_ns > 0);
+
+        engine.put(b"sl-rfs-rp-key", b"value")?;
+        let outcome = engine.create_recovery_point()?;
+        assert!(
+            matches!(outcome, crate::pitr::api::RecoveryPointOutcome::Durable(_)),
+            "unexpected recovery point outcome: {outcome:?}"
+        );
+        let snap_after_rp = engine.rotation_flush_stall_snapshot();
+        assert!(
+            snap_after_rp.pitr_sync_archive_under_barrier.count >= 1,
+            "expected pitr_sync_archive_under_barrier >= 1 for single-lane recovery point, got {snap_after_rp:?}"
+        );
 
         engine.close()?;
         engine.reset_rotation_flush_stall_profile();
