@@ -1088,7 +1088,16 @@ impl LsmStorageInner {
                     return false;
                 }
             };
-            if let Err(error) = manifest.add_record(&state_lock.lock(), record) {
+            #[cfg(feature = "bench")]
+            let (_state_trace, _state_guard) = inner.rotation_flush_stall.lock_tracked(
+                state_lock,
+                crate::rotation_flush_stall::TrackedLockId::State,
+                crate::rotation_flush_stall::LockHolderId::VlogGc,
+                None,
+            );
+            #[cfg(not(feature = "bench"))]
+            let _state_guard = state_lock.lock();
+            if let Err(error) = manifest.add_record(&_state_guard, record) {
                 log::error!(
                     "failed to persist vLog GC manifest record for old file {}: {}",
                     result.old_file_id,
@@ -1141,6 +1150,14 @@ impl LsmStorageInner {
                     &result,
                 );
                 if persisted {
+                    #[cfg(feature = "bench")]
+                    let (_state_trace, _state_lock) = inner.rotation_flush_stall.lock_tracked(
+                        &inner.state_lock,
+                        crate::rotation_flush_stall::TrackedLockId::State,
+                        crate::rotation_flush_stall::LockHolderId::VlogGc,
+                        None,
+                    );
+                    #[cfg(not(feature = "bench"))]
                     let _state_lock = inner.state_lock.lock();
                     let mut state = inner.state.load().as_ref().clone();
                     state.immutable_file_metadata.retain(|entry| {
@@ -1679,6 +1696,14 @@ impl LsmStorageInner {
         compact_vlog_ids: &[u32],
         apply_filters: bool,
     ) -> Result<Option<Vec<usize>>> {
+        #[cfg(feature = "bench")]
+        let (_state_trace, _state_lock) = self.rotation_flush_stall.lock_tracked(
+            &self.state_lock,
+            crate::rotation_flush_stall::TrackedLockId::State,
+            crate::rotation_flush_stall::LockHolderId::ForceFullCompactionPublish,
+            None,
+        );
+        #[cfg(not(feature = "bench"))]
         let _state_lock = self.state_lock.lock();
 
         // Re-check filter safety under state_lock. Between the initial
@@ -1892,6 +1917,14 @@ impl LsmStorageInner {
 
         // Phase 2: under state_lock, re-compute bottom level and filter
         // candidates to avoid TOCTOU race with concurrent compactions.
+        #[cfg(feature = "bench")]
+        let (_state_trace, _state_lock) = self.rotation_flush_stall.lock_tracked(
+            &self.state_lock,
+            crate::rotation_flush_stall::TrackedLockId::State,
+            crate::rotation_flush_stall::LockHolderId::TtlWholesaleDrop,
+            None,
+        );
+        #[cfg(not(feature = "bench"))]
         let _state_lock = self.state_lock.lock();
         // Re-check MVCC safety under lock, and keep the reader-registration
         // barrier held until the new state is published and old files are
@@ -2060,6 +2093,14 @@ impl LsmStorageInner {
             self.collect_input_range_only_ids(t, target_level, &input_sst_ids);
 
         let rm_sst_ids = {
+            #[cfg(feature = "bench")]
+            let (_state_trace, _state_lock) = self.rotation_flush_stall.lock_tracked(
+                &self.state_lock,
+                crate::rotation_flush_stall::TrackedLockId::State,
+                crate::rotation_flush_stall::LockHolderId::CompactionPublish,
+                None,
+            );
+            #[cfg(not(feature = "bench"))]
             let _state_lock = self.state_lock.lock();
 
             // Re-check filter safety under state_lock — same rationale as

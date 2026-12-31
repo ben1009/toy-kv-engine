@@ -11,6 +11,298 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 
 const MAX_ROTATION_EVENTS: usize = 256;
+const MAX_LOCK_EVENTS: usize = 256;
+const LOCK_EVENT_MIN_NS: u64 = 1_000_000;
+
+/// Identifier for a tracked coordination mutex.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum TrackedLockId {
+    PitrBarrier = 0,
+    State = 1,
+}
+
+impl TrackedLockId {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PitrBarrier => "pitr_barrier_lock",
+            Self::State => "state_lock",
+        }
+    }
+
+    #[inline]
+    pub const fn other(self) -> Self {
+        match self {
+            Self::PitrBarrier => Self::State,
+            Self::State => Self::PitrBarrier,
+        }
+    }
+}
+
+/// Identifier for a production call site acquiring a tracked lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum LockHolderId {
+    RotateMultiLane = 0,
+    RotateSingleLaneAsync = 1,
+    SealRotateMultiLane = 2,
+    SealRotateV8Single = 3,
+    SealRotateV7Single = 4,
+    BgArchiveCommit = 5,
+    BgArchiveStatePersist = 6,
+    ReconcileSourceSpoolWait = 7,
+    ReconcileDurableObligations = 8,
+    MaintenanceBackground = 9,
+    MaintenanceInner = 10,
+    FlushPhase1Select = 11,
+    FlushPhase3Publish = 12,
+    FlushPostPublishSnapshot = 13,
+    ForceFlush = 14,
+    TryFreezeMemtable = 15,
+    CompactionPublish = 16,
+    ForceFullCompactionPublish = 17,
+    TtlWholesaleDrop = 18,
+    VlogGc = 19,
+    ManifestPersistPitrLifecycle = 20,
+    ManifestPersistActiveBoundary = 21,
+    CreateRecoveryPoint = 22,
+    CheckpointBoundary = 23,
+    SyncActiveWal = 24,
+    ResumeOrEnablePitr = 25,
+    CloseOrDisablePitr = 26,
+    Other = 27,
+}
+
+const NUM_LOCK_HOLDERS: usize = 28;
+
+impl LockHolderId {
+    pub const ALL: [Self; NUM_LOCK_HOLDERS] = [
+        Self::RotateMultiLane,
+        Self::RotateSingleLaneAsync,
+        Self::SealRotateMultiLane,
+        Self::SealRotateV8Single,
+        Self::SealRotateV7Single,
+        Self::BgArchiveCommit,
+        Self::BgArchiveStatePersist,
+        Self::ReconcileSourceSpoolWait,
+        Self::ReconcileDurableObligations,
+        Self::MaintenanceBackground,
+        Self::MaintenanceInner,
+        Self::FlushPhase1Select,
+        Self::FlushPhase3Publish,
+        Self::FlushPostPublishSnapshot,
+        Self::ForceFlush,
+        Self::TryFreezeMemtable,
+        Self::CompactionPublish,
+        Self::ForceFullCompactionPublish,
+        Self::TtlWholesaleDrop,
+        Self::VlogGc,
+        Self::ManifestPersistPitrLifecycle,
+        Self::ManifestPersistActiveBoundary,
+        Self::CreateRecoveryPoint,
+        Self::CheckpointBoundary,
+        Self::SyncActiveWal,
+        Self::ResumeOrEnablePitr,
+        Self::CloseOrDisablePitr,
+        Self::Other,
+    ];
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RotateMultiLane => "rotate_multi_lane",
+            Self::RotateSingleLaneAsync => "rotate_single_lane_async",
+            Self::SealRotateMultiLane => "seal_rotate_multi_lane",
+            Self::SealRotateV8Single => "seal_rotate_v8_single",
+            Self::SealRotateV7Single => "seal_rotate_v7_single",
+            Self::BgArchiveCommit => "bg_archive_commit",
+            Self::BgArchiveStatePersist => "bg_archive_state_persist",
+            Self::ReconcileSourceSpoolWait => "reconcile_source_spool_wait",
+            Self::ReconcileDurableObligations => "reconcile_durable_obligations",
+            Self::MaintenanceBackground => "maintenance_background",
+            Self::MaintenanceInner => "maintenance_inner",
+            Self::FlushPhase1Select => "flush_phase1_select",
+            Self::FlushPhase3Publish => "flush_phase3_publish",
+            Self::FlushPostPublishSnapshot => "flush_post_publish_snapshot",
+            Self::ForceFlush => "force_flush",
+            Self::TryFreezeMemtable => "try_freeze_memtable",
+            Self::CompactionPublish => "compaction_publish",
+            Self::ForceFullCompactionPublish => "force_full_compaction_publish",
+            Self::TtlWholesaleDrop => "ttl_wholesale_drop",
+            Self::VlogGc => "vlog_gc",
+            Self::ManifestPersistPitrLifecycle => "manifest_persist_pitr_lifecycle",
+            Self::ManifestPersistActiveBoundary => "manifest_persist_active_boundary",
+            Self::CreateRecoveryPoint => "create_recovery_point",
+            Self::CheckpointBoundary => "checkpoint_boundary",
+            Self::SyncActiveWal => "sync_active_wal",
+            Self::ResumeOrEnablePitr => "resume_or_enable_pitr",
+            Self::CloseOrDisablePitr => "close_or_disable_pitr",
+            Self::Other => "other",
+        }
+    }
+
+    #[inline]
+    pub const fn category(self) -> &'static str {
+        match self {
+            Self::RotateMultiLane
+            | Self::RotateSingleLaneAsync
+            | Self::SealRotateMultiLane
+            | Self::SealRotateV8Single
+            | Self::SealRotateV7Single => "rotation",
+            Self::BgArchiveCommit | Self::BgArchiveStatePersist => "archive",
+            Self::ReconcileSourceSpoolWait
+            | Self::ReconcileDurableObligations
+            | Self::MaintenanceBackground
+            | Self::MaintenanceInner => "reconcile",
+            Self::FlushPhase1Select
+            | Self::FlushPhase3Publish
+            | Self::FlushPostPublishSnapshot
+            | Self::ForceFlush
+            | Self::TryFreezeMemtable => "flush",
+            Self::CompactionPublish
+            | Self::ForceFullCompactionPublish
+            | Self::TtlWholesaleDrop
+            | Self::VlogGc => "compaction",
+            Self::ManifestPersistPitrLifecycle | Self::ManifestPersistActiveBoundary => "manifest",
+            Self::CreateRecoveryPoint
+            | Self::CheckpointBoundary
+            | Self::SyncActiveWal
+            | Self::ResumeOrEnablePitr
+            | Self::CloseOrDisablePitr
+            | Self::Other => "lifecycle",
+        }
+    }
+}
+
+/// Aggregated wait, hold, and synchronous-archive metrics for one `(lock, holder)` pair.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LockHolderStatSnapshot {
+    pub lock: &'static str,
+    pub holder: &'static str,
+    pub category: &'static str,
+    pub wait_count: u64,
+    pub wait_total_ns: u64,
+    pub wait_max_ns: u64,
+    pub hold_count: u64,
+    pub hold_total_ns: u64,
+    pub hold_max_ns: u64,
+    pub sync_archive_count: u64,
+    pub sync_archive_total_ns: u64,
+    pub sync_archive_max_ns: u64,
+}
+
+/// Individual notable lock acquisition event for cross-lock stall timeline analysis.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LockEventSnapshot {
+    pub lock: &'static str,
+    pub holder: &'static str,
+    pub category: &'static str,
+    pub rotation_id: Option<u64>,
+    pub wait_started_offset_ns: u64,
+    pub acquired_offset_ns: u64,
+    pub wait_ns: u64,
+    pub hold_ns: u64,
+    pub blocking_holder: Option<&'static str>,
+    pub other_lock_holder: Option<&'static str>,
+    pub sync_archive_ns: u64,
+    pub sync_archive_segments: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LockHolderAccum {
+    wait_count: u64,
+    wait_total_ns: u64,
+    wait_max_ns: u64,
+    hold_count: u64,
+    hold_total_ns: u64,
+    hold_max_ns: u64,
+    sync_archive_count: u64,
+    sync_archive_total_ns: u64,
+    sync_archive_max_ns: u64,
+}
+
+impl LockHolderAccum {
+    #[inline]
+    fn add_wait(&mut self, elapsed: Duration) {
+        let ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+        self.wait_count = self.wait_count.saturating_add(1);
+        self.wait_total_ns = self.wait_total_ns.saturating_add(ns);
+        self.wait_max_ns = self.wait_max_ns.max(ns);
+    }
+
+    #[inline]
+    fn add_hold(&mut self, elapsed: Duration) {
+        let ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+        self.hold_count = self.hold_count.saturating_add(1);
+        self.hold_total_ns = self.hold_total_ns.saturating_add(ns);
+        self.hold_max_ns = self.hold_max_ns.max(ns);
+    }
+
+    #[inline]
+    fn add_sync_archive(&mut self, ns: u64, segments: u64) {
+        self.sync_archive_count = self.sync_archive_count.saturating_add(segments);
+        self.sync_archive_total_ns = self.sync_archive_total_ns.saturating_add(ns);
+        self.sync_archive_max_ns = self.sync_archive_max_ns.max(ns);
+    }
+
+    #[inline]
+    fn is_nonzero(&self) -> bool {
+        self.wait_count > 0 || self.hold_count > 0 || self.sync_archive_count > 0
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ActiveLockHold {
+    token: u64,
+    lock: TrackedLockId,
+    holder: LockHolderId,
+    rotation_id: Option<u64>,
+    wait_started: Instant,
+    acquired: Instant,
+    blocking_holder: Option<LockHolderId>,
+    other_lock_holder: Option<LockHolderId>,
+    sync_archive_ns: u64,
+    sync_archive_segments: u32,
+}
+
+/// RAII guard attributing a lock acquisition's hold duration on drop.
+///
+/// Always bind BEFORE the underlying `parking_lot::MutexGuard` so Rust drops
+/// the mutex guard first and ends the measured hold strictly after unlock:
+/// `let (_trace, guard) = profile.lock_tracked(...);`.
+pub struct LockHoldGuard<'a> {
+    profile: &'a RotationFlushStallProfile,
+    token: u64,
+    wait_ns: u64,
+}
+
+impl LockHoldGuard<'_> {
+    #[inline]
+    pub const fn wait_ns(&self) -> u64 {
+        self.wait_ns
+    }
+}
+
+impl Drop for LockHoldGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.profile.finish_lock_token(self.token);
+    }
+}
+
+/// RAII guard associating nested lock acquisitions with the active rotation segment ID.
+pub struct RotationScopeGuard<'a> {
+    profile: &'a RotationFlushStallProfile,
+    prev_rotation_id: Option<u64>,
+}
+
+impl Drop for RotationScopeGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.profile.state.lock().current_rotation_id = self.prev_rotation_id;
+    }
+}
 
 /// Point-in-time snapshot of a single stall phase.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -58,6 +350,7 @@ pub struct RotationEventSnapshot {
     pub archive_async_enqueued: bool,
     pub archive_queue_depth_at_enqueue: u64,
     pub archive_backpressure_wait_ns: u64,
+    pub pitr_barrier_lock_wait_ns: u64,
 }
 
 /// RAII guard that removes an active span on drop and folds its clipped
@@ -132,9 +425,10 @@ pub enum StallPhaseId {
     V8SealCreateSuccessorWal = 35,
     V8SealStartSuccessorWorkers = 36,
     V8SealPersistNewMemtable = 37,
+    PitrSyncArchiveUnderBarrier = 38,
 }
 
-const NUM_STALL_PHASES: usize = 38;
+const NUM_STALL_PHASES: usize = 39;
 
 #[derive(Debug)]
 struct StallProfileState {
@@ -145,6 +439,11 @@ struct StallProfileState {
     admission_stopped_token: Option<u64>,
     stats: [StallPhaseSnapshot; NUM_STALL_PHASES],
     rotation_events: Vec<RotationEventSnapshot>,
+    lock_stats: [[LockHolderAccum; NUM_LOCK_HOLDERS]; 2],
+    active_locks: Vec<ActiveLockHold>,
+    current_holder: [Option<(u64, LockHolderId)>; 2],
+    current_rotation_id: Option<u64>,
+    lock_events: Vec<LockEventSnapshot>,
 }
 
 impl Default for StallProfileState {
@@ -157,6 +456,11 @@ impl Default for StallProfileState {
             admission_stopped_token: None,
             stats: [StallPhaseSnapshot::default(); NUM_STALL_PHASES],
             rotation_events: Vec::new(),
+            lock_stats: [[LockHolderAccum::default(); NUM_LOCK_HOLDERS]; 2],
+            active_locks: Vec::new(),
+            current_holder: [None; 2],
+            current_rotation_id: None,
+            lock_events: Vec::new(),
         }
     }
 }
@@ -202,8 +506,11 @@ pub struct RotationFlushStallSnapshot {
     pub archive_read_source: StallPhaseSnapshot,
     pub archive_verify_objects: StallPhaseSnapshot,
     pub archive_stage_and_sync: StallPhaseSnapshot,
+    pub pitr_sync_archive_under_barrier: StallPhaseSnapshot,
     pub admission_stopped_in_progress_ns: u64,
     pub rotation_events: Vec<RotationEventSnapshot>,
+    pub lock_holder_stats: Vec<LockHolderStatSnapshot>,
+    pub lock_events: Vec<LockEventSnapshot>,
 }
 
 /// Bench-only profile collecting wall-time breakdowns across PITR barrier,
@@ -361,13 +668,227 @@ impl RotationFlushStallProfile {
         }
     }
 
+    /// Start attributing nested lock acquisitions to `segment_id` until the
+    /// returned guard drops.
+    #[inline]
+    pub fn enter_rotation_scope(&self, segment_id: u64) -> RotationScopeGuard<'_> {
+        let mut state = self.state.lock();
+        let prev_rotation_id = state.current_rotation_id.replace(segment_id);
+        RotationScopeGuard {
+            profile: self,
+            prev_rotation_id,
+        }
+    }
+
+    /// Acquire `mutex` while attributing wait time, hold time, holder identity,
+    /// blocking holder, and the opposite lock's holder to this profile.
+    ///
+    /// Always destructure as `let (_trace, guard) = profile.lock_tracked(...)`
+    /// so `guard` drops (unlocking `mutex`) before `_trace` finishes the hold.
+    #[inline]
+    pub fn lock_tracked<'a, T>(
+        &'a self,
+        mutex: &'a Mutex<T>,
+        lock_id: TrackedLockId,
+        holder: LockHolderId,
+        rotation_id: Option<u64>,
+    ) -> (LockHoldGuard<'a>, parking_lot::MutexGuard<'a, T>) {
+        if let Some(guard) = mutex.try_lock() {
+            let now = Instant::now();
+            let mut state = self.state.lock();
+            let token = state.next_token;
+            state.next_token = state.next_token.wrapping_add(1);
+            let other_lock_holder = state.current_holder[lock_id.other() as usize].map(|(_, h)| h);
+            let eff_rotation_id = rotation_id.or(state.current_rotation_id);
+            state.current_holder[lock_id as usize] = Some((token, holder));
+            state.active_locks.push(ActiveLockHold {
+                token,
+                lock: lock_id,
+                holder,
+                rotation_id: eff_rotation_id,
+                wait_started: now,
+                acquired: now,
+                blocking_holder: None,
+                other_lock_holder,
+                sync_archive_ns: 0,
+                sync_archive_segments: 0,
+            });
+            return (
+                LockHoldGuard {
+                    profile: self,
+                    token,
+                    wait_ns: 0,
+                },
+                guard,
+            );
+        }
+
+        let wait_started = Instant::now();
+        let (blocking_holder, other_lock_holder) = {
+            let state = self.state.lock();
+            (
+                state.current_holder[lock_id as usize].map(|(_, h)| h),
+                state.current_holder[lock_id.other() as usize].map(|(_, h)| h),
+            )
+        };
+        let guard = mutex.lock();
+        let acquired = Instant::now();
+        let wait_ns = u64::try_from(acquired.saturating_duration_since(wait_started).as_nanos())
+            .unwrap_or(u64::MAX);
+        let mut state = self.state.lock();
+        let token = state.next_token;
+        state.next_token = state.next_token.wrapping_add(1);
+        let eff_rotation_id = rotation_id.or(state.current_rotation_id);
+        state.current_holder[lock_id as usize] = Some((token, holder));
+        state.active_locks.push(ActiveLockHold {
+            token,
+            lock: lock_id,
+            holder,
+            rotation_id: eff_rotation_id,
+            wait_started,
+            acquired,
+            blocking_holder,
+            other_lock_holder,
+            sync_archive_ns: 0,
+            sync_archive_segments: 0,
+        });
+        (
+            LockHoldGuard {
+                profile: self,
+                token,
+                wait_ns,
+            },
+            guard,
+        )
+    }
+
+    #[inline]
+    fn record_lock_event(events: &mut Vec<LockEventSnapshot>, event: LockEventSnapshot) {
+        if events.len() < MAX_LOCK_EVENTS {
+            events.push(event);
+            return;
+        }
+        let new_score = event.wait_ns.max(event.hold_ns);
+        if let Some((min_idx, min_score)) = events
+            .iter()
+            .enumerate()
+            .map(|(idx, e)| (idx, e.wait_ns.max(e.hold_ns)))
+            .min_by_key(|&(_, score)| score)
+            && new_score > min_score
+        {
+            events[min_idx] = event;
+        }
+    }
+
+    #[inline]
+    fn finish_lock_token(&self, token: u64) {
+        let released = Instant::now();
+        let mut state = self.state.lock();
+        let Some(idx) = state.active_locks.iter().position(|h| h.token == token) else {
+            return;
+        };
+        let active = state.active_locks.swap_remove(idx);
+        let lock_idx = active.lock as usize;
+        if state.current_holder[lock_idx].is_some_and(|(t, _)| t == token) {
+            state.current_holder[lock_idx] = None;
+        }
+        let clipped_wait = clip_interval(
+            active.wait_started,
+            active.acquired,
+            state.window_start,
+            state.window_end,
+        );
+        let clipped_hold = clip_interval(
+            active.acquired,
+            released,
+            state.window_start,
+            state.window_end,
+        );
+        let acc = &mut state.lock_stats[lock_idx][active.holder as usize];
+        let mut wait_ns = 0_u64;
+        let mut hold_ns = 0_u64;
+        if let Some(w) = clipped_wait {
+            acc.add_wait(w);
+            wait_ns = u64::try_from(w.as_nanos()).unwrap_or(u64::MAX);
+        }
+        if let Some(h) = clipped_hold {
+            acc.add_hold(h);
+            hold_ns = u64::try_from(h.as_nanos()).unwrap_or(u64::MAX);
+        }
+        if active.sync_archive_segments > 0 {
+            acc.add_sync_archive(
+                active.sync_archive_ns,
+                u64::from(active.sync_archive_segments),
+            );
+        }
+        if (clipped_wait.is_some() || clipped_hold.is_some() || active.sync_archive_segments > 0)
+            && (wait_ns >= LOCK_EVENT_MIN_NS
+                || hold_ns >= LOCK_EVENT_MIN_NS
+                || active.sync_archive_ns > 0)
+        {
+            let wait_started_offset_ns = state.window_start.map_or(0, |ws| {
+                u64::try_from(active.wait_started.saturating_duration_since(ws).as_nanos())
+                    .unwrap_or(u64::MAX)
+            });
+            let acquired_offset_ns = state.window_start.map_or(0, |ws| {
+                u64::try_from(active.acquired.saturating_duration_since(ws).as_nanos())
+                    .unwrap_or(u64::MAX)
+            });
+            Self::record_lock_event(
+                &mut state.lock_events,
+                LockEventSnapshot {
+                    lock: active.lock.as_str(),
+                    holder: active.holder.as_str(),
+                    category: active.holder.category(),
+                    rotation_id: active.rotation_id,
+                    wait_started_offset_ns,
+                    acquired_offset_ns,
+                    wait_ns,
+                    hold_ns,
+                    blocking_holder: active.blocking_holder.map(LockHolderId::as_str),
+                    other_lock_holder: active.other_lock_holder.map(LockHolderId::as_str),
+                    sync_archive_ns: active.sync_archive_ns,
+                    sync_archive_segments: active.sync_archive_segments,
+                },
+            );
+        }
+    }
+
+    /// Record synchronous archive I/O executed while `pitr_barrier_lock` is held.
+    #[inline]
+    pub fn record_sync_archive_under_barrier(&self, started: Instant, elapsed: Duration) {
+        let ended = started.checked_add(elapsed).unwrap_or_else(Instant::now);
+        let mut state = self.state.lock();
+        let Some(clipped) = clip_interval(started, ended, state.window_start, state.window_end)
+        else {
+            return;
+        };
+        state.stats[StallPhaseId::PitrSyncArchiveUnderBarrier as usize].add_duration(clipped);
+        let ns = u64::try_from(clipped.as_nanos()).unwrap_or(u64::MAX);
+        if let Some((token, _)) = state.current_holder[TrackedLockId::PitrBarrier as usize]
+            && let Some(active) = state.active_locks.iter_mut().find(|h| h.token == token)
+        {
+            active.sync_archive_ns = active.sync_archive_ns.saturating_add(ns);
+            active.sync_archive_segments = active.sync_archive_segments.saturating_add(1);
+        } else {
+            state.lock_stats[TrackedLockId::PitrBarrier as usize][LockHolderId::Other as usize]
+                .add_sync_archive(ns, 1);
+        }
+    }
+
     /// Reset accumulated stats and open a fresh measurement window starting at `window_start`.
-    /// Preserves `active_spans` (including any in-progress admission stop) so
-    /// spans straddling warmup -> measure are clipped instead of dropped.
+    /// Preserves `active_spans` (including any in-progress admission stop) and
+    /// `active_locks` so spans straddling warmup -> measure are clipped instead of dropped.
     pub fn reset_at(&self, window_start: Instant) {
         let mut state = self.state.lock();
         state.stats = [StallPhaseSnapshot::default(); NUM_STALL_PHASES];
         state.rotation_events.clear();
+        state.lock_stats = [[LockHolderAccum::default(); NUM_LOCK_HOLDERS]; 2];
+        state.lock_events.clear();
+        for active in &mut state.active_locks {
+            active.sync_archive_ns = 0;
+            active.sync_archive_segments = 0;
+        }
         state.window_start = Some(window_start);
         state.window_end = None;
     }
@@ -406,6 +927,54 @@ impl RotationFlushStallProfile {
                 if state.admission_stopped_token == Some(token) {
                     admission_stopped_in_progress_ns =
                         u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+                }
+            }
+        }
+        let mut lock_stats = state.lock_stats;
+        for active in &state.active_locks {
+            let acc = &mut lock_stats[active.lock as usize][active.holder as usize];
+            if let Some(w) = clip_interval(
+                active.wait_started,
+                active.acquired.min(effective_end),
+                state.window_start,
+                state.window_end,
+            ) {
+                acc.add_wait(w);
+            }
+            if let Some(h) = clip_interval(
+                active.acquired,
+                effective_end,
+                state.window_start,
+                state.window_end,
+            ) {
+                acc.add_hold(h);
+            }
+            if active.sync_archive_segments > 0 {
+                acc.add_sync_archive(
+                    active.sync_archive_ns,
+                    u64::from(active.sync_archive_segments),
+                );
+            }
+        }
+        let mut lock_holder_stats = Vec::new();
+        for lock_id in [TrackedLockId::PitrBarrier, TrackedLockId::State] {
+            for holder in LockHolderId::ALL {
+                let acc = lock_stats[lock_id as usize][holder as usize];
+                if acc.is_nonzero() {
+                    lock_holder_stats.push(LockHolderStatSnapshot {
+                        lock: lock_id.as_str(),
+                        holder: holder.as_str(),
+                        category: holder.category(),
+                        wait_count: acc.wait_count,
+                        wait_total_ns: acc.wait_total_ns,
+                        wait_max_ns: acc.wait_max_ns,
+                        hold_count: acc.hold_count,
+                        hold_total_ns: acc.hold_total_ns,
+                        hold_max_ns: acc.hold_max_ns,
+                        sync_archive_count: acc.sync_archive_count,
+                        sync_archive_total_ns: acc.sync_archive_total_ns,
+                        sync_archive_max_ns: acc.sync_archive_max_ns,
+                    });
                 }
             }
         }
@@ -451,8 +1020,12 @@ impl RotationFlushStallProfile {
             archive_read_source: stats[StallPhaseId::ArchiveReadSource as usize],
             archive_verify_objects: stats[StallPhaseId::ArchiveVerifyObjects as usize],
             archive_stage_and_sync: stats[StallPhaseId::ArchiveStageAndSync as usize],
+            pitr_sync_archive_under_barrier: stats
+                [StallPhaseId::PitrSyncArchiveUnderBarrier as usize],
             admission_stopped_in_progress_ns,
             rotation_events: state.rotation_events.clone(),
+            lock_holder_stats,
+            lock_events: state.lock_events.clone(),
         }
     }
 }
@@ -616,5 +1189,126 @@ mod tests {
             assert!(stat.total_ns > 0, "{name} total_ns should be > 0");
             assert!(stat.max_ns > 0, "{name} max_ns should be > 0");
         }
+    }
+
+    #[test]
+    fn lock_attribution_records_wait_hold_cascade_and_sync_archive() {
+        let profile = std::sync::Arc::new(RotationFlushStallProfile::default());
+        let pitr_barrier = std::sync::Arc::new(Mutex::new(()));
+        let state_lock = std::sync::Arc::new(Mutex::new(()));
+        profile.reset();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let p_holder = std::sync::Arc::clone(&profile);
+        let b_holder = std::sync::Arc::clone(&pitr_barrier);
+        let s_holder = std::sync::Arc::clone(&state_lock);
+        let holder_thread = std::thread::spawn(move || {
+            let (_b_trace, _b_guard) = p_holder.lock_tracked(
+                &b_holder,
+                TrackedLockId::PitrBarrier,
+                LockHolderId::ReconcileSourceSpoolWait,
+                None,
+            );
+            let _rot_scope = p_holder.enter_rotation_scope(42);
+            let (_s_trace, _s_guard) = p_holder.lock_tracked(
+                &s_holder,
+                TrackedLockId::State,
+                LockHolderId::ReconcileDurableObligations,
+                None,
+            );
+            let t0 = Instant::now();
+            std::thread::sleep(Duration::from_millis(5));
+            p_holder.record_sync_archive_under_barrier(t0, t0.elapsed());
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            drop(_s_guard);
+            drop(_s_trace);
+            drop(_b_guard);
+            drop(_b_trace);
+        });
+
+        entered_rx.recv().unwrap();
+        let p_waiter = std::sync::Arc::clone(&profile);
+        let b_waiter = std::sync::Arc::clone(&pitr_barrier);
+        let waiter_thread = std::thread::spawn(move || {
+            let (trace, guard) = p_waiter.lock_tracked(
+                &b_waiter,
+                TrackedLockId::PitrBarrier,
+                LockHolderId::RotateMultiLane,
+                Some(44),
+            );
+            assert!(trace.wait_ns() >= 5_000_000);
+            drop(guard);
+            drop(trace);
+        });
+        std::thread::sleep(Duration::from_millis(15));
+        release_tx.send(()).unwrap();
+
+        holder_thread.join().unwrap();
+        waiter_thread.join().unwrap();
+
+        let snap = profile.snapshot();
+        assert_eq!(snap.pitr_sync_archive_under_barrier.count, 1);
+        assert!(snap.pitr_sync_archive_under_barrier.total_ns > 0);
+
+        let reconcile = snap
+            .lock_holder_stats
+            .iter()
+            .find(|s| s.lock == "pitr_barrier_lock" && s.holder == "reconcile_source_spool_wait")
+            .expect("reconcile holder stat");
+        assert_eq!(reconcile.sync_archive_count, 1);
+        assert!(reconcile.sync_archive_total_ns > 0);
+        assert!(reconcile.hold_total_ns >= 15_000_000);
+
+        let state_stat = snap
+            .lock_holder_stats
+            .iter()
+            .find(|s| s.lock == "state_lock" && s.holder == "reconcile_durable_obligations")
+            .expect("state holder stat");
+        assert_eq!(state_stat.hold_count, 1);
+
+        let waiter_ev = snap
+            .lock_events
+            .iter()
+            .find(|e| e.holder == "rotate_multi_lane")
+            .expect("waiter lock event");
+        assert_eq!(
+            waiter_ev.blocking_holder,
+            Some("reconcile_source_spool_wait")
+        );
+        assert_eq!(
+            waiter_ev.other_lock_holder,
+            Some("reconcile_durable_obligations")
+        );
+        assert_eq!(waiter_ev.rotation_id, Some(44));
+        assert!(waiter_ev.wait_ns >= 5_000_000);
+
+        profile.reset();
+        assert_eq!(profile.snapshot(), RotationFlushStallSnapshot::default());
+    }
+
+    #[test]
+    fn lock_events_evict_smallest_to_preserve_worst_stalls() {
+        let mut events = Vec::new();
+        for i in 0..(MAX_LOCK_EVENTS + 5) {
+            let ns = (i as u64 + 1) * 1_000_000;
+            RotationFlushStallProfile::record_lock_event(
+                &mut events,
+                LockEventSnapshot {
+                    lock: "pitr_barrier_lock",
+                    holder: "rotate_multi_lane",
+                    category: "rotation",
+                    wait_ns: ns,
+                    ..LockEventSnapshot::default()
+                },
+            );
+        }
+        assert_eq!(events.len(), MAX_LOCK_EVENTS);
+        let min_ns = events.iter().map(|e| e.wait_ns).min().unwrap();
+        let max_ns = events.iter().map(|e| e.wait_ns).max().unwrap();
+        assert_eq!(min_ns, 6_000_000);
+        assert_eq!(max_ns, (MAX_LOCK_EVENTS as u64 + 5) * 1_000_000);
     }
 }

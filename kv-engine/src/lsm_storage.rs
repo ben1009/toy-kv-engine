@@ -54,6 +54,56 @@ pub use crate::cache::{BlockCache, CacheAdmission};
 /// A CAS entry: (key, old_value, old_kind, new_value, new_kind).
 pub type CasEntry = (Vec<u8>, Vec<u8>, KvKind, Vec<u8>, KvKind);
 
+#[cfg(feature = "bench")]
+macro_rules! lock_pitr_barrier {
+    ($profile:expr, $mutex:expr, $holder:expr $(, $rot_id:expr)? $(,)?) => {
+        $profile.lock_tracked(
+            &$mutex,
+            crate::rotation_flush_stall::TrackedLockId::PitrBarrier,
+            $holder,
+            {
+                #[allow(unused_mut)]
+                let mut _rot: Option<u64> = None;
+                $(_rot = $rot_id;)?
+                _rot
+            },
+        )
+    };
+}
+#[cfg(not(feature = "bench"))]
+struct NoopLockTrace;
+
+#[cfg(not(feature = "bench"))]
+impl Drop for NoopLockTrace {
+    #[inline]
+    fn drop(&mut self) {}
+}
+
+#[cfg(not(feature = "bench"))]
+macro_rules! lock_pitr_barrier {
+    ($profile:expr, $mutex:expr, $holder:expr $(, $rot_id:expr)? $(,)?) => {
+        (crate::lsm_storage::NoopLockTrace, $mutex.lock())
+    };
+}
+
+#[cfg(feature = "bench")]
+macro_rules! lock_state {
+    ($profile:expr, $mutex:expr, $holder:expr $(,)?) => {
+        $profile.lock_tracked(
+            &$mutex,
+            crate::rotation_flush_stall::TrackedLockId::State,
+            $holder,
+            None,
+        )
+    };
+}
+#[cfg(not(feature = "bench"))]
+macro_rules! lock_state {
+    ($profile:expr, $mutex:expr, $holder:expr $(,)?) => {
+        (crate::lsm_storage::NoopLockTrace, $mutex.lock())
+    };
+}
+
 /// Versioned CAS entry: `(user_key, ts, old_value, old_kind, new_value, new_kind)`.
 pub type VersionedCasEntry = (Vec<u8>, u64, Vec<u8>, KvKind, Vec<u8>, KvKind);
 
@@ -2724,7 +2774,11 @@ async fn run_background_flush_task(
                         .load(Ordering::Acquire)
                 {
                     let _flush_lock = task_inner.flush_lock.lock();
-                    let state_lock = task_inner.state_lock.lock();
+                    let (_state_trace, state_lock) = lock_state!(
+                        task_inner.rotation_flush_stall,
+                        task_inner.state_lock,
+                        crate::rotation_flush_stall::LockHolderId::FlushPostPublishSnapshot
+                    );
                     task_inner.maybe_snapshot_manifest(&state_lock)?;
                     task_inner
                         .flush_post_publish_snapshot_pending
@@ -3496,7 +3550,11 @@ fn run_v8_background_archive_worker(
         let mut requeue = false;
         let mut unrecoverable_error = false;
         {
-            let _barrier = engine.pitr_barrier_lock.lock();
+            let (_barrier_trace, _barrier) = lock_pitr_barrier!(
+                engine.inner.rotation_flush_stall,
+                engine.pitr_barrier_lock,
+                crate::rotation_flush_stall::LockHolderId::BgArchiveCommit
+            );
             let current_obligation = if engine.inner.lifecycle.ensure_open().is_ok() {
                 engine
                     .pitr_manifest_state
@@ -3542,7 +3600,11 @@ fn run_v8_background_archive_worker(
                                     Ok::<_, anyhow::Error>(reclaimed)
                                 })
                                 .transpose()?;
-                            let state_lock = engine.inner.state_lock.lock();
+                            let (_state_trace, state_lock) = lock_state!(
+                                engine.inner.rotation_flush_stall,
+                                engine.inner.state_lock,
+                                crate::rotation_flush_stall::LockHolderId::BgArchiveStatePersist
+                            );
                             let reclaimable =
                                 crate::pitr::manifest::PitrManifestRecord::SegmentReclaimable {
                                     segment_id: item.segment_id,
@@ -3558,6 +3620,7 @@ fn run_v8_background_archive_worker(
                                 reclaimable_state,
                                 state_lock,
                             )?;
+                            drop(_state_trace);
                             *segments = reclaimable_segments;
                         }
                         let reclaim_state = engine.pitr_manifest_state.lock().clone();
@@ -3657,7 +3720,11 @@ fn run_v8_background_archive_worker(
                                             Ok::<_, anyhow::Error>(reclaimed)
                                         })
                                         .transpose()?;
-                                    let state_lock = engine.inner.state_lock.lock();
+                                    let (_state_trace, state_lock) = lock_state!(
+                                        engine.inner.rotation_flush_stall,
+                                        engine.inner.state_lock,
+                                        crate::rotation_flush_stall::LockHolderId::BgArchiveStatePersist
+                                    );
                                     let reclaimable =
                                         crate::pitr::manifest::PitrManifestRecord::SegmentReclaimable {
                                             segment_id: item.segment_id,
@@ -3674,6 +3741,7 @@ fn run_v8_background_archive_worker(
                                         reclaimable_state,
                                         state_lock,
                                     )?;
+                                    drop(_state_trace);
                                     *segments = reclaimable_segments;
                                 }
                                 let reclaim_state = engine.pitr_manifest_state.lock().clone();
@@ -4021,6 +4089,8 @@ pub(crate) struct V8CompatibilityPublicationGuards<'a> {
     inner: &'a LsmStorageInner,
     _operation_guard: MutexGuard<'a, ()>,
     _barrier_guard: MutexGuard<'a, ()>,
+    #[cfg(feature = "bench")]
+    _barrier_trace: crate::rotation_flush_stall::LockHoldGuard<'a>,
 }
 
 impl Drop for KvEngine {
@@ -4040,12 +4110,18 @@ impl KvEngine {
     #[allow(dead_code)]
     pub(crate) fn lock_v8_compatibility_publication(&self) -> V8CompatibilityPublicationGuards<'_> {
         let operation_guard = self.pitr_operation_lock.lock();
-        let barrier_guard = self.pitr_barrier_lock.lock();
+        let (_barrier_trace, barrier_guard) = lock_pitr_barrier!(
+            self.inner.rotation_flush_stall,
+            self.pitr_barrier_lock,
+            crate::rotation_flush_stall::LockHolderId::Other
+        );
 
         V8CompatibilityPublicationGuards {
             inner: self.inner.as_ref(),
             _operation_guard: operation_guard,
             _barrier_guard: barrier_guard,
+            #[cfg(feature = "bench")]
+            _barrier_trace,
         }
     }
 
@@ -4104,9 +4180,14 @@ impl KvEngine {
             // may still need these locks to rotate a full Active WAL, so close
             // releases them and drains admitted writes before fencing MVCC.
             let operation_guard = self.pitr_operation_lock.lock();
-            let barrier = self.pitr_barrier_lock.lock();
+            let (_barrier_trace, barrier) = lock_pitr_barrier!(
+                self.inner.rotation_flush_stall,
+                self.pitr_barrier_lock,
+                crate::rotation_flush_stall::LockHolderId::CloseOrDisablePitr
+            );
             let close_state = self.inner.lifecycle.begin_close();
             drop(barrier);
+            drop(_barrier_trace);
             drop(operation_guard);
             // Stop the background archive worker while `pitr_barrier_lock` is
             // NOT held so any in-flight archive completes without deadlocking.
@@ -4134,7 +4215,11 @@ impl KvEngine {
             // Reacquire the PITR locks before closing MVCC admission so resume
             // and boundary work cannot race the final Active cut.
             let operation_guard = self.pitr_operation_lock.lock();
-            let barrier = self.pitr_barrier_lock.lock();
+            let (_barrier_trace, barrier) = lock_pitr_barrier!(
+                self.inner.rotation_flush_stall,
+                self.pitr_barrier_lock,
+                crate::rotation_flush_stall::LockHolderId::CloseOrDisablePitr
+            );
             let admission_error = self
                 .inner
                 .mvcc
@@ -4217,6 +4302,7 @@ impl KvEngine {
             };
             let barrier_error = admission_error.or(boundary_error);
             drop(barrier);
+            drop(_barrier_trace);
             drop(operation_guard);
 
             Self::close_storage_parts_after_begin(
@@ -4627,9 +4713,15 @@ impl KvEngine {
             // let this epoch accept writes it may never archive.
             sequencer.stop_commit_admission_and_capture()?;
         }
-        let state_lock = self.inner.state_lock.lock();
+        let (_state_trace, state_lock) = lock_state!(
+            self.inner.rotation_flush_stall,
+            self.inner.state_lock,
+            crate::rotation_flush_stall::LockHolderId::ManifestPersistPitrLifecycle
+        );
 
-        self.persist_pitr_lifecycle_locked(records, state, state_lock)
+        let result = self.persist_pitr_lifecycle_locked(records, state, state_lock);
+        drop(_state_trace);
+        result
     }
 
     /// Apply one lifecycle transition to the latest manifest projection.
@@ -4641,7 +4733,11 @@ impl KvEngine {
         &self,
         record: crate::pitr::manifest::PitrManifestRecord,
     ) -> Result<crate::pitr::manifest::PitrState> {
-        let state_lock = self.inner.state_lock.lock();
+        let (_state_trace, state_lock) = lock_state!(
+            self.inner.rotation_flush_stall,
+            self.inner.state_lock,
+            crate::rotation_flush_stall::LockHolderId::ManifestPersistPitrLifecycle
+        );
         let current_state = self.inner.pitr_state.lock().clone();
         let state = Self::replay_pitr_lifecycle_record(current_state, &record)?;
         self.persist_pitr_lifecycle_with_state_guard(
@@ -5913,7 +6009,11 @@ impl KvEngine {
         // publishing a sidecar or changing the source image. The caller keeps
         // admission and lifecycle transitions fenced until the executor takes
         // ownership of this reservation.
-        let state_lock = self.inner.state_lock.lock();
+        let (_state_trace, state_lock) = lock_state!(
+            self.inner.rotation_flush_stall,
+            self.inner.state_lock,
+            crate::rotation_flush_stall::LockHolderId::ResumeOrEnablePitr
+        );
         let active_memtable_guard = self.inner.active_memtable_lock.write();
         ensure!(
             Arc::ptr_eq(&self.inner.state.load().memtable, &active),
@@ -5979,6 +6079,7 @@ impl KvEngine {
         drop(prepared);
         drop(active_memtable_guard);
         drop(state_lock);
+        drop(_state_trace);
 
         // The guard must precede the unknown V8MigrationStarted record, so an
         // older reader rejects before it can mutate the database during open.
@@ -6340,10 +6441,17 @@ impl KvEngine {
                         *open_lock = Some(WalV7OpenLock::acquire(&self.inner.path)?);
                     }
                 }
+                let (_barrier_trace, _barrier_guard) = lock_pitr_barrier!(
+                    self.inner.rotation_flush_stall,
+                    self.pitr_barrier_lock,
+                    crate::rotation_flush_stall::LockHolderId::ResumeOrEnablePitr
+                );
                 let guards = V8CompatibilityPublicationGuards {
                     inner: self.inner.as_ref(),
                     _operation_guard,
-                    _barrier_guard: self.pitr_barrier_lock.lock(),
+                    _barrier_guard,
+                    #[cfg(feature = "bench")]
+                    _barrier_trace,
                 };
                 self.complete_multi_lane_v8_enable(
                     state,
@@ -6365,7 +6473,11 @@ impl KvEngine {
                         .archive_epoch_id
                         .ok_or_else(|| anyhow!("PITR archive epoch identity is missing"))?,
                 );
-                let state_lock = self.inner.state_lock.lock();
+                let (_state_trace, state_lock) = lock_state!(
+                    self.inner.rotation_flush_stall,
+                    self.inner.state_lock,
+                    crate::rotation_flush_stall::LockHolderId::ResumeOrEnablePitr
+                );
                 self.inner.install_pitr_v5_successor(
                     crate::pitr::WalV5Header {
                         wal_format_version: crate::pitr::WAL_V5_VERSION,
@@ -6377,6 +6489,7 @@ impl KvEngine {
                     &state_lock,
                 )?;
                 drop(state_lock);
+                drop(_state_trace);
             }
             ensure!(
                 self.inner.state.load().memtable.uses_wal_v5(),
@@ -6413,7 +6526,11 @@ impl KvEngine {
         // or `SegmentReclaimed` - and the replay then rejects it on the next open,
         // leaving a database nothing can open again. Every other reconcile caller
         // reads under the barrier; this one has to as well.
-        let barrier = self.pitr_barrier_lock.lock();
+        let (_barrier_trace, barrier) = lock_pitr_barrier!(
+            self.inner.rotation_flush_stall,
+            self.pitr_barrier_lock,
+            crate::rotation_flush_stall::LockHolderId::ResumeOrEnablePitr
+        );
         let archive_guard = self.pitr_archive_lock.lock();
         self.inner.lifecycle.ensure_open()?;
         state = self.pitr_manifest_state.lock().clone();
@@ -6563,9 +6680,14 @@ impl KvEngine {
             if !has_base {
                 drop(archive_guard);
                 drop(barrier);
+                drop(_barrier_trace);
                 self.publish_pitr_base(&repository_path, false)
                     .context("publish multi-lane PITR base during resume")?;
-                let _barrier = self.pitr_barrier_lock.lock();
+                let (_barrier_trace, _barrier) = lock_pitr_barrier!(
+                    self.inner.rotation_flush_stall,
+                    self.pitr_barrier_lock,
+                    crate::rotation_flush_stall::LockHolderId::ResumeOrEnablePitr
+                );
                 let current_state = self.pitr_manifest_state.lock().clone();
                 if current_state.mode == crate::pitr::manifest::PitrMode::Enabled
                     && !self.pitr_publication_unknown.load(Ordering::Acquire)
@@ -6651,6 +6773,8 @@ impl KvEngine {
             inner: self.inner.as_ref(),
             _operation_guard,
             _barrier_guard: barrier,
+            #[cfg(feature = "bench")]
+            _barrier_trace,
         };
         if self.start_eligible_v8_migration(&guards)? {
             state = self.pitr_manifest_state.lock().clone();
@@ -6679,11 +6803,15 @@ impl KvEngine {
         let V8CompatibilityPublicationGuards {
             _operation_guard,
             _barrier_guard: barrier,
+            #[cfg(feature = "bench")]
+            _barrier_trace,
             ..
         } = guards;
         self.report_deferred_v7_migration_on_resume(&state, &mut report_sink);
         drop(archive_guard);
         drop(barrier);
+        #[cfg(feature = "bench")]
+        drop(_barrier_trace);
         if state.mode == crate::pitr::manifest::PitrMode::PublicationUncertain {
             return Ok(crate::pitr::api::PitrResumeOutcome::ReconciliationRequired(
                 crate::pitr::api::PitrArchiveError {
@@ -6711,7 +6839,11 @@ impl KvEngine {
             // on purpose and recording that in `pitr_publication_unknown` - the
             // flag `enable_pitr` refuses to proceed on. Reopening admission there
             // would let the epoch accept writes it can no longer archive.
-            let _barrier = self.pitr_barrier_lock.lock();
+            let (_barrier_trace, _barrier) = lock_pitr_barrier!(
+                self.inner.rotation_flush_stall,
+                self.pitr_barrier_lock,
+                crate::rotation_flush_stall::LockHolderId::ResumeOrEnablePitr
+            );
             let current_state = self.pitr_manifest_state.lock().clone();
             let reopening_permitted = current_state.mode
                 == crate::pitr::manifest::PitrMode::Enabled
@@ -6764,7 +6896,11 @@ impl KvEngine {
         // outcome is unknown keeps the mode Enabled while it deliberately stops
         // admitting writes, and reporting `Resumed` would hide that.
         let (current_mode, publication_unknown, v8_admission_closed) = {
-            let _barrier = self.pitr_barrier_lock.lock();
+            let (_barrier_trace, _barrier) = lock_pitr_barrier!(
+                self.inner.rotation_flush_stall,
+                self.pitr_barrier_lock,
+                crate::rotation_flush_stall::LockHolderId::ResumeOrEnablePitr
+            );
             (
                 self.pitr_manifest_state.lock().mode,
                 self.pitr_publication_unknown.load(Ordering::Acquire),
@@ -7110,7 +7246,7 @@ impl KvEngine {
             })
         {
             sequencer.stop_commit_admission_and_capture()?;
-            self.seal_rotate_v8_active_wal(source_segment_id, obligation.successor_segment_id)?;
+            self.seal_rotate_v8_active_wal(source_segment_id, obligation.successor_segment_id, 0)?;
             state = self.pitr_manifest_state.lock().clone();
         }
 
@@ -7241,7 +7377,11 @@ impl KvEngine {
             // manifest guard. Retain the successor owner before this helper
             // lets a later flush retire the source memtable.
             let mut segments = self.pitr_segments.lock();
-            let state_lock = self.inner.state_lock.lock();
+            let (_state_trace, state_lock) = lock_state!(
+                self.inner.rotation_flush_stall,
+                self.inner.state_lock,
+                crate::rotation_flush_stall::LockHolderId::ResumeOrEnablePitr
+            );
             let successor_owner = match boundary.wal_format {
                 PitrWalFormat::V7 => {
                     let header = crate::wal::v7::codec::WalV7Header {
@@ -7296,6 +7436,7 @@ impl KvEngine {
                 Ordering::Release,
             );
             drop(state_lock);
+            drop(_state_trace);
             state = self.pitr_manifest_state.lock().clone();
         }
 
@@ -7350,7 +7491,11 @@ impl KvEngine {
                 .retained_resources()
                 .ok_or_else(|| anyhow!("sealed v8 source has no retained resource ledger"))?;
             let mut segments = self.pitr_segments.lock();
-            let state_lock = self.inner.state_lock.lock();
+            let (_state_trace, state_lock) = lock_state!(
+                self.inner.rotation_flush_stall,
+                self.inner.state_lock,
+                crate::rotation_flush_stall::LockHolderId::ResumeOrEnablePitr
+            );
             let successor_owner = self.inner.install_pitr_v8_successor(
                 header,
                 &state_lock,
@@ -7369,6 +7514,7 @@ impl KvEngine {
                 Ordering::Release,
             );
             drop(state_lock);
+            drop(_state_trace);
             state = self.pitr_manifest_state.lock().clone();
         }
 
@@ -7568,7 +7714,11 @@ impl KvEngine {
 
         // Lock order is segment manager, engine manifest, then Active memtable.
         let mut segments = self.pitr_segments.lock();
-        let state_lock = self.inner.state_lock.lock();
+        let (_state_trace, state_lock) = lock_state!(
+            self.inner.rotation_flush_stall,
+            self.inner.state_lock,
+            crate::rotation_flush_stall::LockHolderId::ResumeOrEnablePitr
+        );
         self.inner
             .manifest
             .as_ref()
@@ -7950,7 +8100,18 @@ impl KvEngine {
                 if !committed.contains(&segment_id) && !stop_multi_lane_archiving {
                     let (metadata, wal_path, seal_path) =
                         self.load_pitr_source_segment(&state, segment_id)?;
-                    match self.archive_pitr_segment_from_paths(metadata, wal_path, seal_path)? {
+                    #[cfg(feature = "bench")]
+                    let _sync_archive_t0 = std::time::Instant::now();
+                    let archive_outcome =
+                        self.archive_pitr_segment_from_paths(metadata, wal_path, seal_path)?;
+                    #[cfg(feature = "bench")]
+                    self.inner
+                        .rotation_flush_stall
+                        .record_sync_archive_under_barrier(
+                            _sync_archive_t0,
+                            _sync_archive_t0.elapsed(),
+                        );
+                    match archive_outcome {
                         crate::pitr::archiver::ArchiveTransactionOutcome::Committed { .. }
                         | crate::pitr::archiver::ArchiveTransactionOutcome::AlreadyCommitted {
                             ..
@@ -8030,7 +8191,11 @@ impl KvEngine {
         let has_pending_reconciliation = segments
             .as_ref()
             .is_some_and(|segments| segments.has_pending_obligation_reconciliation());
-        let state_lock = self.inner.state_lock.lock();
+        let (_state_trace, state_lock) = lock_state!(
+            self.inner.rotation_flush_stall,
+            self.inner.state_lock,
+            crate::rotation_flush_stall::LockHolderId::ReconcileDurableObligations
+        );
         // A flush or compaction can fail its manifest sync during archival I/O.
         // Recheck under the shared mutation lock, then keep that guard through
         // source deletion and SegmentReclaimed publication. Otherwise poison
@@ -8156,6 +8321,7 @@ impl KvEngine {
             if let Err(error) =
                 self.persist_pitr_lifecycle_locked(&records, state.clone(), state_lock)
             {
+                drop(_state_trace);
                 if matches!(
                     error.downcast_ref::<PitrManifestPublicationError>(),
                     Some(PitrManifestPublicationError::PublishedButNotDurable(_))
@@ -8165,6 +8331,7 @@ impl KvEngine {
                 }
                 return Err(error);
             }
+            drop(_state_trace);
             if let Some((mut reconciled, releases)) = reconciled_segments {
                 let application = reconciled.apply_v7_obligation_reconciliation(releases);
                 *segments = Some(reconciled);
@@ -8773,7 +8940,11 @@ impl KvEngine {
         resume_admission_on_success: bool,
         cancellation: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<crate::pitr::api::RecoveryPointOutcome> {
-        let _barrier = self.pitr_barrier_lock.lock();
+        let (_barrier_trace, _barrier) = lock_pitr_barrier!(
+            self.inner.rotation_flush_stall,
+            self.pitr_barrier_lock,
+            crate::rotation_flush_stall::LockHolderId::CreateRecoveryPoint
+        );
         let _archive_guard = self.pitr_archive_lock.lock();
 
         self.create_recovery_point_locked_cancellable(
@@ -8813,7 +8984,11 @@ impl KvEngine {
         capture: impl FnOnce(Option<crate::pitr::manifest::PitrWalFormat>) -> Result<T>,
     ) -> Result<T> {
         let _operation_guard = self.pitr_operation_lock.lock();
-        let _barrier = self.pitr_barrier_lock.lock();
+        let (_barrier_trace, _barrier) = lock_pitr_barrier!(
+            self.inner.rotation_flush_stall,
+            self.pitr_barrier_lock,
+            crate::rotation_flush_stall::LockHolderId::CheckpointBoundary
+        );
         let _archive_guard = self.pitr_archive_lock.lock();
         self.inner.lifecycle.ensure_open()?;
         let active = self.inner.state.load().memtable.clone();
@@ -8946,7 +9121,11 @@ impl KvEngine {
             segments.is_some(),
             "v7 recovery-point rotation requires a PITR segment manager"
         );
-        let state_lock = self.inner.state_lock.lock();
+        let (_state_trace, state_lock) = lock_state!(
+            self.inner.rotation_flush_stall,
+            self.inner.state_lock,
+            crate::rotation_flush_stall::LockHolderId::SealRotateV7Single
+        );
         let state = self.pitr_manifest_state.lock().clone();
         let existing_sealing = state
             .obligations
@@ -9306,6 +9485,7 @@ impl KvEngine {
             Ordering::Release,
         );
         drop(state_lock);
+        drop(_state_trace);
         drop(segments);
 
         Ok(PreparedPitrRecoveryPoint {
@@ -9326,7 +9506,10 @@ impl KvEngine {
         &self,
         active_segment_id: u64,
         successor_segment_id: u64,
+        barrier_wait_ns: u64,
     ) -> Result<PreparedPitrRecoveryPoint> {
+        #[cfg(not(feature = "bench"))]
+        let _ = barrier_wait_ns;
         use crate::pitr::manifest::{
             ObligationState, PersistedChainAnchor, PitrManifestRecord, PitrWalFormat,
         };
@@ -9388,13 +9571,22 @@ impl KvEngine {
             "v8 sealing requires an initialized PITR segment manager"
         );
         #[cfg(feature = "bench")]
+        let _rot_scope = self
+            .inner
+            .rotation_flush_stall
+            .enter_rotation_scope(active_segment_id);
+        #[cfg(feature = "bench")]
         let _wait_state_t0 = std::time::Instant::now();
         #[cfg(feature = "bench")]
         let _wait_state_guard = self
             .inner
             .rotation_flush_stall
             .start_phase(crate::rotation_flush_stall::StallPhaseId::V8SealWaitStateLock);
-        let state_lock = self.inner.state_lock.lock();
+        let (_state_trace, state_lock) = lock_state!(
+            self.inner.rotation_flush_stall,
+            self.inner.state_lock,
+            crate::rotation_flush_stall::LockHolderId::SealRotateV8Single
+        );
         #[cfg(feature = "bench")]
         let _wait_state_elapsed = _wait_state_t0.elapsed();
         #[cfg(feature = "bench")]
@@ -9771,6 +9963,7 @@ impl KvEngine {
                 archive_async_enqueued: false,
                 archive_queue_depth_at_enqueue: 0,
                 archive_backpressure_wait_ns: 0,
+                pitr_barrier_lock_wait_ns: barrier_wait_ns,
             },
             _seal_total_start,
         );
@@ -9785,6 +9978,7 @@ impl KvEngine {
             Ordering::Release,
         );
         drop(state_lock);
+        drop(_state_trace);
         drop(segments);
 
         Ok(PreparedPitrRecoveryPoint {
@@ -9941,7 +10135,11 @@ impl KvEngine {
                     Ok::<_, anyhow::Error>(reclaimed)
                 })
                 .transpose()?;
-            let state_lock = self.inner.state_lock.lock();
+            let (_state_trace, state_lock) = lock_state!(
+                self.inner.rotation_flush_stall,
+                self.inner.state_lock,
+                crate::rotation_flush_stall::LockHolderId::CreateRecoveryPoint
+            );
             let reclaimable = crate::pitr::manifest::PitrManifestRecord::SegmentReclaimable {
                 segment_id: active_segment_id,
             };
@@ -9952,6 +10150,7 @@ impl KvEngine {
                 reclaimable.clone(),
             ])?;
             self.persist_pitr_lifecycle_locked(&[reclaimable], reclaimable_state, state_lock)?;
+            drop(_state_trace);
             #[cfg(feature = "chaos-testing")]
             crate::chaos::failpoint::fail_point!(
                 "pitr.after_reclaimable_manifest_before_bookkeeping"
@@ -10060,6 +10259,7 @@ impl KvEngine {
                     true,
                     resume_admission_on_success,
                     &mut admitted_reopened,
+                    0,
                 )?
                 else {
                     anyhow::bail!("multi-lane PITR recovery point rotation did not run");
@@ -10090,9 +10290,13 @@ impl KvEngine {
                     #[cfg(feature = "bench")]
                     {
                         drop(_archive_guard);
+                        let _archive_elapsed = _archive_t0.elapsed();
                         self.inner
                             .rotation_flush_stall
                             .record_rotation_archive(item.segment_id, _archive_t0);
+                        self.inner
+                            .rotation_flush_stall
+                            .record_sync_archive_under_barrier(_archive_t0, _archive_elapsed);
                     }
                     match archive {
                         crate::pitr::archiver::ArchiveTransactionOutcome::Committed { .. }
@@ -10178,7 +10382,7 @@ impl KvEngine {
             }
             if self.inner.state.load().memtable.uses_v8_wal() {
                 let prepared =
-                    self.seal_rotate_v8_active_wal(active_segment_id, successor_segment_id)?;
+                    self.seal_rotate_v8_active_wal(active_segment_id, successor_segment_id, 0)?;
                 state = self.pitr_manifest_state.lock().clone();
                 return self.archive_recovery_point_boundary(
                     &state,
@@ -10284,7 +10488,11 @@ impl KvEngine {
                 }],
                 sealing_state.clone(),
             )?;
-            let state_lock = self.inner.state_lock.lock();
+            let (_state_trace, state_lock) = lock_state!(
+                self.inner.rotation_flush_stall,
+                self.inner.state_lock,
+                crate::rotation_flush_stall::LockHolderId::CreateRecoveryPoint
+            );
             self.inner.install_pitr_v5_successor(
                 crate::pitr::WalV5Header {
                     wal_format_version: crate::pitr::WAL_V5_VERSION,
@@ -10302,6 +10510,7 @@ impl KvEngine {
                 Ordering::Release,
             );
             drop(state_lock);
+            drop(_state_trace);
             let last_recorded_at =
                 seal.entries
                     .last()
@@ -10477,7 +10686,11 @@ impl KvEngine {
                         Ok::<_, anyhow::Error>(reclaimed)
                     })
                     .transpose()?;
-                let state_lock = self.inner.state_lock.lock();
+                let (_state_trace, state_lock) = lock_state!(
+                    self.inner.rotation_flush_stall,
+                    self.inner.state_lock,
+                    crate::rotation_flush_stall::LockHolderId::CreateRecoveryPoint
+                );
                 let reclaimable = crate::pitr::manifest::PitrManifestRecord::SegmentReclaimable {
                     segment_id: active_segment_id,
                 };
@@ -10488,6 +10701,7 @@ impl KvEngine {
                     reclaimable.clone(),
                 ])?;
                 self.persist_pitr_lifecycle_locked(&[reclaimable], reclaimable_state, state_lock)?;
+                drop(_state_trace);
                 #[cfg(feature = "chaos-testing")]
                 crate::chaos::failpoint::fail_point!(
                     "pitr.after_reclaimable_manifest_before_bookkeeping"
@@ -10522,7 +10736,11 @@ impl KvEngine {
 
     #[cfg(target_os = "linux")]
     pub(crate) fn reconcile_pitr_obligations_for_source_spool_wait(&self) -> Result<()> {
-        let _barrier = self.pitr_barrier_lock.lock();
+        let (_barrier_trace, _barrier) = lock_pitr_barrier!(
+            self.inner.rotation_flush_stall,
+            self.pitr_barrier_lock,
+            crate::rotation_flush_stall::LockHolderId::ReconcileSourceSpoolWait
+        );
         let _archive_guard = self.pitr_archive_lock.lock();
         let mut state = self.pitr_manifest_state.lock().clone();
         if !matches!(
@@ -10624,13 +10842,18 @@ impl KvEngine {
         // reclaim already-Reclaimable sources BEFORE checking whether a new
         // rotation is needed (including when the active WAL is empty).
         let rotation_target: Option<Arc<MemTable>> = {
-            let _barrier = self.pitr_barrier_lock.lock();
+            let (_barrier_trace, _barrier) = lock_pitr_barrier!(
+                self.inner.rotation_flush_stall,
+                self.pitr_barrier_lock,
+                crate::rotation_flush_stall::LockHolderId::MaintenanceBackground
+            );
             self.inner.lifecycle.ensure_open()?;
             let state = self.pitr_manifest_state.lock().clone();
             if state.mode == crate::pitr::manifest::PitrMode::PublicationUncertain
                 || self.pitr_v8_pending_resume.lock().is_some()
             {
                 drop(_barrier);
+                drop(_barrier_trace);
                 return self.run_pitr_maintenance_inner(requested_segment_id, rotate_if_nonempty);
             }
             if state.mode != crate::pitr::manifest::PitrMode::Enabled
@@ -10662,6 +10885,7 @@ impl KvEngine {
                 });
             if has_unqueued_archive_obligation {
                 drop(_barrier);
+                drop(_barrier_trace);
                 return self.run_pitr_maintenance_inner(requested_segment_id, rotate_if_nonempty);
             }
             if state.obligations.values().any(|obligation| {
@@ -10773,7 +10997,16 @@ impl KvEngine {
             .inner
             .rotation_flush_stall
             .start_phase(crate::rotation_flush_stall::StallPhaseId::PitrBarrierLockWait);
-        let _barrier = self.pitr_barrier_lock.lock();
+        let (_barrier_trace, _barrier) = lock_pitr_barrier!(
+            self.inner.rotation_flush_stall,
+            self.pitr_barrier_lock,
+            crate::rotation_flush_stall::LockHolderId::RotateMultiLane,
+            expected_memtable.and_then(|exp| LsmStorageInner::pitr_segment_of(exp))
+        );
+        #[cfg(feature = "bench")]
+        let _barrier_wait_ns = _barrier_trace.wait_ns();
+        #[cfg(not(feature = "bench"))]
+        let _barrier_wait_ns = 0_u64;
         #[cfg(feature = "bench")]
         drop(_barrier_wait_guard);
         if !allow_lifecycle_closing {
@@ -10816,6 +11049,7 @@ impl KvEngine {
             false,
             true,
             &mut admitted_reopened,
+            _barrier_wait_ns,
         )?
         else {
             return Ok(false);
@@ -10854,6 +11088,7 @@ impl KvEngine {
             }
         }
         drop(_barrier);
+        drop(_barrier_trace);
         drop(prepared.deferred_drops);
         self.inner.notify_background_flush_worker();
         Ok(true)
@@ -10867,7 +11102,10 @@ impl KvEngine {
         already_stopped_admission: bool,
         resume_admission_on_success: bool,
         admission_reopened: &mut bool,
+        barrier_wait_ns: u64,
     ) -> Result<Option<PreparedMultiLaneRecoveryPoint>> {
+        #[cfg(not(feature = "bench"))]
+        let _ = barrier_wait_ns;
         use crate::pitr::manifest::{
             ActiveBoundary, MultiLaneSealStartEntry, MultiLaneSegmentSealedEntry, ObligationState,
             PersistedChainAnchor, PersistedCommitAnchor, PersistedRecordedAt, PitrManifestRecord,
@@ -11079,13 +11317,22 @@ impl KvEngine {
             }
 
             #[cfg(feature = "bench")]
+            let _rot_scope = self
+                .inner
+                .rotation_flush_stall
+                .enter_rotation_scope(lane0_segment_id);
+            #[cfg(feature = "bench")]
             let _wait_state_t0 = std::time::Instant::now();
             #[cfg(feature = "bench")]
             let _wait_state_guard = self
                 .inner
                 .rotation_flush_stall
                 .start_phase(crate::rotation_flush_stall::StallPhaseId::V8SealWaitStateLock);
-            let state_lock = self.inner.state_lock.lock();
+            let (_state_trace, state_lock) = lock_state!(
+                self.inner.rotation_flush_stall,
+                self.inner.state_lock,
+                crate::rotation_flush_stall::LockHolderId::SealRotateMultiLane
+            );
             #[cfg(feature = "bench")]
             let _wait_state_elapsed = _wait_state_t0.elapsed();
             #[cfg(feature = "bench")]
@@ -12158,6 +12405,7 @@ impl KvEngine {
                         archive_async_enqueued: false,
                         archive_queue_depth_at_enqueue: 0,
                         archive_backpressure_wait_ns: 0,
+                        pitr_barrier_lock_wait_ns: barrier_wait_ns,
                     },
                     _seal_total_start,
                 );
@@ -12170,6 +12418,7 @@ impl KvEngine {
             }
             drop(active_memtable_guard);
             drop(state_lock);
+            drop(_state_trace);
 
             Ok(PreparedMultiLaneRecoveryPoint {
                 items: archive_items,
@@ -12237,7 +12486,11 @@ impl KvEngine {
         );
         sequencer.stop_commit_admission_and_capture()?;
 
-        let state_lock = self.inner.state_lock.lock();
+        let (_state_trace, state_lock) = lock_state!(
+            self.inner.rotation_flush_stall,
+            self.inner.state_lock,
+            crate::rotation_flush_stall::LockHolderId::ResumeOrEnablePitr
+        );
         let active_memtable_guard = self.inner.active_memtable_lock.write();
         let state = self.pitr_manifest_state.lock().clone();
         ensure!(
@@ -12565,6 +12818,7 @@ impl KvEngine {
         )?;
         drop(active_memtable_guard);
         drop(state_lock);
+        drop(_state_trace);
         drop(deferred_drops);
 
         Ok(sealed_state)
@@ -12592,7 +12846,11 @@ impl KvEngine {
         );
         sequencer.stop_commit_admission_and_capture()?;
 
-        let state_lock = self.inner.state_lock.lock();
+        let (_state_trace, state_lock) = lock_state!(
+            self.inner.rotation_flush_stall,
+            self.inner.state_lock,
+            crate::rotation_flush_stall::LockHolderId::ResumeOrEnablePitr
+        );
         let active_memtable_guard = self.inner.active_memtable_lock.write();
         let state = self.pitr_manifest_state.lock().clone();
         ensure!(
@@ -12808,6 +13066,7 @@ impl KvEngine {
         *self.inner.pitr_active_started_at.lock() = None;
         drop(active_memtable_guard);
         drop(state_lock);
+        drop(_state_trace);
         self.inner.notify_background_flush_worker();
 
         Ok(())
@@ -12866,7 +13125,17 @@ impl KvEngine {
             .inner
             .rotation_flush_stall
             .start_phase(crate::rotation_flush_stall::StallPhaseId::PitrBarrierLockWait);
-        let _barrier = self.pitr_barrier_lock.lock();
+        let (_barrier_trace, _barrier) = lock_pitr_barrier!(
+            self.inner.rotation_flush_stall,
+            self.pitr_barrier_lock,
+            crate::rotation_flush_stall::LockHolderId::RotateSingleLaneAsync,
+            requested_segment_id
+                .or_else(|| expected_memtable.and_then(|exp| LsmStorageInner::pitr_segment_of(exp)))
+        );
+        #[cfg(feature = "bench")]
+        let _barrier_wait_ns = _barrier_trace.wait_ns();
+        #[cfg(not(feature = "bench"))]
+        let _barrier_wait_ns = 0_u64;
         #[cfg(feature = "bench")]
         drop(_barrier_wait_guard);
 
@@ -12877,6 +13146,7 @@ impl KvEngine {
         {
             if let Some(seg_id) = requested_segment_id {
                 drop(_barrier);
+                drop(_barrier_trace);
                 drop(permit);
                 self.run_pitr_maintenance_inner(seg_id, rotate_if_nonempty)?;
                 return Ok(true);
@@ -12914,6 +13184,7 @@ impl KvEngine {
             });
         if has_unqueued_archive_obligation {
             drop(_barrier);
+            drop(_barrier_trace);
             drop(permit);
             if let Some(seg_id) = requested_segment_id.or(state.active_segment_id) {
                 self.run_pitr_maintenance_inner(seg_id, rotate_if_nonempty)?;
@@ -12989,8 +13260,11 @@ impl KvEngine {
         let successor_segment_id = state.next_segment_id;
 
         let prepared = match (|| -> Result<PreparedPitrRecoveryPoint> {
-            let prepared =
-                self.seal_rotate_v8_active_wal(active_segment_id, successor_segment_id)?;
+            let prepared = self.seal_rotate_v8_active_wal(
+                active_segment_id,
+                successor_segment_id,
+                _barrier_wait_ns,
+            )?;
 
             // Record the sealed segment in `pitr_segments` so unarchived-byte
             // accounting stays accurate before the background archive runs.
@@ -13090,7 +13364,12 @@ impl KvEngine {
             .inner
             .rotation_flush_stall
             .start_phase(crate::rotation_flush_stall::StallPhaseId::PitrBarrierLockWait);
-        let _barrier = self.pitr_barrier_lock.lock();
+        let (_barrier_trace, _barrier) = lock_pitr_barrier!(
+            self.inner.rotation_flush_stall,
+            self.pitr_barrier_lock,
+            crate::rotation_flush_stall::LockHolderId::MaintenanceInner,
+            Some(requested_segment_id)
+        );
         let _archive_guard = self.pitr_archive_lock.lock();
         #[cfg(feature = "bench")]
         drop(_barrier_wait_guard);
@@ -13330,7 +13609,11 @@ impl KvEngine {
             // already archived before the flush can reclaim its WAL and seal.
             #[cfg(feature = "chaos-testing")]
             crate::chaos::failpoint::fail_point!("pitr.v7_forced_freeze_before_barrier");
-            let _barrier = self.pitr_barrier_lock.lock();
+            let (_barrier_trace, _barrier) = lock_pitr_barrier!(
+                self.inner.rotation_flush_stall,
+                self.pitr_barrier_lock,
+                crate::rotation_flush_stall::LockHolderId::ForceFlush
+            );
             let _archive_guard = self.pitr_archive_lock.lock();
             if !allow_lifecycle_closing {
                 self.inner.lifecycle.ensure_open()?;
@@ -13479,12 +13762,17 @@ impl KvEngine {
     #[cfg(target_os = "linux")]
     pub fn close_pitr(&self) -> Result<crate::pitr::api::PitrCloseOutcome> {
         let operation_guard = self.pitr_operation_lock.lock();
-        let barrier = self.pitr_barrier_lock.lock();
+        let (_barrier_trace, barrier) = lock_pitr_barrier!(
+            self.inner.rotation_flush_stall,
+            self.pitr_barrier_lock,
+            crate::rotation_flush_stall::LockHolderId::CloseOrDisablePitr
+        );
         let archive_guard = self.pitr_archive_lock.lock();
         if self.inner.lifecycle.ensure_open().is_err() {
             let final_point = *self.pitr_close_point.lock();
             drop(archive_guard);
             drop(barrier);
+            drop(_barrier_trace);
             drop(operation_guard);
             self.close_storage()?;
             let point = final_point.ok_or_else(|| {
@@ -13529,6 +13817,7 @@ impl KvEngine {
         let close_state = self.inner.lifecycle.begin_close();
         drop(archive_guard);
         drop(barrier);
+        drop(_barrier_trace);
         drop(operation_guard);
         self.pitr_archive_worker.stop_and_join();
         Self::close_storage_parts_after_begin(
@@ -13563,7 +13852,11 @@ impl KvEngine {
     /// transition to an ordinary WAL is not implemented.
     #[cfg(target_os = "linux")]
     pub fn disable_pitr(&self) -> Result<crate::pitr::api::DisablePitrOutcome> {
-        let _barrier = self.pitr_barrier_lock.lock();
+        let (_barrier_trace, _barrier) = lock_pitr_barrier!(
+            self.inner.rotation_flush_stall,
+            self.pitr_barrier_lock,
+            crate::rotation_flush_stall::LockHolderId::CloseOrDisablePitr
+        );
         let _archive_guard = self.pitr_archive_lock.lock();
         ensure!(
             !self.inner.state.load().memtable.uses_v7_wal(),
@@ -13699,7 +13992,11 @@ impl KvEngine {
     /// transition to an ordinary WAL is not implemented.
     #[cfg(target_os = "linux")]
     pub fn disable_pitr_allow_gap(&self) -> Result<crate::pitr::api::DisablePitrOutcome> {
-        let _barrier = self.pitr_barrier_lock.lock();
+        let (_barrier_trace, _barrier) = lock_pitr_barrier!(
+            self.inner.rotation_flush_stall,
+            self.pitr_barrier_lock,
+            crate::rotation_flush_stall::LockHolderId::CloseOrDisablePitr
+        );
         let _archive_guard = self.pitr_archive_lock.lock();
         ensure!(
             !self.inner.state.load().memtable.uses_v7_wal(),
@@ -13883,7 +14180,11 @@ impl KvEngine {
         repository: &std::path::Path,
         use_hard_links: bool,
     ) -> Result<crate::backup::BackupInfo> {
-        let _barrier = self.pitr_barrier_lock.lock();
+        let (_barrier_trace, _barrier) = lock_pitr_barrier!(
+            self.inner.rotation_flush_stall,
+            self.pitr_barrier_lock,
+            crate::rotation_flush_stall::LockHolderId::CheckpointBoundary
+        );
         let _archive_guard = self.pitr_archive_lock.lock();
 
         self.publish_pitr_base_locked(repository, use_hard_links)
@@ -14160,9 +14461,14 @@ impl KvEngine {
                 archive_epoch_id: crate::pitr::ArchiveEpochId(archive_epoch_id),
             },
         };
-        let state_lock = self.inner.state_lock.lock();
+        let (_state_trace, state_lock) = lock_state!(
+            self.inner.rotation_flush_stall,
+            self.inner.state_lock,
+            crate::rotation_flush_stall::LockHolderId::ResumeOrEnablePitr
+        );
         self.inner.install_pitr_v5_successor(header, &state_lock)?;
         drop(state_lock);
+        drop(_state_trace);
         coordinator.complete_enable(0)?;
         let completion = coordinator.records().last().cloned().unwrap();
         if let Err(error) = self.persist_pitr_lifecycle(&[completion], coordinator.state().clone())
@@ -14186,10 +14492,17 @@ impl KvEngine {
         *self.pitr_repository_path.lock() = Some(options.repository.clone());
         self.publish_pitr_base(&options.repository, false)?;
         if self.inner.options.pitr_writer_format == crate::pitr::api::PitrWriterFormat::V8 {
+            let (_barrier_trace, _barrier_guard) = lock_pitr_barrier!(
+                self.inner.rotation_flush_stall,
+                self.pitr_barrier_lock,
+                crate::rotation_flush_stall::LockHolderId::ResumeOrEnablePitr
+            );
             let guards = V8CompatibilityPublicationGuards {
                 inner: self.inner.as_ref(),
                 _operation_guard,
-                _barrier_guard: self.pitr_barrier_lock.lock(),
+                _barrier_guard,
+                #[cfg(feature = "bench")]
+                _barrier_trace,
             };
             let state = self.pitr_manifest_state.lock().clone();
             if let Some((state, reservation)) = self.start_eligible_legacy_v7_migration(&state)? {
@@ -14326,10 +14639,17 @@ impl KvEngine {
             crate::pitr::manifest::PitrManifestRecord::Snapshot(Box::new(current_state)),
             intent.clone(),
         ])?;
+        let (_barrier_trace, _barrier_guard) = lock_pitr_barrier!(
+            self.inner.rotation_flush_stall,
+            self.pitr_barrier_lock,
+            crate::rotation_flush_stall::LockHolderId::ResumeOrEnablePitr
+        );
         let guards = V8CompatibilityPublicationGuards {
             inner: self.inner.as_ref(),
             _operation_guard: operation_guard,
-            _barrier_guard: self.pitr_barrier_lock.lock(),
+            _barrier_guard,
+            #[cfg(feature = "bench")]
+            _barrier_trace,
         };
         {
             let mut open_lock = self.inner.wal_v7_open_lock.lock();
@@ -14514,7 +14834,11 @@ impl KvEngine {
             ManifestRecord::Pitr(completion),
         ];
 
-        let state_lock = self.inner.state_lock.lock();
+        let (_state_trace, state_lock) = lock_state!(
+            self.inner.rotation_flush_stall,
+            self.inner.state_lock,
+            crate::rotation_flush_stall::LockHolderId::ResumeOrEnablePitr
+        );
         let active_guard = self.inner.active_memtable_lock.write();
         self.inner.sync_dir()?;
         let manifest = self
@@ -14555,6 +14879,7 @@ impl KvEngine {
         *self.inner.pitr_state.lock() = next_state.clone();
         *self.pitr_manifest_state.lock() = next_state;
         drop(state_lock);
+        drop(_state_trace);
         let mut runtime = self.pitr_runtime.lock();
         if runtime.is_none() {
             *runtime = Some(Arc::new(crate::pitr::api::PitrRuntimeController::new(
@@ -14616,7 +14941,11 @@ impl KvEngine {
     ) -> Result<Option<crate::backup::BackupInfo>> {
         check_pitr_cancellation(cancellation)?;
         let _operation_guard = self.pitr_operation_lock.lock();
-        let _barrier = self.pitr_barrier_lock.lock();
+        let (_barrier_trace, _barrier) = lock_pitr_barrier!(
+            self.inner.rotation_flush_stall,
+            self.pitr_barrier_lock,
+            crate::rotation_flush_stall::LockHolderId::CheckpointBoundary
+        );
         let _archive_guard = self.pitr_archive_lock.lock();
         if self.pitr_manifest_state.lock().mode != crate::pitr::manifest::PitrMode::Enabled {
             return Ok(None);
@@ -14871,7 +15200,11 @@ impl KvEngine {
             if lifecycle_guard.is_none() {
                 lifecycle_guard = Some(inner.lifecycle.admit_write()?);
             }
-            let _pitr_barrier = pitr_barrier_lock.lock();
+            let (_barrier_trace, _pitr_barrier) = lock_pitr_barrier!(
+                inner.rotation_flush_stall,
+                *pitr_barrier_lock,
+                crate::rotation_flush_stall::LockHolderId::SyncActiveWal
+            );
             ensure!(
                 !pitr_publication_unknown.load(Ordering::Acquire),
                 "Active versioned WAL sync cannot append a manifest boundary while a PITR transition has an unknown outcome; reopen the database first"
@@ -14940,7 +15273,11 @@ impl KvEngine {
         pitr_publication_unknown: &AtomicBool,
         boundaries: &BTreeMap<u8, crate::pitr::manifest::ActiveBoundary>,
     ) -> Result<()> {
-        let state_lock = inner.state_lock.lock();
+        let (_state_trace, state_lock) = lock_state!(
+            inner.rotation_flush_stall,
+            inner.state_lock,
+            crate::rotation_flush_stall::LockHolderId::ManifestPersistActiveBoundary
+        );
         let current_state = pitr_manifest_state.lock().clone();
         ensure!(
             current_state == *inner.pitr_state.lock(),
@@ -15034,7 +15371,11 @@ impl KvEngine {
         ),
     ) -> Result<()> {
         let (empty_boundary, active_boundary) = boundaries;
-        let state_lock = inner.state_lock.lock();
+        let (_state_trace, state_lock) = lock_state!(
+            inner.rotation_flush_stall,
+            inner.state_lock,
+            crate::rotation_flush_stall::LockHolderId::ManifestPersistActiveBoundary
+        );
         let current_state = pitr_manifest_state.lock().clone();
         ensure!(
             current_state == *inner.pitr_state.lock(),
@@ -15206,7 +15547,11 @@ impl KvEngine {
                     .copied()
                     .map(ManifestRecord::VlogRetire)
                     .collect::<Vec<_>>();
-                let state_lock = self.inner.state_lock.lock();
+                let (_state_trace, state_lock) = lock_state!(
+                    self.inner.rotation_flush_stall,
+                    self.inner.state_lock,
+                    crate::rotation_flush_stall::LockHolderId::VlogGc
+                );
                 if let Some(manifest) = &self.inner.manifest
                     && let Err(error) = manifest.add_records(&state_lock, &records)
                 {
@@ -15280,14 +15625,22 @@ impl KvEngine {
                         ));
                     }
                 }
-                let state_lock = self.inner.state_lock.lock();
+                let (_state_trace, state_lock) = lock_state!(
+                    self.inner.rotation_flush_stall,
+                    self.inner.state_lock,
+                    crate::rotation_flush_stall::LockHolderId::VlogGc
+                );
                 manifest.add_records(&state_lock, &records)?;
             }
 
             // Publish GC metadata only after the corresponding manifest records
             // are durable, so an in-memory state cannot get ahead of recovery.
             if !results.is_empty() {
-                let _state_lock = self.inner.state_lock.lock();
+                let (_state_trace, _state_lock) = lock_state!(
+                    self.inner.rotation_flush_stall,
+                    self.inner.state_lock,
+                    crate::rotation_flush_stall::LockHolderId::VlogGc
+                );
                 let mut state = self.inner.state.load().as_ref().clone();
                 let retired_ids = results
                     .iter()
@@ -15312,7 +15665,11 @@ impl KvEngine {
                 self.inner.state.store(Arc::new(state));
             }
             if self.inner.manifest.is_some() && !results.is_empty() {
-                let state_lock = self.inner.state_lock.lock();
+                let (_state_trace, state_lock) = lock_state!(
+                    self.inner.rotation_flush_stall,
+                    self.inner.state_lock,
+                    crate::rotation_flush_stall::LockHolderId::VlogGc
+                );
                 self.inner.maybe_snapshot_manifest(&state_lock)?;
             }
 
@@ -15321,7 +15678,11 @@ impl KvEngine {
             // rather than into any SST, so the memtable is consulted directly: it is
             // the only record of those pointers once the SSTs that carried the
             // rewrite's bookkeeping are retired.
-            let _state_lock = self.inner.state_lock.lock();
+            let (_state_trace, _state_lock) = lock_state!(
+                self.inner.rotation_flush_stall,
+                self.inner.state_lock,
+                crate::rotation_flush_stall::LockHolderId::VlogGc
+            );
             let _ = vlog.reclaim_pending_deletions(|| self.inner.memtable_vlog_file_ids());
 
             Ok(count)
@@ -15695,7 +16056,11 @@ impl KvEngine {
     ) -> Result<()> {
         let _operation_guard = self.pitr_operation_lock.lock();
         #[cfg(target_os = "linux")]
-        let _barrier_guard = self.pitr_barrier_lock.lock();
+        let (_barrier_trace, _barrier_guard) = lock_pitr_barrier!(
+            self.inner.rotation_flush_stall,
+            self.pitr_barrier_lock,
+            crate::rotation_flush_stall::LockHolderId::Other
+        );
         #[cfg(target_os = "linux")]
         if enabling {
             ensure!(
@@ -16095,8 +16460,16 @@ impl KvEngine {
     #[doc(hidden)]
     pub fn benchmark_wal_file_usage(&self) -> Result<(u64, Option<u64>)> {
         #[cfg(target_os = "linux")]
-        let _pitr_barrier = self.pitr_barrier_lock.lock();
-        let _state_lock = self.inner.state_lock.lock();
+        let (_barrier_trace, _pitr_barrier) = lock_pitr_barrier!(
+            self.inner.rotation_flush_stall,
+            self.pitr_barrier_lock,
+            crate::rotation_flush_stall::LockHolderId::Other
+        );
+        let (_state_trace, _state_lock) = lock_state!(
+            self.inner.rotation_flush_stall,
+            self.inner.state_lock,
+            crate::rotation_flush_stall::LockHolderId::Other
+        );
         let path = &self.inner.path;
         let mut length_bytes = 0_u64;
         #[cfg(unix)]
@@ -21495,7 +21868,11 @@ impl LsmStorageInner {
     pub fn add_compaction_filter(&self, compaction_filter: CompactionFilterRequest) -> Result<u64> {
         // Capture cutoff_ts under the same lock used by add_compaction_filter_with_cutoff,
         // so no concurrent write can interleave between the cutoff read and validation.
-        let _state_lock = self.state_lock.lock();
+        let (_state_trace, _state_lock) = lock_state!(
+            self.rotation_flush_stall,
+            self.state_lock,
+            crate::rotation_flush_stall::LockHolderId::Other
+        );
         let cutoff_ts = self.mvcc.as_ref().map_or(0, |mvcc| {
             let _write_guard = mvcc.write_lock.lock();
 
@@ -21510,7 +21887,11 @@ impl LsmStorageInner {
         compaction_filter: CompactionFilterRequest,
         cutoff_ts: u64,
     ) -> Result<u64> {
-        let _state_lock = self.state_lock.lock();
+        let (_state_trace, _state_lock) = lock_state!(
+            self.rotation_flush_stall,
+            self.state_lock,
+            crate::rotation_flush_stall::LockHolderId::Other
+        );
         if let Some(mvcc) = self.mvcc.as_ref() {
             let _write_guard = mvcc.write_lock.lock();
             anyhow::ensure!(
@@ -21562,7 +21943,11 @@ impl LsmStorageInner {
     }
 
     pub fn remove_compaction_filter(&self, id: u64) -> Result<bool> {
-        let _state_lock = self.state_lock.lock();
+        let (_state_trace, _state_lock) = lock_state!(
+            self.rotation_flush_stall,
+            self.state_lock,
+            crate::rotation_flush_stall::LockHolderId::Other
+        );
         let mut registry = self.compaction_filters.lock();
         let Some(filter) = registry.active_filters.remove(&id) else {
             return Ok(false);
@@ -24824,7 +25209,11 @@ impl LsmStorageInner {
         new: &[u8],
         new_kind: KvKind,
     ) -> Result<bool> {
-        let _lock = self.state_lock.lock();
+        let (_state_trace, _lock) = lock_state!(
+            self.rotation_flush_stall,
+            self.state_lock,
+            crate::rotation_flush_stall::LockHolderId::VlogGc
+        );
         // Write lock prevents foreground put() from racing between check and write.
         let _mt_guard = self.active_memtable_lock.write();
         let state = self.state.load_full();
@@ -24872,7 +25261,11 @@ impl LsmStorageInner {
     }
 
     fn compare_and_set_batch_with_kind_once(&self, entries: &[CasEntry]) -> Result<Vec<bool>> {
-        let _lock = self.state_lock.lock();
+        let (_state_trace, _lock) = lock_state!(
+            self.rotation_flush_stall,
+            self.state_lock,
+            crate::rotation_flush_stall::LockHolderId::VlogGc
+        );
 
         // Phase 1: Lookups under read lock — concurrent reads not blocked
         let mut candidates = Vec::with_capacity(entries.len());
@@ -24949,7 +25342,11 @@ impl LsmStorageInner {
         &self,
         entries: &[VersionedCasEntry],
     ) -> Result<Vec<bool>> {
-        let _lock = self.state_lock.lock();
+        let (_state_trace, _lock) = lock_state!(
+            self.rotation_flush_stall,
+            self.state_lock,
+            crate::rotation_flush_stall::LockHolderId::VlogGc
+        );
         let _mt_guard = self.active_memtable_lock.write();
         let state = self.state.load_full();
 
@@ -25337,13 +25734,17 @@ impl LsmStorageInner {
         if state.memtable.approximate_size() >= self.options.target_sst_size {
             drop(state);
             let _checkpoint_guard = self.checkpoint_lock.lock();
-            let lock = &self.state_lock.lock();
+            let (_state_trace, lock) = lock_state!(
+                self.rotation_flush_stall,
+                self.state_lock,
+                crate::rotation_flush_stall::LockHolderId::TryFreezeMemtable
+            );
             // reset approximate_size when force_freeze_memtable is called
             // check again
             let state = self.state.load();
             if state.memtable.approximate_size() >= self.options.target_sst_size {
                 drop(state);
-                self.force_freeze_memtable(lock)?;
+                self.force_freeze_memtable(&lock)?;
             }
         }
 
@@ -26197,7 +26598,11 @@ impl LsmStorageInner {
             self.prepare_forced_memtable_freeze(Some(expected_memtable), allow_lifecycle_closing)
                 .context("failed to establish a PITR boundary before WAL rotation")?;
             let _checkpoint_guard = self.checkpoint_lock.lock();
-            let state_lock = self.state_lock.lock();
+            let (_state_trace, state_lock) = lock_state!(
+                self.rotation_flush_stall,
+                self.state_lock,
+                crate::rotation_flush_stall::LockHolderId::RotateSingleLaneAsync
+            );
             let active_memtable_guard = self.active_memtable_lock.write();
             let active = self.state.load();
             if Arc::ptr_eq(&active.memtable, expected_memtable) {
@@ -27293,7 +27698,11 @@ impl LsmStorageInner {
     /// manifest snapshot atomically.
     #[allow(dead_code)]
     pub(crate) fn ensure_manifest_v7(&self) -> Result<()> {
-        let _state_lock = self.state_lock.lock();
+        let (_state_trace, _state_lock) = lock_state!(
+            self.rotation_flush_stall,
+            self.state_lock,
+            crate::rotation_flush_stall::LockHolderId::Other
+        );
         let guard = self.state.load();
         let state = guard.as_ref();
         let (record, metadata) = self.build_current_manifest_snapshot(state)?;
@@ -28496,7 +28905,11 @@ impl LsmStorageInner {
             "multi-lane compatibility guard requires stopped commit admission"
         );
 
-        let _state_lock = self.state_lock.lock();
+        let (_state_trace, _state_lock) = lock_state!(
+            self.rotation_flush_stall,
+            self.state_lock,
+            crate::rotation_flush_stall::LockHolderId::ResumeOrEnablePitr
+        );
         ensure!(
             !mvcc.commit_admission_is_open(),
             "commit admission resumed before multi-lane compatibility guard publication"
@@ -28577,7 +28990,11 @@ impl LsmStorageInner {
             "v8 compatibility guard requires stopped commit admission"
         );
 
-        let _state_lock = self.state_lock.lock();
+        let (_state_trace, _state_lock) = lock_state!(
+            self.rotation_flush_stall,
+            self.state_lock,
+            crate::rotation_flush_stall::LockHolderId::ResumeOrEnablePitr
+        );
         ensure!(
             !mvcc.commit_admission_is_open(),
             "commit admission resumed before v8 compatibility guard publication"
@@ -28876,7 +29293,11 @@ impl LsmStorageInner {
         }
         let _checkpoint_guard = self.checkpoint_lock.lock();
         {
-            let state_lock = self.state_lock.lock();
+            let (_state_trace, state_lock) = lock_state!(
+                self.rotation_flush_stall,
+                self.state_lock,
+                crate::rotation_flush_stall::LockHolderId::ForceFlush
+            );
             let active_memtable_guard = self.active_memtable_lock.write();
             self.force_freeze_memtable_for_explicit_flush_with_active_guard(
                 &state_lock,
@@ -29825,7 +30246,11 @@ impl LsmStorageInner {
     #[cfg(target_os = "linux")]
     fn install_post_pitr_wal(&self) -> Result<()> {
         ensure!(self.options.enable_wal, "PITR disable requires WAL");
-        let state_lock = self.state_lock.lock();
+        let (_state_trace, state_lock) = lock_state!(
+            self.rotation_flush_stall,
+            self.state_lock,
+            crate::rotation_flush_stall::LockHolderId::CloseOrDisablePitr
+        );
         self.ensure_memtable_rotation_healthy()?;
         let sst_id = self.next_sst_id();
         let memtable = mem_table::MemTable::create_with_wal_and_mode(
@@ -30989,7 +31414,11 @@ impl LsmStorageInner {
             let _flush_wait_guard = self
                 .rotation_flush_stall
                 .start_phase(crate::rotation_flush_stall::StallPhaseId::FlushWaitStateLock);
-            let state_lock = self.state_lock.lock();
+            let (_state_trace, state_lock) = lock_state!(
+                self.rotation_flush_stall,
+                self.state_lock,
+                crate::rotation_flush_stall::LockHolderId::FlushPhase1Select
+            );
             #[cfg(feature = "bench")]
             drop(_flush_wait_guard);
 
@@ -31034,12 +31463,14 @@ impl LsmStorageInner {
                 // without a corresponding Flush manifest record would cause
                 // recovery to fail with NotFound if WAL is enabled.
                 drop(state_lock);
+                drop(_state_trace);
                 drop(flush_lock);
                 drop(memtable_to_flush);
                 return Ok(true);
             }
 
             drop(state_lock);
+            drop(_state_trace);
             (
                 memtable_to_flush,
                 sst_id,
@@ -31234,7 +31665,11 @@ impl LsmStorageInner {
         let _flush_wait_guard = self
             .rotation_flush_stall
             .start_phase(crate::rotation_flush_stall::StallPhaseId::FlushWaitStateLock);
-        let state_lock = self.state_lock.lock();
+        let (_state_trace, state_lock) = lock_state!(
+            self.rotation_flush_stall,
+            self.state_lock,
+            crate::rotation_flush_stall::LockHolderId::FlushPhase3Publish
+        );
         #[cfg(feature = "bench")]
         drop(_flush_wait_guard);
 
@@ -31351,6 +31786,7 @@ impl LsmStorageInner {
                     Self::resolve_multi_lane_generation_segments(&pitr_state, segment_id)?
                 else {
                     drop(state_lock);
+                    drop(_state_trace);
                     drop(flush_lock);
                     self.drop_flushed_memtable(memtable_to_flush);
                     return Ok(true);
@@ -31372,6 +31808,7 @@ impl LsmStorageInner {
                     });
                 if !all_lanes_reclaimable || !is_oldest_retained_generation {
                     drop(state_lock);
+                    drop(_state_trace);
                     drop(flush_lock);
                     self.drop_flushed_memtable(memtable_to_flush);
                     return Ok(true);
@@ -31470,6 +31907,7 @@ impl LsmStorageInner {
                 if let Some(engine) = self.weak_engine.get().and_then(std::sync::Weak::upgrade) {
                     *engine.pitr_manifest_state.lock() = next_pitr_state;
                     drop(state_lock);
+                    drop(_state_trace);
                     drop(flush_lock);
                     self.drop_flushed_memtable(memtable_to_flush);
                     #[cfg(feature = "chaos-testing")]
@@ -31495,6 +31933,7 @@ impl LsmStorageInner {
                     })?;
                 } else {
                     drop(state_lock);
+                    drop(_state_trace);
                     drop(flush_lock);
                     self.drop_flushed_memtable(memtable_to_flush);
                 }
@@ -31508,6 +31947,7 @@ impl LsmStorageInner {
                 })
             {
                 drop(state_lock);
+                drop(_state_trace);
                 drop(flush_lock);
                 self.drop_flushed_memtable(memtable_to_flush);
                 return Ok(true);
@@ -31561,6 +32001,7 @@ impl LsmStorageInner {
                 // durable; another reconciler may have removed this segment by
                 // the time we reach the manager.
                 drop(state_lock);
+                drop(_state_trace);
                 drop(flush_lock);
                 self.drop_flushed_memtable(memtable_to_flush);
                 #[cfg(feature = "chaos-testing")]
@@ -31585,6 +32026,7 @@ impl LsmStorageInner {
                 })?;
             } else {
                 drop(state_lock);
+                drop(_state_trace);
                 drop(flush_lock);
                 self.drop_flushed_memtable(memtable_to_flush);
             }
@@ -31592,6 +32034,7 @@ impl LsmStorageInner {
         }
 
         drop(state_lock);
+        drop(_state_trace);
         drop(flush_lock);
         // Drop the memtable outside both locks so the WAL file handle is
         // released before `remove_file` while `SkipMap` deallocation runs off
@@ -65962,10 +66405,17 @@ mod tests {
             }
         }
         {
+            let (_barrier_trace, _barrier_guard) = lock_pitr_barrier!(
+                engine.inner.rotation_flush_stall,
+                engine.pitr_barrier_lock,
+                crate::rotation_flush_stall::LockHolderId::Other
+            );
             let guards = V8CompatibilityPublicationGuards {
                 inner: engine.inner.as_ref(),
                 _operation_guard: engine.pitr_operation_lock.lock(),
-                _barrier_guard: engine.pitr_barrier_lock.lock(),
+                _barrier_guard,
+                #[cfg(feature = "bench")]
+                _barrier_trace,
             };
             engine
                 .inner
@@ -66098,10 +66548,17 @@ mod tests {
             }
         }
         {
+            let (_barrier_trace, _barrier_guard) = lock_pitr_barrier!(
+                engine.inner.rotation_flush_stall,
+                engine.pitr_barrier_lock,
+                crate::rotation_flush_stall::LockHolderId::Other
+            );
             let guards = V8CompatibilityPublicationGuards {
                 inner: engine.inner.as_ref(),
                 _operation_guard: engine.pitr_operation_lock.lock(),
-                _barrier_guard: engine.pitr_barrier_lock.lock(),
+                _barrier_guard,
+                #[cfg(feature = "bench")]
+                _barrier_trace,
             };
             engine
                 .inner
@@ -66247,10 +66704,17 @@ mod tests {
             }
         }
         {
+            let (_barrier_trace, _barrier_guard) = lock_pitr_barrier!(
+                engine.inner.rotation_flush_stall,
+                engine.pitr_barrier_lock,
+                crate::rotation_flush_stall::LockHolderId::Other
+            );
             let guards = V8CompatibilityPublicationGuards {
                 inner: engine.inner.as_ref(),
                 _operation_guard: engine.pitr_operation_lock.lock(),
-                _barrier_guard: engine.pitr_barrier_lock.lock(),
+                _barrier_guard,
+                #[cfg(feature = "bench")]
+                _barrier_trace,
             };
             engine
                 .inner
@@ -66428,10 +66892,17 @@ mod tests {
             }
         }
         {
+            let (_barrier_trace, _barrier_guard) = lock_pitr_barrier!(
+                engine.inner.rotation_flush_stall,
+                engine.pitr_barrier_lock,
+                crate::rotation_flush_stall::LockHolderId::Other
+            );
             let guards = V8CompatibilityPublicationGuards {
                 inner: engine.inner.as_ref(),
                 _operation_guard: engine.pitr_operation_lock.lock(),
-                _barrier_guard: engine.pitr_barrier_lock.lock(),
+                _barrier_guard,
+                #[cfg(feature = "bench")]
+                _barrier_trace,
             };
             engine
                 .inner
@@ -70047,6 +70518,124 @@ mod tests {
             Some(b"ok".as_slice())
         );
         final_open.close()?;
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "bench"))]
+    #[test]
+    fn lock_holder_attribution_records_multi_lane_barrier_state_and_sync_archive()
+    -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let lane_dirs = vec![dir.path().join("lane0"), dir.path().join("lane1")];
+        let opts = LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo.clone()),
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            wal_v8_lane_count: 4,
+            wal_v8_lane_dirs: lane_dirs,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let engine = crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+            KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel)
+        });
+        let engine = match engine {
+            Ok(engine) => engine,
+            Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                eprintln!(
+                    "skipping lock holder attribution test (io_uring unavailable): {error:#}"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+            engine.enable_pitr(crate::pitr::api::PitrOptions {
+                repository: repo,
+                config: crate::pitr::api::PersistedPitrConfig {
+                    archive_interval: std::time::Duration::from_secs(3600),
+                    max_segment_bytes: 256 * 1024,
+                    max_unarchived_bytes: 8 * 1024 * 1024,
+                    max_source_spool_bytes: 16 * 1024 * 1024,
+                },
+                runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+            })
+        })?;
+
+        // Detach archiver so the coordinated rotation leaves Sealed obligations
+        // pending, then reconcile them synchronously under `pitr_barrier_lock`.
+        let saved_archiver = engine.pitr_archiver.lock().take();
+        engine.reset_rotation_flush_stall_profile();
+
+        let value = vec![b'a'; 8 * 1024];
+        for i in 0..80_u32 {
+            engine.put(format!("lh-attr-{i:04}").as_bytes(), &value)?;
+        }
+        let _ = engine.rotate_v8_multi_lane_active_segment(None, false)?;
+        let has_sealed = engine
+            .pitr_manifest_state
+            .lock()
+            .obligations
+            .values()
+            .any(|ob| ob.state == crate::pitr::manifest::ObligationState::Sealed);
+        assert!(
+            has_sealed,
+            "expected at least one Sealed multi-lane obligation"
+        );
+
+        while !engine.inner.state.load().imm_memtables.is_empty() {
+            engine.inner.force_flush_next_imm_memtable()?;
+        }
+
+        *engine.pitr_archiver.lock() = saved_archiver;
+        engine.reconcile_pitr_obligations_for_source_spool_wait()?;
+
+        let snap = engine.rotation_flush_stall_snapshot();
+        let find_stat = |lock: &str, holder: &str| {
+            snap.lock_holder_stats
+                .iter()
+                .find(|s| s.lock == lock && s.holder == holder)
+        };
+        assert!(
+            find_stat("pitr_barrier_lock", "rotate_multi_lane").is_some_and(|s| s.hold_count >= 1),
+            "missing pitr_barrier_lock/rotate_multi_lane: {:?}",
+            snap.lock_holder_stats
+        );
+        assert!(
+            find_stat("state_lock", "flush_phase1_select").is_some_and(|s| s.hold_count >= 1),
+            "missing state_lock/flush_phase1_select: {:?}",
+            snap.lock_holder_stats
+        );
+        assert!(
+            find_stat("state_lock", "flush_phase3_publish").is_some_and(|s| s.hold_count >= 1),
+            "missing state_lock/flush_phase3_publish: {:?}",
+            snap.lock_holder_stats
+        );
+        assert!(
+            find_stat("pitr_barrier_lock", "reconcile_source_spool_wait")
+                .is_some_and(|s| s.sync_archive_count >= 1),
+            "missing sync_archive_count on reconcile_source_spool_wait: {:?}",
+            snap.lock_holder_stats
+        );
+        assert!(
+            snap.pitr_sync_archive_under_barrier.count >= 1,
+            "expected pitr_sync_archive_under_barrier.count >= 1, got {:?}",
+            snap.pitr_sync_archive_under_barrier
+        );
+
+        engine.close()?;
+
+        engine.reset_rotation_flush_stall_profile();
+        let after_reset = engine.rotation_flush_stall_snapshot();
+        assert!(
+            after_reset.lock_holder_stats.is_empty(),
+            "expected empty lock_holder_stats after close+reset, got {:?}",
+            after_reset.lock_holder_stats
+        );
+        assert!(after_reset.lock_events.is_empty());
+        assert_eq!(after_reset.pitr_sync_archive_under_barrier.count, 0);
+
         Ok(())
     }
 }

@@ -1759,6 +1759,7 @@ struct RotationEventRecord {
     archive_async_enqueued: bool,
     archive_queue_depth_at_enqueue: u64,
     archive_backpressure_wait_ms: f64,
+    pitr_barrier_lock_wait_ms: f64,
 }
 
 #[cfg(feature = "bench")]
@@ -1790,6 +1791,79 @@ impl From<kv_engine_wrapper::RotationEventSnapshot> for RotationEventRecord {
             archive_async_enqueued: e.archive_async_enqueued,
             archive_queue_depth_at_enqueue: e.archive_queue_depth_at_enqueue,
             archive_backpressure_wait_ms: e.archive_backpressure_wait_ns as f64 / 1e6,
+            pitr_barrier_lock_wait_ms: e.pitr_barrier_lock_wait_ns as f64 / 1e6,
+        }
+    }
+}
+
+#[derive(Clone, Serialize)]
+struct LockHolderStatRecord {
+    lock: String,
+    holder: String,
+    category: String,
+    wait_count: u64,
+    wait_total_ms: f64,
+    wait_max_ms: f64,
+    hold_count: u64,
+    hold_total_ms: f64,
+    hold_max_ms: f64,
+    sync_archive_count: u64,
+    sync_archive_total_ms: f64,
+    sync_archive_max_ms: f64,
+}
+
+#[cfg(feature = "bench")]
+impl From<kv_engine_wrapper::LockHolderStatSnapshot> for LockHolderStatRecord {
+    fn from(s: kv_engine_wrapper::LockHolderStatSnapshot) -> Self {
+        Self {
+            lock: s.lock.to_owned(),
+            holder: s.holder.to_owned(),
+            category: s.category.to_owned(),
+            wait_count: s.wait_count,
+            wait_total_ms: s.wait_total_ns as f64 / 1e6,
+            wait_max_ms: s.wait_max_ns as f64 / 1e6,
+            hold_count: s.hold_count,
+            hold_total_ms: s.hold_total_ns as f64 / 1e6,
+            hold_max_ms: s.hold_max_ns as f64 / 1e6,
+            sync_archive_count: s.sync_archive_count,
+            sync_archive_total_ms: s.sync_archive_total_ns as f64 / 1e6,
+            sync_archive_max_ms: s.sync_archive_max_ns as f64 / 1e6,
+        }
+    }
+}
+
+#[derive(Clone, Serialize)]
+struct LockEventRecord {
+    lock: String,
+    holder: String,
+    category: String,
+    rotation_id: Option<u64>,
+    wait_started_offset_ms: f64,
+    acquired_offset_ms: f64,
+    wait_ms: f64,
+    hold_ms: f64,
+    blocking_holder: Option<String>,
+    other_lock_holder: Option<String>,
+    sync_archive_ms: f64,
+    sync_archive_segments: u32,
+}
+
+#[cfg(feature = "bench")]
+impl From<kv_engine_wrapper::LockEventSnapshot> for LockEventRecord {
+    fn from(e: kv_engine_wrapper::LockEventSnapshot) -> Self {
+        Self {
+            lock: e.lock.to_owned(),
+            holder: e.holder.to_owned(),
+            category: e.category.to_owned(),
+            rotation_id: e.rotation_id,
+            wait_started_offset_ms: e.wait_started_offset_ns as f64 / 1e6,
+            acquired_offset_ms: e.acquired_offset_ns as f64 / 1e6,
+            wait_ms: e.wait_ns as f64 / 1e6,
+            hold_ms: e.hold_ns as f64 / 1e6,
+            blocking_holder: e.blocking_holder.map(str::to_owned),
+            other_lock_holder: e.other_lock_holder.map(str::to_owned),
+            sync_archive_ms: e.sync_archive_ns as f64 / 1e6,
+            sync_archive_segments: e.sync_archive_segments,
         }
     }
 }
@@ -1834,8 +1908,11 @@ struct RotationFlushStallRecord {
     archive_read_source: StallPhaseRecord,
     archive_verify_objects: StallPhaseRecord,
     archive_stage_and_sync: StallPhaseRecord,
+    pitr_sync_archive_under_barrier: StallPhaseRecord,
     admission_stopped_in_progress_ms: f64,
     rotation_events: Vec<RotationEventRecord>,
+    lock_holder_stats: Vec<LockHolderStatRecord>,
+    lock_events: Vec<LockEventRecord>,
 }
 
 #[cfg(feature = "bench")]
@@ -1880,8 +1957,11 @@ impl From<kv_engine_wrapper::RotationFlushStallSnapshot> for RotationFlushStallR
             archive_read_source: s.archive_read_source.into(),
             archive_verify_objects: s.archive_verify_objects.into(),
             archive_stage_and_sync: s.archive_stage_and_sync.into(),
+            pitr_sync_archive_under_barrier: s.pitr_sync_archive_under_barrier.into(),
             admission_stopped_in_progress_ms: s.admission_stopped_in_progress_ns as f64 / 1e6,
             rotation_events: s.rotation_events.into_iter().map(Into::into).collect(),
+            lock_holder_stats: s.lock_holder_stats.into_iter().map(Into::into).collect(),
+            lock_events: s.lock_events.into_iter().map(Into::into).collect(),
         }
     }
 }
