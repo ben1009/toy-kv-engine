@@ -12,7 +12,7 @@
 | --- | --- |
 | Source commit | `401e4cb2727299e30d06247498c83ddf00aba51e` (PR #984 squash-merged) |
 | CLI patch | `main-prod-pipeline-cli.patch` (SHA-256 `9563f919317440c9084243ebd276a673efbed739db7edfb642f3ea912c3f9133`) |
-| Build profile | Single `release + bench` binary (`rustc 1.101.0 (4fe83d837 2026-12-22)`) |
+| Build profile | Single `release + bench` binary (`rustc 1.102.0-nightly (75a3786af 2026-11-30)`, per `builds.json`; host default outside the repo's `rust-toolchain` pin was `rustc 1.101.0 (4fe83d837 2026-12-22)` per `host-metadata.json`) |
 | Machine type | `z3-highmem-16-highlssd` (`us-east1-b`, verified via guest metadata) |
 | CPU | 16 vCPU (`Intel(R) Xeon(R) Platinum 8481C CPU @ 2.70GHz`), affinity `0..15` |
 | Kernel | `7.0.0-1022-gcp` (`x86_64`) |
@@ -125,7 +125,45 @@ lanes processed one-by-one while commit admission is stopped):
 Even at `15.5–16.7 ms` median pause, **2L2W (`0.46 s / 20 s`)** and **4L2W (`0.58 s / 20 s`)**
 spend only **2.3%–2.9%** of the measurement window paused (down from **80.7%–81.6%** in PR #983).
 
-## 5. CPU, Storage, and In-Window vs Post-Exit Inventories
+## 5. Remaining ~1 s Max Latency Tail and `pitr_barrier_lock` Contention
+
+Although incremental sealing eliminated the 2 s synchronous `ReadAndHash` rotation pause, **sub-second
+to ~1 s maximum write latency spikes remain in all 12 runs** (`666.91–1,000.10 ms` on multi-lane
+and `1,048.93–1,177.23 ms` on `1L1W`). Per-run telemetry from `runs.csv` separates two distinct
+contention signatures:
+
+| Arm / Round | `max_ms` | `barrier_wait_max_ms` | `max_ms − barrier_wait` | `barrier_cnt` | `barrier_wait_total_ms` | `archive_max_ms` | `flush_wait_state_lock_max_ms` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `1L1W` r1 | 1,094.56 | 0.00 | 1,094.56 | 22 | 0.0 | 384.60 | 1,116.92 |
+| `1L1W` r2 | 1,048.93 | 0.09 | 1,048.84 | 22 | 0.1 | 360.04 | 1,046.06 |
+| `1L1W` r3 | 1,177.23 | 0.00 | 1,177.23 | 22 | 0.0 | 360.76 | 1,169.26 |
+| `2L2W` r1 | 1,000.10 | **977.40** | **22.70** | 31 | 1,403.5 | 190.93 | 1,207.73 |
+| `2L2W` r2 | 968.63 | **943.22** | **25.41** | 30 | 1,414.5 | 195.56 | 1,188.43 |
+| `2L2W` r3 | 984.38 | **952.86** | **31.52** | 30 | 1,369.8 | 198.75 | 1,231.62 |
+| `4L2W` r1 | 710.01 | **687.82** | **22.19** | 34 | 703.0 | 105.18 | 1,094.27 |
+| `4L2W` r2 | 961.91 | **929.10** | **32.81** | 34 | 1,279.0 | 107.81 | 406.73 |
+| `4L2W` r3 | 773.67 | **748.29** | **25.38** | 35 | 865.0 | 103.41 | 784.07 |
+| `4L4W` r1 | 666.91 | **640.24** | **26.67** | 35 | 724.8 | 105.61 | 816.45 |
+| `4L4W` r2 | 946.99 | **923.60** | **23.39** | 34 | 1,062.5 | 111.20 | 235.49 |
+| `4L4W` r3 | 910.05 | **885.27** | **24.78** | 35 | 991.4 | 110.77 | 213.94 |
+
+- **Multi-lane (`9/9` runs)**: `max_ms` exceeds `rfs_pitr_barrier_lock_wait_max_ms`
+  (`640.24–977.40 ms`) by only **22.19–32.81 ms** — consistent with a rotation waiting on
+  `pitr_barrier_lock` and then executing one ~16–27 ms rotation immediately after acquiring the lock.
+  Because per-event lock-acquisition timestamps are not yet recorded, exact causality between
+  individual requests and the lock holder remains a **high-confidence hypothesis** pending holder
+  instrumentation and audit.
+- **`1L1W` (`3/3` runs)**: `rfs_pitr_barrier_lock_wait_max_ms` is negligible (`0.00–0.09 ms`), yet
+  `max_ms` still reaches `1,048.93–1,177.23 ms`, closely tracking
+  `rfs_flush_wait_state_lock_max_ms` (`1,046.06–1,169.26 ms`). This points to a separate
+  `state_lock` / flush-or-compaction contention path that is independent of `pitr_barrier_lock`.
+
+*(Note: Eliminating the remaining 2.91% cumulative admission pause on `4L2W` alone would only raise
+diagnostic TPS from `232.6k` to `~239.5k` ceteris paribus; the ~1 s lock stalls and full-pipeline
+throughput plateau near `233k` TPS are higher priority than further micro-optimizing the ~16 ms
+rotation.)*
+
+## 6. CPU, Storage, and In-Window vs Post-Exit Inventories
 
 Thread CPU (`wal_worker`, `tokio`, `inc_seal`, `other`) and device metrics (`B/op`, `IOPS/op`, `WA`)
 are **steady-window rates divided by full-window TPS**.
@@ -151,14 +189,14 @@ post-exit inventories include post-deadline drain and compaction):
 process CPU), with `4L2W` still achieving lower total `process_cpu_us_per_op` (`49.61 µs`) than
 `1L1W` (`51.26 µs`).
 
-## 6. Next Steps
+## 7. Next Steps
 
-1. Run unprofiled **Z3 Dual-SSD full production pipeline acceptance** (PR #981 equivalent, without
-   `bench` feature instrumentation) to establish official production TPS/P99.9 numbers across
-   `1L1W`, `2L2W`, `4L2W`, and `4L4W`.
-2. To push multi-lane median rotation pause cleanly below `10–15 ms`, parallelize the remaining
-   per-lane sequential rotation steps (`inc.state.finish()` + sidecar staging + successor WAL
-   creation) and consider decoupling `archive_interval` / larger per-lane segment budgets so
-   rotations occur less frequently.
-3. Also note that `inc_seal` CPU (`4.30–5.90 µs/op`) and background `flush_build_sst` / compaction
-   work are now the primary areas worth evaluating once unprofiled acceptance numbers are recorded.
+1. Audit all `pitr_barrier_lock` holder paths — especially background archive, source-spool
+   reconciliation, maintenance, and flush paths — and eliminate synchronous long archive I/O while
+   holding `pitr_barrier_lock`; separately investigate the `~1.1 s` `state_lock` wait observed on
+   `1L1W`.
+2. Run unprofiled **Z3 Dual-SSD full production pipeline acceptance** (PR #981 equivalent, without
+   `bench` feature instrumentation) and diagnose why full-pipeline throughput plateaus near
+   `~233k` TPS.
+3. Defer parallelizing the remaining `~16 ms` per-lane multi-lane rotation work until the `~1 s`
+   barrier/state lock stalls and unprofiled full-pipeline ceiling are addressed.
