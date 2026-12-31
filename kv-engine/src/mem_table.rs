@@ -6138,6 +6138,7 @@ impl MemTable {
         lanes: Vec<(PathBuf, crate::wal::v8::install::WalV8InstalledRecovery)>,
         max_file_size: u64,
         wal_v8_config: crate::wal::v8::leader::WalV8RequestedConfig,
+        worker_count: u8,
         mut create_owner: F,
     ) -> Result<(Self, u64)>
     where
@@ -6159,7 +6160,10 @@ impl MemTable {
         let lane_count = u8::try_from(lanes.len()).map_err(|_| {
             anyhow::anyhow!("multi-lane V8 WAL lane count {} exceeds u8", lanes.len())
         })?;
-        let worker_count = crate::wal::v8::multi_lane::resolve_wal_v8_worker_count(lane_count)?;
+        anyhow::ensure!(
+            (1..=lane_count).contains(&worker_count),
+            "multi-lane V8 WAL worker count {worker_count} is outside supported range 1..={lane_count}"
+        );
         let use_shared_workers = usize::from(worker_count) < lanes.len();
         let mut shared_buckets: Vec<
             Vec<(

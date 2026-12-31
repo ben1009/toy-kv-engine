@@ -261,3 +261,169 @@ fn test_range_tombstone_survives_reopen() {
     );
     // Rely on Drop for shutdown
 }
+
+/// ForceFullCompaction only compacts L0 and L1. When L2+ already holds SSTs,
+/// range and point tombstones flushed to L0 must NOT be dropped during
+/// force_full_compaction, otherwise older keys in L2+ resurrect.
+#[test]
+fn test_force_full_compaction_preserves_range_and_point_tombstones_above_populated_lower_levels() {
+    let dir = tempdir().unwrap();
+    let opts = LsmStorageOptions {
+        compaction_options: CompactionOptions::Leveled(LeveledCompactionOptions {
+            level_size_multiplier: 2,
+            level0_file_num_compaction_trigger: 2,
+            max_levels: 4,
+            base_level_size_mb: 1,
+        }),
+        num_memtable_limit: 2,
+        target_sst_size: 4 * 1024,
+        ..LsmStorageOptions::default_for_test()
+    };
+    let storage = KvEngine::open(&dir, opts.clone()).unwrap();
+
+    // Populate enough data to push keys (including k-010 and k-020..k-030) to L2+.
+    let value = vec![b'v'; 1024];
+    for batch in 0..5_u32 {
+        for i in 0..20_u32 {
+            let key = format!("k-{:03}", batch * 20 + i);
+            storage.put(key.as_bytes(), &value).unwrap();
+        }
+        storage
+            .inner
+            .force_freeze_memtable(&storage.inner.state_lock.lock())
+            .unwrap();
+        storage.inner.force_flush_next_imm_memtable().unwrap();
+    }
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !storage
+        .inner
+        .state
+        .load()
+        .levels
+        .iter()
+        .skip(1)
+        .any(|(_, ids)| !ids.is_empty())
+    {
+        if std::time::Instant::now() >= deadline {
+            panic!(
+                "expected leveled compaction to populate L2+, levels={:?}",
+                storage
+                    .inner
+                    .state
+                    .load()
+                    .levels
+                    .iter()
+                    .map(|(lvl, ids)| (*lvl, ids.len()))
+                    .collect::<Vec<_>>()
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    // Write point delete, range delete, and surrounding live keys so the L1
+    // output point SST covers [k-020, k-030) with no gap.
+    storage.put(b"a-before", b"live-before").unwrap();
+    storage.delete(b"k-010").unwrap();
+    storage
+        .inner
+        .delete_range_internal(b"k-020", b"k-030")
+        .unwrap();
+    storage.put(b"z-after", b"live-after").unwrap();
+    storage
+        .inner
+        .force_freeze_memtable(&storage.inner.state_lock.lock())
+        .unwrap();
+    storage.inner.force_flush_next_imm_memtable().unwrap();
+
+    let collect_scan = |eng: &KvEngine| {
+        use crate::iterators::StorageIterator;
+        let mut iter = eng
+            .scan(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded)
+            .unwrap();
+        let mut map = std::collections::BTreeMap::new();
+        while iter.is_valid() {
+            map.insert(iter.key().to_vec(), iter.value().to_vec());
+            iter.next().unwrap();
+        }
+        map
+    };
+
+    let assert_expected = |eng: &KvEngine, phase: &str| {
+        assert_eq!(
+            eng.get(b"a-before").unwrap().as_deref(),
+            Some(b"live-before".as_slice()),
+            "phase={phase}: a-before"
+        );
+        assert_eq!(
+            eng.get(b"k-005").unwrap().as_deref(),
+            Some(value.as_slice()),
+            "phase={phase}: k-005"
+        );
+        assert!(
+            eng.get(b"k-010").unwrap().is_none(),
+            "phase={phase}: point tombstone for k-010 must hide k-010 above L2+"
+        );
+        for i in 20..30_u32 {
+            let key = format!("k-{i:03}");
+            assert!(
+                eng.get(key.as_bytes()).unwrap().is_none(),
+                "phase={phase}: range-deleted key {key} must stay hidden above L2+"
+            );
+        }
+        assert_eq!(
+            eng.get(b"k-035").unwrap().as_deref(),
+            Some(value.as_slice()),
+            "phase={phase}: k-035"
+        );
+        assert_eq!(
+            eng.get(b"z-after").unwrap().as_deref(),
+            Some(b"live-after".as_slice()),
+            "phase={phase}: z-after"
+        );
+
+        let scanned = collect_scan(eng);
+        assert_eq!(
+            scanned.get(b"a-before".as_slice()).map(Vec::as_slice),
+            Some(b"live-before".as_slice()),
+            "phase={phase}: scan a-before"
+        );
+        assert_eq!(
+            scanned.get(b"k-005".as_slice()).map(Vec::as_slice),
+            Some(value.as_slice()),
+            "phase={phase}: scan k-005"
+        );
+        assert!(
+            !scanned.contains_key(b"k-010".as_slice()),
+            "phase={phase}: scan must omit point-deleted k-010"
+        );
+        for i in 20..30_u32 {
+            let key = format!("k-{i:03}");
+            assert!(
+                !scanned.contains_key(key.as_bytes()),
+                "phase={phase}: scan must omit range-deleted {key}"
+            );
+        }
+        assert_eq!(
+            scanned.get(b"k-035".as_slice()).map(Vec::as_slice),
+            Some(value.as_slice()),
+            "phase={phase}: scan k-035"
+        );
+        assert_eq!(
+            scanned.get(b"z-after".as_slice()).map(Vec::as_slice),
+            Some(b"live-after".as_slice()),
+            "phase={phase}: scan z-after"
+        );
+    };
+
+    // Verify both get() and scan() before force_full_compaction, after it, and after reopen.
+    assert_expected(&storage, "before_compaction");
+
+    storage.force_full_compaction().unwrap();
+    assert_expected(&storage, "after_force_full_compaction");
+    storage.close().unwrap();
+
+    let reopened = KvEngine::open(&dir, opts).unwrap();
+    assert_expected(&reopened, "after_reopen");
+    reopened.close().unwrap();
+}
