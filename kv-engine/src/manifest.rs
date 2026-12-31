@@ -2910,7 +2910,7 @@ mod v8_compatibility_guard_tests {
             }
         );
 
-        // Fail closed on 1:1 violations.
+        // Fail closed on 1:1 violations, including duplicate reverse mappings.
         let mut wrong_seg_map = BTreeMap::new();
         wrong_seg_map.insert(4, 99);
         assert!(reconcile_v9_memtable_switch(&pitr_state, &wrong_seg_map).is_err());
@@ -2919,13 +2919,72 @@ mod v8_compatibility_guard_tests {
         wrong_mt_map.insert(99, 2);
         assert!(reconcile_v9_memtable_switch(&pitr_state, &wrong_mt_map).is_err());
 
-        // ResumeFreeze when v9_pending_switch_plan is present.
-        let mut pending = pitr_state.clone();
-        pending.v9_pending_switch_plan = pitr_state.v9_installed_switch_plan.clone();
+        let mut duplicate_reverse_map = BTreeMap::new();
+        duplicate_reverse_map.insert(4, 2);
+        duplicate_reverse_map.insert(5, 2);
+        assert!(
+            reconcile_v9_memtable_switch(&pitr_state, &duplicate_reverse_map)
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate PITR memtable reverse mapping")
+        );
+
+        let mut duplicate_unrelated_map = BTreeMap::new();
+        duplicate_unrelated_map.insert(4, 2);
+        duplicate_unrelated_map.insert(101, 200);
+        duplicate_unrelated_map.insert(102, 200);
+        assert!(
+            reconcile_v9_memtable_switch(&pitr_state, &duplicate_unrelated_map)
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate PITR memtable reverse mapping")
+        );
+
+        // Missing mapping with mismatched active_segment_id must fail closed.
+        let mut mismatched_active = pitr_state.clone();
+        mismatched_active.active_segment_id = Some(99);
+        assert!(
+            reconcile_v9_memtable_switch(&mismatched_active, &BTreeMap::new())
+                .unwrap_err()
+                .to_string()
+                .contains("disagrees with active segment")
+        );
+
+        // ResumeFreeze uses real freezing state and rejects occupied successor IDs.
+        let freezing_records: Vec<ManifestRecord> = installed_bytes[..installed_bytes.len() - 1]
+            .iter()
+            .map(|b| serde_json::from_slice(b).unwrap())
+            .collect();
+        let (freezing_state, _) =
+            Manifest::replay_pitr_state_and_memtables_for_tail(&freezing_records).unwrap();
         assert!(matches!(
-            reconcile_v9_memtable_switch(&pending, &BTreeMap::new()).unwrap(),
+            reconcile_v9_memtable_switch(&freezing_state, &BTreeMap::new()).unwrap(),
             V9SwitchRecoveryAction::ResumeFreeze { .. }
         ));
+        let mut occupied_mt = BTreeMap::new();
+        occupied_mt.insert(4, 99);
+        assert!(
+            reconcile_v9_memtable_switch(&freezing_state, &occupied_mt)
+                .unwrap_err()
+                .to_string()
+                .contains("already occupied")
+        );
+        let mut occupied_lane0_seg = BTreeMap::new();
+        occupied_lane0_seg.insert(99, 2);
+        assert!(
+            reconcile_v9_memtable_switch(&freezing_state, &occupied_lane0_seg)
+                .unwrap_err()
+                .to_string()
+                .contains("already occupied")
+        );
+        let mut occupied_lane1_seg = BTreeMap::new();
+        occupied_lane1_seg.insert(99, 3);
+        assert!(
+            reconcile_v9_memtable_switch(&freezing_state, &occupied_lane1_seg)
+                .unwrap_err()
+                .to_string()
+                .contains("already occupied")
+        );
 
         // None when neither plan is present.
         let mut no_plan = pitr_state;
@@ -3104,8 +3163,29 @@ pub(crate) fn reconcile_v9_memtable_switch(
     pitr_state: &crate::pitr::manifest::PitrState,
     pitr_memtable_segments: &std::collections::BTreeMap<usize, u64>,
 ) -> Result<V9SwitchRecoveryAction> {
+    let mut seen_segments = std::collections::HashSet::with_capacity(pitr_memtable_segments.len());
+    for (&memtable_id, &segment_id) in pitr_memtable_segments {
+        ensure!(
+            seen_segments.insert(segment_id),
+            "duplicate PITR memtable reverse mapping for segment {segment_id} (memtable {memtable_id})"
+        );
+    }
+
     if let Some(plan) = &pitr_state.v9_pending_switch_plan {
         plan.validate(pitr_state.wal_lane_count)?;
+        ensure!(
+            !pitr_memtable_segments.contains_key(&plan.successor_memtable_id),
+            "V9 pending switch plan memtable {} is already occupied",
+            plan.successor_memtable_id
+        );
+        for plan_lane in plan.lanes.values() {
+            ensure!(
+                !seen_segments.contains(&plan_lane.successor_segment_id),
+                "V9 pending switch plan lane {} successor segment {} is already occupied",
+                plan_lane.lane_id,
+                plan_lane.successor_segment_id
+            );
+        }
         return Ok(V9SwitchRecoveryAction::ResumeFreeze { plan: plan.clone() });
     }
     let Some(plan) = &pitr_state.v9_installed_switch_plan else {
@@ -3114,31 +3194,24 @@ pub(crate) fn reconcile_v9_memtable_switch(
     plan.validate(pitr_state.wal_lane_count)?;
     let memtable_id = plan.successor_memtable_id;
     let base_segment_id = plan.successor_base_segment_id;
+    ensure!(
+        pitr_state.active_segment_id == Some(base_segment_id),
+        "V9 installed switch plan base segment {base_segment_id} disagrees with active segment {:?}",
+        pitr_state.active_segment_id
+    );
     let mapped_segment = pitr_memtable_segments.get(&memtable_id).copied();
-    let mapped_memtable = pitr_memtable_segments
+    let reverse_matches: Vec<usize> = pitr_memtable_segments
         .iter()
-        .find(|&(_, &seg_id)| seg_id == base_segment_id)
-        .map(|(&id, _)| id);
+        .filter_map(|(&id, &seg_id)| (seg_id == base_segment_id).then_some(id))
+        .collect();
 
-    if let Some(other_segment) = mapped_segment {
-        ensure!(
-            other_segment == base_segment_id,
-            "V9 switch plan memtable {memtable_id} maps to unexpected segment {other_segment} instead of {base_segment_id}"
-        );
-    }
-    if let Some(other_memtable) = mapped_memtable {
-        ensure!(
-            other_memtable == memtable_id,
-            "V9 switch plan segment {base_segment_id} maps to unexpected memtable {other_memtable} instead of {memtable_id}"
-        );
-    }
-    if mapped_segment == Some(base_segment_id) {
+    if mapped_segment == Some(base_segment_id) && reverse_matches == [memtable_id] {
         return Ok(V9SwitchRecoveryAction::AlreadyConsistent {
             memtable_id,
             base_segment_id,
         });
     }
-    if pitr_state.active_segment_id == Some(base_segment_id) {
+    if mapped_segment.is_none() && reverse_matches.is_empty() {
         return Ok(V9SwitchRecoveryAction::AppendMissingNewPitrMemtable {
             memtable_id,
             base_segment_id,
@@ -3146,10 +3219,9 @@ pub(crate) fn reconcile_v9_memtable_switch(
         });
     }
 
-    Ok(V9SwitchRecoveryAction::AlreadyConsistent {
-        memtable_id,
-        base_segment_id,
-    })
+    anyhow::bail!(
+        "V9 installed switch plan ({memtable_id} -> {base_segment_id}) conflicts with manifest mappings (forward={mapped_segment:?}, reverse={reverse_matches:?})"
+    );
 }
 
 impl ManifestRecord {
