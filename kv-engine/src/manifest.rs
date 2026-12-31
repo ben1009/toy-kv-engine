@@ -2861,6 +2861,47 @@ mod v8_compatibility_guard_tests {
         );
         assert!(Manifest::recover(&path).is_err());
 
+        // Truncated V9GenerationInstalled tail recovery must fail closed when
+        // manifest memtable mappings occupy planned successor IDs or duplicate
+        // a reverse segment mapping.
+        for conflicting_records in [
+            vec![ManifestRecord::NewPitrMemtable {
+                id: 4,
+                segment_id: 99,
+            }],
+            vec![ManifestRecord::NewPitrMemtable {
+                id: 99,
+                segment_id: 2,
+            }],
+            vec![ManifestRecord::NewPitrMemtable {
+                id: 99,
+                segment_id: 3,
+            }],
+            vec![
+                ManifestRecord::NewPitrMemtable {
+                    id: 101,
+                    segment_id: 200,
+                },
+                ManifestRecord::NewPitrMemtable {
+                    id: 102,
+                    segment_id: 200,
+                },
+            ],
+        ] {
+            let mut conflict_base = nonempty_base.clone();
+            for rec in conflicting_records {
+                conflict_base.push(serde_json::to_vec(&rec).unwrap());
+            }
+            let (_dir, path) = write_manifest_bytes(
+                &conflict_base,
+                &nonempty_install_bytes[..V9_GEN_DISCRIMINATOR.len() + 10],
+            );
+            assert!(
+                Manifest::recover(&path).is_err(),
+                "expected truncated V9GenerationInstalled recovery to reject conflicting memtable mappings"
+            );
+        }
+
         // 3. Reconcile V9 MemTable switch: all 4 outcomes + truncated NewPitrMemtable tail.
         let mut installed_bytes = nonempty_base;
         installed_bytes.push(nonempty_install_bytes);
@@ -4765,7 +4806,9 @@ impl Manifest {
             return false;
         }
 
-        let Some((pitr_state, _)) = Self::replay_pitr_state_and_memtables_for_tail(records) else {
+        let Some((pitr_state, pitr_memtable_segments)) =
+            Self::replay_pitr_state_and_memtables_for_tail(records)
+        else {
             return false;
         };
         if !matches!(
@@ -4774,12 +4817,11 @@ impl Manifest {
         ) {
             return false;
         }
-        let Some(plan) = pitr_state.v9_pending_switch_plan.clone() else {
+        let std::result::Result::Ok(V9SwitchRecoveryAction::ResumeFreeze { plan }) =
+            reconcile_v9_memtable_switch(&pitr_state, &pitr_memtable_segments)
+        else {
             return false;
         };
-        if plan.validate(pitr_state.wal_lane_count).is_err() {
-            return false;
-        }
         let Some(timeline_id) = pitr_state.timeline_id else {
             return false;
         };
