@@ -11163,8 +11163,28 @@ impl KvEngine {
                 .inner
                 .rotation_flush_stall
                 .start_phase(crate::rotation_flush_stall::StallPhaseId::V8SealPrepare);
+            // Broadcast stop to all lane incremental seal workers in parallel
+            // before per-lane preparation, keeping each lane's non-maintenance
+            // buffer reservations alive until that lane acquires its own
+            // maintenance reservation so there is no uncharged handoff window.
+            let mut incremental_outcomes =
+                active_memtable.take_v8_multi_lane_incremental_seal_states();
+            #[cfg(feature = "bench")]
+            let mut all_lanes_used_incremental = true;
+            #[cfg(feature = "bench")]
+            let mut first_fallback_reason =
+                crate::pitr::seal::V8IncrementalSealFallbackReason::None;
+            #[cfg(feature = "bench")]
+            let mut total_incremental_bg_scanned_bytes: u64 = 0;
+            #[cfg(feature = "bench")]
+            let mut total_incremental_rotation_tail_bytes: u64 = 0;
+            #[cfg(feature = "bench")]
+            let mut total_incremental_quota_pause_count: u64 = 0;
             let mut prepared_lanes = Vec::with_capacity(usize::from(lane_count));
             for lane_id in 0..lane_count {
+                let mut lane_outcome = incremental_outcomes
+                    .as_mut()
+                    .and_then(|map| map.remove(&lane_id));
                 let owner = multi_lane.lane(lane_id)?;
                 let res_owner = owner
                     .reservation_owner()
@@ -11307,6 +11327,14 @@ impl KvEngine {
                     .ok_or_else(|| {
                         anyhow!("multi-lane v8 seal reservation for lane {lane_id} was empty")
                     })?;
+                if let Some(outcome) = lane_outcome.as_mut()
+                    && let Some(inc) = outcome.completed.as_mut()
+                {
+                    // Rotation's maintenance reservation now covers this lane's
+                    // seal workspace; release its background non-maintenance
+                    // reservations so memory is not double-counted.
+                    inc.reservations.clear();
+                }
 
                 #[cfg(feature = "bench")]
                 let _read_hash_t0 = std::time::Instant::now();
@@ -11319,12 +11347,167 @@ impl KvEngine {
                     crate::pitr::seal::V8Seal::seal_read_buf_bytes(sealed_end),
                     wal,
                 );
-                let (seal, bytes) = crate::pitr::seal::build_v8_seal_from_reader(
-                    &mut wal_reader,
-                    sealed_end,
-                    active_boundary,
-                    predecessor,
-                )?;
+                let (seal, bytes, lane_inc_metrics) = match lane_outcome {
+                    None => {
+                        #[cfg(test)]
+                        self.inner
+                            .v8_seal_incremental_fallback_count
+                            .fetch_add(1, Ordering::Relaxed);
+                        let (seal, bytes) = crate::pitr::seal::build_v8_seal_from_reader(
+                            &mut wal_reader,
+                            sealed_end,
+                            active_boundary,
+                            predecessor,
+                        )?;
+                        (
+                            seal,
+                            bytes,
+                            crate::pitr::seal::V8IncrementalSealRotationMetrics {
+                                used_incremental: false,
+                                background_scanned_bytes: 0,
+                                rotation_tail_bytes: sealed_end,
+                                quota_pause_count: 0,
+                                fallback_reason:
+                                    crate::pitr::seal::V8IncrementalSealFallbackReason::DisabledOrMissing,
+                            },
+                        )
+                    }
+                    Some(outcome) => {
+                        let background_scanned_bytes = outcome.background_scanned_bytes;
+                        let quota_pause_count = outcome.quota_pause_count;
+                        match outcome.completed {
+                            None => {
+                                #[cfg(test)]
+                                self.inner
+                                    .v8_seal_incremental_fallback_count
+                                    .fetch_add(1, Ordering::Relaxed);
+                                let (seal, bytes) = crate::pitr::seal::build_v8_seal_from_reader(
+                                    &mut wal_reader,
+                                    sealed_end,
+                                    active_boundary,
+                                    predecessor,
+                                )?;
+                                let fallback_reason = if outcome.worker_failed {
+                                    crate::pitr::seal::V8IncrementalSealFallbackReason::WorkerError
+                                } else {
+                                    crate::pitr::seal::V8IncrementalSealFallbackReason::DisabledOrMissing
+                                };
+                                (
+                                    seal,
+                                    bytes,
+                                    crate::pitr::seal::V8IncrementalSealRotationMetrics {
+                                        used_incremental: false,
+                                        background_scanned_bytes,
+                                        rotation_tail_bytes: sealed_end,
+                                        quota_pause_count,
+                                        fallback_reason,
+                                    },
+                                )
+                            }
+                            Some(inc)
+                                if inc.wal_dev == metadata.dev()
+                                    && inc.wal_ino == metadata.ino()
+                                    && inc.state.header() == header =>
+                            {
+                                let cursor_before_finish = inc.state.cursor();
+                                match inc.state.finish(
+                                    &mut wal_reader,
+                                    sealed_end,
+                                    active_boundary,
+                                    predecessor,
+                                ) {
+                                    Ok((seal, bytes)) => {
+                                        #[cfg(test)]
+                                        self.inner
+                                            .v8_seal_incremental_hit_count
+                                            .fetch_add(1, Ordering::Relaxed);
+                                        (
+                                            seal,
+                                            bytes,
+                                            crate::pitr::seal::V8IncrementalSealRotationMetrics {
+                                                used_incremental: true,
+                                                background_scanned_bytes,
+                                                rotation_tail_bytes: sealed_end
+                                                    .saturating_sub(cursor_before_finish),
+                                                quota_pause_count,
+                                                fallback_reason:
+                                                    crate::pitr::seal::V8IncrementalSealFallbackReason::None,
+                                            },
+                                        )
+                                    }
+                                    Err(_) => {
+                                        #[cfg(test)]
+                                        self.inner
+                                            .v8_seal_incremental_fallback_count
+                                            .fetch_add(1, Ordering::Relaxed);
+                                        let (seal, bytes) =
+                                            crate::pitr::seal::build_v8_seal_from_reader(
+                                                &mut wal_reader,
+                                                sealed_end,
+                                                active_boundary,
+                                                predecessor,
+                                            )?;
+                                        (
+                                            seal,
+                                            bytes,
+                                            crate::pitr::seal::V8IncrementalSealRotationMetrics {
+                                                used_incremental: false,
+                                                background_scanned_bytes,
+                                                rotation_tail_bytes: sealed_end,
+                                                quota_pause_count,
+                                                fallback_reason:
+                                                    crate::pitr::seal::V8IncrementalSealFallbackReason::FinishError,
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                            Some(_inc) => {
+                                #[cfg(test)]
+                                self.inner
+                                    .v8_seal_incremental_fallback_count
+                                    .fetch_add(1, Ordering::Relaxed);
+                                let (seal, bytes) = crate::pitr::seal::build_v8_seal_from_reader(
+                                    &mut wal_reader,
+                                    sealed_end,
+                                    active_boundary,
+                                    predecessor,
+                                )?;
+                                (
+                                    seal,
+                                    bytes,
+                                    crate::pitr::seal::V8IncrementalSealRotationMetrics {
+                                        used_incremental: false,
+                                        background_scanned_bytes,
+                                        rotation_tail_bytes: sealed_end,
+                                        quota_pause_count,
+                                        fallback_reason:
+                                            crate::pitr::seal::V8IncrementalSealFallbackReason::IdentityMismatch,
+                                    },
+                                )
+                            }
+                        }
+                    }
+                };
+                #[cfg(not(feature = "bench"))]
+                let _ = lane_inc_metrics;
+                #[cfg(feature = "bench")]
+                {
+                    if !lane_inc_metrics.used_incremental {
+                        all_lanes_used_incremental = false;
+                        if first_fallback_reason
+                            == crate::pitr::seal::V8IncrementalSealFallbackReason::None
+                        {
+                            first_fallback_reason = lane_inc_metrics.fallback_reason;
+                        }
+                    }
+                    total_incremental_bg_scanned_bytes = total_incremental_bg_scanned_bytes
+                        .saturating_add(lane_inc_metrics.background_scanned_bytes);
+                    total_incremental_rotation_tail_bytes = total_incremental_rotation_tail_bytes
+                        .saturating_add(lane_inc_metrics.rotation_tail_bytes);
+                    total_incremental_quota_pause_count = total_incremental_quota_pause_count
+                        .saturating_add(lane_inc_metrics.quota_pause_count);
+                }
                 let seal_digest: [u8; 32] = sha2::Sha256::digest(&bytes).into();
                 #[cfg(feature = "bench")]
                 {
@@ -11921,9 +12104,6 @@ impl KvEngine {
             drop(_seal_total_guard);
             #[cfg(feature = "bench")]
             {
-                let _total_sealed_bytes: u64 = prepared_lanes.iter().fold(0_u64, |acc, lane| {
-                    acc.saturating_add(lane.seal.boundary.sealed_end)
-                });
                 self.inner.rotation_flush_stall.record_rotation_event(
                     crate::rotation_flush_stall::RotationEventSnapshot {
                         segment_id: lane0_segment_id,
@@ -11962,11 +12142,16 @@ impl KvEngine {
                         seal_total_ns: u64::try_from(_seal_total_elapsed.as_nanos())
                             .unwrap_or(u64::MAX),
                         archive_ns: 0,
-                        incremental_seal_hit: false,
-                        incremental_seal_background_scanned_bytes: 0,
-                        incremental_seal_rotation_tail_bytes: _total_sealed_bytes,
-                        incremental_seal_quota_pause_count: 0,
-                        incremental_seal_fallback_reason: "multi_lane_not_implemented",
+                        incremental_seal_hit: all_lanes_used_incremental,
+                        incremental_seal_background_scanned_bytes:
+                            total_incremental_bg_scanned_bytes,
+                        incremental_seal_rotation_tail_bytes: total_incremental_rotation_tail_bytes,
+                        incremental_seal_quota_pause_count: total_incremental_quota_pause_count,
+                        incremental_seal_fallback_reason: if all_lanes_used_incremental {
+                            crate::pitr::seal::V8IncrementalSealFallbackReason::None.as_str()
+                        } else {
+                            first_fallback_reason.as_str()
+                        },
                         archive_async_enqueued: false,
                         archive_queue_depth_at_enqueue: 0,
                         archive_backpressure_wait_ns: 0,
@@ -59594,12 +59779,14 @@ mod tests {
         assert!(ev0.seal_start_successor_workers_ns > 0, "{ev0:?}");
         assert!(ev0.install_successor_ns > 0, "{ev0:?}");
         assert!(ev0.archive_ns > 0, "{ev0:?}");
-        assert!(!ev0.incremental_seal_hit, "{ev0:?}");
-        assert!(ev0.incremental_seal_rotation_tail_bytes > 0, "{ev0:?}");
-        assert_eq!(
-            ev0.incremental_seal_fallback_reason,
-            "multi_lane_not_implemented"
-        );
+        if crate::pitr::seal::v8_incremental_seal_enabled_from_env() {
+            assert!(ev0.incremental_seal_hit, "{ev0:?}");
+            assert_eq!(ev0.incremental_seal_fallback_reason, "none");
+        } else {
+            assert!(!ev0.incremental_seal_hit, "{ev0:?}");
+            assert!(ev0.incremental_seal_rotation_tail_bytes > 0, "{ev0:?}");
+            assert_eq!(ev0.incremental_seal_fallback_reason, "disabled_or_missing");
+        }
         assert!(ev0.archive_async_enqueued, "{ev0:?}");
 
         let events_before_rp = snap.rotation_events.len();
@@ -69357,6 +69544,507 @@ mod tests {
         assert_eq!(
             final_open.get(b"after-kill")?.as_deref(),
             Some(b"alive".as_slice())
+        );
+        final_open.close()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn multi_lane_v8_incremental_seal_4l2w_sustained_rotations_hit_and_verify() -> anyhow::Result<()>
+    {
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let lane_dirs = vec![dir.path().join("lane0"), dir.path().join("lane1")];
+        let opts = LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo.clone()),
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            wal_v8_lane_count: 4,
+            wal_v8_lane_dirs: lane_dirs.clone(),
+            ..LsmStorageOptions::default_for_test()
+        };
+        let engine = crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+            KvEngine::open_with_wal_io_mode(&db, opts.clone(), crate::wal::WalIoMode::Parallel)
+        });
+        let engine = match engine {
+            Ok(engine) => engine,
+            Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                eprintln!("skipping 4L2W incremental seal test (io_uring unavailable): {error:#}");
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+            engine.enable_pitr(crate::pitr::api::PitrOptions {
+                repository: repo,
+                config: crate::pitr::api::PersistedPitrConfig {
+                    archive_interval: std::time::Duration::from_secs(3600),
+                    max_segment_bytes: 256 * 1024,
+                    max_unarchived_bytes: 8 * 1024 * 1024,
+                    max_source_spool_bytes: 16 * 1024 * 1024,
+                },
+                runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+            })
+        })?;
+        // Pause archiver so sealed WAL/sidecars stay on disk for byte-for-byte
+        // verification against `build_v8_seal_from_reader` before calling
+        // `create_recovery_point()`.
+        let saved_archiver = engine.pitr_archiver.lock().take();
+
+        let ledger = engine
+            .inner
+            .state
+            .load()
+            .memtable
+            .v8_multi_lane()
+            .expect("multi-lane WAL")
+            .lane(0)?
+            .reservation_owner()
+            .expect("lane 0 owner")
+            .image_owner()
+            .retained_resources()
+            .expect("retained resources")
+            .ledger()
+            .clone();
+
+        let value = vec![b'i'; 8 * 1024];
+        let mut expected = std::collections::BTreeMap::new();
+        for i in 0..220_u32 {
+            let key = format!("ml-inc-{i:04}").into_bytes();
+            expected.insert(key, value.clone());
+        }
+        std::thread::scope(|s| -> anyhow::Result<()> {
+            let mut handles = Vec::new();
+            for tid in 0..8_u32 {
+                let engine = &engine;
+                let value = &value;
+                handles.push(s.spawn(move || -> anyhow::Result<()> {
+                    for i in (tid..220_u32).step_by(8) {
+                        engine.put(format!("ml-inc-{i:04}").as_bytes(), value)?;
+                    }
+                    Ok(())
+                }));
+            }
+            for h in handles {
+                h.join().expect("writer thread panicked")?;
+            }
+            Ok(())
+        })?;
+
+        // Verify retained sealed sidecars on disk match a fresh full seal build
+        // byte-for-byte before restoring the archiver.
+        let state = engine.pitr_manifest_state.lock().clone();
+        let mut verified_sidecars = 0_usize;
+        for (&seg_id, obligation) in &state.obligations {
+            if let Some(boundary) = obligation.immutable_boundary {
+                let active = boundary.active;
+                let wal_path = crate::wal::v8::multi_lane::lane_wal_path(
+                    &db,
+                    &lane_dirs,
+                    active.lane_id,
+                    seg_id,
+                );
+                let seal_path = crate::wal::v8::multi_lane::lane_seal_path(
+                    &db,
+                    &lane_dirs,
+                    active.lane_id,
+                    seg_id,
+                );
+                if wal_path.exists() && seal_path.exists() {
+                    let sidecar_bytes = std::fs::read(&seal_path)?;
+                    let sealed_end = boundary.sealed_end;
+                    let decoded = crate::pitr::seal::V8Seal::decode(&sidecar_bytes, sealed_end)?;
+                    let mut reader = std::fs::File::open(&wal_path)?;
+                    let (_, rebuilt_bytes) = crate::pitr::seal::build_v8_seal_from_reader(
+                        &mut reader,
+                        sealed_end,
+                        active,
+                        decoded.header.predecessor,
+                    )?;
+                    assert_eq!(
+                        sidecar_bytes, rebuilt_bytes,
+                        "sidecar mismatch on lane {} segment {seg_id}",
+                        active.lane_id
+                    );
+                    verified_sidecars += 1;
+                }
+            }
+        }
+        assert!(verified_sidecars >= 4, "expected retained sealed sidecars");
+
+        // Write small tail keys from 8 threads so every lane receives durable
+        // frames in the current active generation, then assert all 4 background
+        // incremental scanners make progress before the recovery-point rotation.
+        for i in 0..64_u32 {
+            expected.insert(
+                format!("ml-inc-tail-{i:04}").into_bytes(),
+                b"tail-value".to_vec(),
+            );
+        }
+        std::thread::scope(|s| -> anyhow::Result<()> {
+            let mut handles = Vec::new();
+            for tid in 0..8_u32 {
+                let engine = &engine;
+                handles.push(s.spawn(move || -> anyhow::Result<()> {
+                    for i in (tid..64_u32).step_by(8) {
+                        engine.put(format!("ml-inc-tail-{i:04}").as_bytes(), b"tail-value")?;
+                    }
+                    Ok(())
+                }));
+            }
+            for h in handles {
+                h.join().expect("tail writer thread panicked")?;
+            }
+            Ok(())
+        })?;
+        if crate::pitr::seal::v8_incremental_seal_enabled_from_env() {
+            let active = engine.inner.state.load().memtable.clone();
+            assert!(
+                active.wait_for_v8_multi_lane_incremental_seal_scanned(
+                    1,
+                    std::time::Duration::from_secs(5),
+                ),
+                "expected all 4 lanes to scan durable frames in the background"
+            );
+        }
+        *engine.pitr_archiver.lock() = saved_archiver;
+        assert!(matches!(
+            engine.create_recovery_point()?,
+            crate::pitr::api::RecoveryPointOutcome::Durable(_)
+        ));
+
+        let rotations = engine
+            .inner
+            .v8_multi_lane_rotation_count
+            .load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            rotations >= 2,
+            "expected multiple rotations, got {rotations}"
+        );
+        if crate::pitr::seal::v8_incremental_seal_enabled_from_env() {
+            assert_eq!(
+                engine
+                    .inner
+                    .v8_seal_incremental_hit_count
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                usize::try_from(rotations)? * 4
+            );
+            assert_eq!(
+                engine
+                    .inner
+                    .v8_seal_incremental_fallback_count
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                0
+            );
+            #[cfg(feature = "bench")]
+            {
+                let snap = engine.rotation_flush_stall_snapshot();
+                assert!(!snap.rotation_events.is_empty());
+                assert!(snap.rotation_events.iter().all(|ev| {
+                    ev.incremental_seal_hit && ev.incremental_seal_fallback_reason == "none"
+                }));
+                assert!(
+                    snap.rotation_events
+                        .iter()
+                        .any(|ev| ev.incremental_seal_background_scanned_bytes > 0)
+                );
+            }
+        }
+
+        engine.close()?;
+        assert_eq!(ledger.snapshot().buffer_memory_bytes, 0);
+
+        let reopened = crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+            KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel)
+        })?;
+        for (key, value) in &expected {
+            assert_eq!(reopened.get(key)?.as_deref(), Some(value.as_slice()));
+        }
+        reopened.close()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn multi_lane_v8_incremental_seal_fallback_when_workers_absent() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let lane_dirs = vec![dir.path().join("lane0"), dir.path().join("lane1")];
+        let opts = LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo.clone()),
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            wal_v8_lane_count: 4,
+            wal_v8_lane_dirs: lane_dirs,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let engine = crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+            KvEngine::open_with_wal_io_mode(&db, opts.clone(), crate::wal::WalIoMode::Parallel)
+        });
+        let engine = match engine {
+            Ok(engine) => engine,
+            Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                eprintln!(
+                    "skipping 4L2W incremental seal fallback test (io_uring unavailable): {error:#}"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+            engine.enable_pitr(crate::pitr::api::PitrOptions {
+                repository: repo,
+                config: crate::pitr::api::PersistedPitrConfig {
+                    archive_interval: std::time::Duration::from_secs(3600),
+                    max_segment_bytes: 1024 * 1024,
+                    max_unarchived_bytes: 8 * 1024 * 1024,
+                    max_source_spool_bytes: 16 * 1024 * 1024,
+                },
+                runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+            })
+        })?;
+
+        for i in 0..32_u32 {
+            engine.put(format!("fb-{i:04}").as_bytes(), b"fallback-value")?;
+        }
+        // Deterministically simulate missing workers without mutating
+        // process-global environment variables.
+        let _ = engine
+            .inner
+            .state
+            .load()
+            .memtable
+            .take_v8_multi_lane_incremental_seal_states();
+        assert_eq!(
+            engine
+                .inner
+                .v8_multi_lane_rotation_count
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "unexpected rotation before create_recovery_point"
+        );
+        assert!(matches!(
+            engine.create_recovery_point()?,
+            crate::pitr::api::RecoveryPointOutcome::Durable(_)
+        ));
+        assert_eq!(
+            engine
+                .inner
+                .v8_seal_incremental_fallback_count
+                .load(std::sync::atomic::Ordering::Relaxed),
+            4
+        );
+        assert_eq!(
+            engine
+                .inner
+                .v8_seal_incremental_hit_count
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        #[cfg(feature = "bench")]
+        {
+            let snap = engine.rotation_flush_stall_snapshot();
+            let ev = snap
+                .rotation_events
+                .last()
+                .copied()
+                .expect("rotation event");
+            assert!(!ev.incremental_seal_hit, "{ev:?}");
+            assert_eq!(ev.incremental_seal_fallback_reason, "disabled_or_missing");
+        }
+
+        // The successor generation spawns fresh workers so the next rotation
+        // hits incremental sealing cleanly.
+        for i in 32..64_u32 {
+            engine.put(format!("fb-{i:04}").as_bytes(), b"post-fallback-value")?;
+        }
+        assert!(matches!(
+            engine.create_recovery_point()?,
+            crate::pitr::api::RecoveryPointOutcome::Durable(_)
+        ));
+        if crate::pitr::seal::v8_incremental_seal_enabled_from_env() {
+            assert_eq!(
+                engine
+                    .inner
+                    .v8_seal_incremental_hit_count
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                4
+            );
+        }
+        engine.close()?;
+
+        let reopened = crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+            KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel)
+        })?;
+        for i in 0..32_u32 {
+            assert_eq!(
+                reopened.get(format!("fb-{i:04}").as_bytes())?.as_deref(),
+                Some(b"fallback-value".as_slice())
+            );
+        }
+        for i in 32..64_u32 {
+            assert_eq!(
+                reopened.get(format!("fb-{i:04}").as_bytes())?.as_deref(),
+                Some(b"post-fallback-value".as_slice())
+            );
+        }
+        reopened.close()?;
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "chaos-testing"))]
+    #[test]
+    fn failpoint_multi_lane_incremental_seal_crash_recovery_resumes_and_restarts_workers()
+    -> anyhow::Result<()> {
+        const CHILD_DIR_ENV: &str = "TOYKV_TEST_ML_INC_CRASH_DIR";
+        const TEST_NAME: &str = "lsm_storage::tests::failpoint_multi_lane_incremental_seal_crash_recovery_resumes_and_restarts_workers";
+
+        if let Some(child_dir) = std::env::var_os(CHILD_DIR_ENV) {
+            let child_dir = std::path::PathBuf::from(child_dir);
+            let db = child_dir.join("db");
+            let repo = child_dir.join("repo");
+            let lane_dirs = vec![child_dir.join("lane0"), child_dir.join("lane1")];
+            let skip_marker = child_dir.join("skip.marker");
+            let opts = LsmStorageOptions {
+                enable_wal: true,
+                pitr_repository: Some(repo.clone()),
+                pitr_writer_format: crate::PitrWriterFormat::V8,
+                wal_v8_lane_count: 4,
+                wal_v8_lane_dirs: lane_dirs,
+                ..LsmStorageOptions::default_for_test()
+            };
+            let engine = crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+                KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel)
+            });
+            let engine = match engine {
+                Ok(engine) => engine,
+                Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                    std::fs::write(&skip_marker, format!("{error:#}"))?;
+                    std::process::exit(0);
+                }
+                Err(error) => return Err(error),
+            };
+            crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+                engine.enable_pitr(crate::pitr::api::PitrOptions {
+                    repository: repo,
+                    config: crate::pitr::api::PersistedPitrConfig {
+                        archive_interval: std::time::Duration::from_secs(3600),
+                        max_segment_bytes: 256 * 1024,
+                        max_unarchived_bytes: 8 * 1024 * 1024,
+                        max_source_spool_bytes: 16 * 1024 * 1024,
+                    },
+                    runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+                })
+            })?;
+            let _scenario = crate::chaos::failpoint::FailScenario::setup();
+            fail::cfg("pitr.multi_lane_after_seal_started", "return")
+                .map_err(anyhow::Error::msg)?;
+            let value = vec![b'r'; 8 * 1024];
+            let mut hit = false;
+            let mut ok_count = 0_u32;
+            for i in 0..256_u32 {
+                match engine.put(format!("inc-cr-{i:04}").as_bytes(), &value) {
+                    Ok(()) => ok_count += 1,
+                    Err(err) => {
+                        assert!(
+                            format!("{err:#}").contains("MultiLaneSealStarted"),
+                            "unexpected failure: {err:#}"
+                        );
+                        hit = true;
+                        break;
+                    }
+                }
+            }
+            fail::remove("pitr.multi_lane_after_seal_started");
+            assert!(hit, "must hit pitr.multi_lane_after_seal_started");
+            std::fs::write(child_dir.join("count.txt"), ok_count.to_string())?;
+            std::mem::forget(engine);
+            std::process::exit(0);
+        }
+
+        let dir = tempdir()?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .arg("--exact")
+            .arg(TEST_NAME)
+            .env(CHILD_DIR_ENV, dir.path())
+            .output()?;
+        assert!(
+            status.status.success(),
+            "child failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&status.stdout),
+            String::from_utf8_lossy(&status.stderr)
+        );
+        if dir.path().join("skip.marker").exists() {
+            return Ok(());
+        }
+        let ok_count: u32 = std::fs::read_to_string(dir.path().join("count.txt"))?
+            .trim()
+            .parse()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let lane_dirs = vec![dir.path().join("lane0"), dir.path().join("lane1")];
+        let opts = LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo.clone()),
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            wal_v8_lane_count: 4,
+            wal_v8_lane_dirs: lane_dirs,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let reopened = crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+            KvEngine::open_with_wal_io_mode(&db, opts.clone(), crate::wal::WalIoMode::Parallel)
+        })?;
+        let _ = reopened.resume_pitr(&repo)?;
+        let ledger = reopened
+            .inner
+            .state
+            .load()
+            .memtable
+            .v8_multi_lane()
+            .expect("multi-lane WAL")
+            .lane(0)?
+            .reservation_owner()
+            .expect("lane 0 owner")
+            .image_owner()
+            .retained_resources()
+            .expect("retained resources")
+            .ledger()
+            .clone();
+        let value = vec![b'r'; 8 * 1024];
+        for i in 0..ok_count {
+            assert_eq!(
+                reopened
+                    .get(format!("inc-cr-{i:04}").as_bytes())?
+                    .as_deref(),
+                Some(value.as_slice())
+            );
+        }
+        reopened.put(b"after-resume", b"ok")?;
+        assert!(matches!(
+            reopened.create_recovery_point()?,
+            crate::pitr::api::RecoveryPointOutcome::Durable(_)
+        ));
+        if crate::pitr::seal::v8_incremental_seal_enabled_from_env() {
+            assert!(
+                reopened
+                    .inner
+                    .v8_seal_incremental_hit_count
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    >= 4
+            );
+        }
+        reopened.close()?;
+        assert_eq!(ledger.snapshot().buffer_memory_bytes, 0);
+
+        let final_open = crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+            KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel)
+        })?;
+        assert_eq!(
+            final_open.get(b"after-resume")?.as_deref(),
+            Some(b"ok".as_slice())
         );
         final_open.close()?;
         Ok(())
