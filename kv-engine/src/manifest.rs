@@ -3115,6 +3115,30 @@ mod v8_compatibility_guard_tests {
         let (_dir, path) = write_manifest_bytes(freeze_base, &bad_bytes[..bad_bytes.len() - 1]);
         assert!(Manifest::recover(&path).is_err());
 
+        // Digest array complete but truncated right before `}}` or between `}` and `}`.
+        const ANCHOR_KEY: &[u8] = b"\"logical_anchor_digest\":[";
+        let anchor_key_pos = bad_bytes
+            .windows(ANCHOR_KEY.len())
+            .position(|w| w == ANCHOR_KEY)
+            .expect("lane 0 logical_anchor_digest key present");
+        let close_bracket = anchor_key_pos
+            + ANCHOR_KEY.len()
+            + bad_bytes[anchor_key_pos + ANCHOR_KEY.len()..]
+                .iter()
+                .position(|&b| b == b']')
+                .expect("lane 0 logical_anchor_digest closing bracket present");
+        assert_eq!(&bad_bytes[close_bracket + 1..close_bracket + 3], b"}}");
+        let (_dir, path) = write_manifest_bytes(freeze_base, &bad_bytes[..=close_bracket]);
+        assert!(
+            Manifest::recover(&path).is_err(),
+            "corrupted digest truncated before `}}}}` must be rejected"
+        );
+        let (_dir, path) = write_manifest_bytes(freeze_base, &bad_bytes[..=close_bracket + 1]);
+        assert!(
+            Manifest::recover(&path).is_err(),
+            "corrupted digest truncated after first `}}` must be rejected"
+        );
+
         let mut bad_sealed_end: ManifestRecord = serde_json::from_slice(freeze_bytes).unwrap();
         if let ManifestRecord::Pitr(PitrManifestRecord::V9FreezeStarted { lanes, .. }) =
             &mut bad_sealed_end
@@ -5034,7 +5058,9 @@ impl Manifest {
     fn is_recoverable_v9_lifecycle_tail(records: &[ManifestRecord], tail: &[u8]) -> bool {
         use std::collections::HashSet;
 
-        use crate::pitr::manifest::{ObligationState, PitrMode, PitrWalFormat, V9FreezeStartEntry};
+        use crate::pitr::manifest::{
+            LogicalFrozenBoundary, ObligationState, PitrMode, PitrWalFormat,
+        };
         use crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE;
         use crate::wal::v9::{WAL_V9_FRAME_LEN, WAL_V9_HEADER_KNOWN_FLAGS};
 
@@ -5246,7 +5272,6 @@ impl Manifest {
             }
             let lane_key = format!("\"{lane_id}\":");
             step_or_return!(match_literal(&mut rest, lane_key.as_bytes()));
-            let entry_start = rest;
             let std::result::Result::Ok(active_json) = serde_json::to_string(&active) else {
                 return false;
             };
@@ -5256,19 +5281,33 @@ impl Manifest {
                 active.segment_id
             );
             step_or_return!(match_literal(&mut rest, entry_prefix.as_bytes()));
+            let frontier_start = rest;
             step_or_return!(match_u8_array(&mut rest, 32));
+            let frontier_bytes = &frontier_start[..frontier_start.len() - rest.len()];
             step_or_return!(match_literal(&mut rest, b",\"logical_anchor_digest\":"));
+            let anchor_start = rest;
             step_or_return!(match_u8_array(&mut rest, 32));
-            step_or_return!(match_literal(&mut rest, b"}}"));
-            let entry_bytes = &entry_start[..entry_start.len() - rest.len()];
-            let std::result::Result::Ok(entry) =
-                serde_json::from_slice::<V9FreezeStartEntry>(entry_bytes)
+            let anchor_bytes = &anchor_start[..anchor_start.len() - rest.len()];
+            let (
+                std::result::Result::Ok(terminal_frontier_digest),
+                std::result::Result::Ok(logical_anchor_digest),
+            ) = (
+                serde_json::from_slice::<[u8; 32]>(frontier_bytes),
+                serde_json::from_slice::<[u8; 32]>(anchor_bytes),
+            )
             else {
                 return false;
             };
-            if entry.frozen_boundary.verify_digest(predecessor).is_err() {
+            let frozen_boundary = LogicalFrozenBoundary {
+                active,
+                sealed_end,
+                terminal_frontier_digest,
+                logical_anchor_digest,
+            };
+            if frozen_boundary.verify_digest(predecessor).is_err() {
                 return false;
             }
+            step_or_return!(match_literal(&mut rest, b"}}"));
         }
 
         step_or_return!(match_literal(
