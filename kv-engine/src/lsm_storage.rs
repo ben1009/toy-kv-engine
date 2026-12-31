@@ -2270,6 +2270,8 @@ pub(crate) struct LsmStorageInner {
     v8_multi_lane_after_unlock_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
     pub(crate) compaction_entered_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    pub(crate) compaction_pre_publish_hash_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     flush_pressure_requested: AtomicBool,
     flush_post_publish_snapshot_pending: AtomicBool,
     flush_wakeup_notify: Arc<tokio::sync::Notify>,
@@ -21743,6 +21745,8 @@ impl LsmStorageInner {
             v8_multi_lane_after_unlock_hook: Mutex::new(None),
             #[cfg(test)]
             compaction_entered_hook: Mutex::new(None),
+            #[cfg(test)]
+            compaction_pre_publish_hash_hook: Mutex::new(None),
             flush_pressure_requested: AtomicBool::new(false),
             flush_post_publish_snapshot_pending: AtomicBool::new(false),
             flush_wakeup_notify: Arc::new(tokio::sync::Notify::new()),

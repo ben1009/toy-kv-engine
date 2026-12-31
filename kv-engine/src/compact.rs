@@ -1682,9 +1682,59 @@ impl LsmStorageInner {
         new_ssts: &[Arc<SsTable>],
         new_range_only_ssts: &[Arc<SsTable>],
     ) {
+        let mut removed_ids = HashSet::with_capacity(new_ssts.len() + new_range_only_ssts.len());
         for sst in new_ssts.iter().chain(new_range_only_ssts.iter()) {
-            let _ = std::fs::remove_file(self.path_of_sst(sst.sst_id()));
+            let sst_id = sst.sst_id();
+            removed_ids.insert(sst_id);
+            let _ = std::fs::remove_file(self.path_of_sst(sst_id));
         }
+        if !removed_ids.is_empty() {
+            self.block_cache.invalidate_ssts(&removed_ids);
+        }
+    }
+
+    fn prepare_compaction_outputs_for_publish(
+        &self,
+        new_ssts: &[Arc<SsTable>],
+        new_range_only_ssts: &[Arc<SsTable>],
+        compact_vlog_ids: &[u32],
+        apply_filters: bool,
+    ) -> Result<Option<Vec<crate::manifest::ImmutableFileMetadata>>> {
+        if apply_filters
+            && self
+                .mvcc
+                .as_ref()
+                .is_some_and(|m| !m.can_publish_filter_deletion())
+        {
+            self.remove_orphan_compaction_outputs(new_ssts, new_range_only_ssts);
+            return Ok(None);
+        }
+
+        let all_output_sst_ids: Vec<usize> = new_ssts
+            .iter()
+            .chain(new_range_only_ssts.iter())
+            .map(|sst| sst.sst_id())
+            .collect();
+
+        let prepared = (|| -> Result<Vec<crate::manifest::ImmutableFileMetadata>> {
+            self.sync_dir()?;
+            self.hash_immutable_file_metadata(&all_output_sst_ids, compact_vlog_ids)
+        })();
+
+        let output_metadata = match prepared {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                self.remove_orphan_compaction_outputs(new_ssts, new_range_only_ssts);
+                return Err(error);
+            }
+        };
+
+        #[cfg(test)]
+        if let Some(hook) = self.compaction_pre_publish_hash_hook.lock().clone() {
+            hook();
+        }
+
+        Ok(Some(output_metadata))
     }
 
     fn publish_force_full_compaction_result(
@@ -1696,6 +1746,18 @@ impl LsmStorageInner {
         compact_vlog_ids: &[u32],
         apply_filters: bool,
     ) -> Result<Option<Vec<usize>>> {
+        // Sync the data directory and hash immutable outputs before acquiring
+        // `state_lock`, matching the flush Phase 2/3 publication pattern.
+        let Some(new_metadata) = self.prepare_compaction_outputs_for_publish(
+            new_ssts,
+            new_range_only_ssts,
+            compact_vlog_ids,
+            apply_filters,
+        )?
+        else {
+            return Ok(None);
+        };
+
         #[cfg(feature = "bench")]
         let (_state_trace, _state_lock) = self.rotation_flush_stall.lock_tracked(
             &self.state_lock,
@@ -1792,21 +1854,11 @@ impl LsmStorageInner {
                         && live_vlog_ids.contains(&(metadata.file_id as u32)))
             });
         }
-        let new_metadata = self.hash_immutable_file_metadata(
-            &new_sst_ids
-                .iter()
-                .chain(new_ro_ids.iter())
-                .copied()
-                .collect::<Vec<_>>(),
-            compact_vlog_ids,
-        )?;
         snapshot.merge_immutable_file_metadata(new_metadata.clone())?;
         let l0_rm = ssts_to_compact.0.iter().collect::<HashSet<_>>();
         // might have new l0 insert into snapshot.l0_sstables during compact
         snapshot.l0_sstables.retain(|id| !l0_rm.contains(id));
         snapshot.refresh_sst_stats();
-
-        self.sync_dir()?;
 
         #[cfg(feature = "chaos-testing")]
         {
@@ -2092,6 +2144,18 @@ impl LsmStorageInner {
         let input_range_only_ids =
             self.collect_input_range_only_ids(t, target_level, &input_sst_ids);
 
+        // Sync the data directory and hash immutable outputs before acquiring
+        // `state_lock`, matching the flush Phase 2/3 publication pattern.
+        let Some(output_metadata) = self.prepare_compaction_outputs_for_publish(
+            &new_ssts,
+            &new_range_only_ssts,
+            &compact_vlog_ids,
+            apply_filters,
+        )?
+        else {
+            return Ok(());
+        };
+
         let rm_sst_ids = {
             #[cfg(feature = "bench")]
             let (_state_trace, _state_lock) = self.rotation_flush_stall.lock_tracked(
@@ -2196,18 +2260,9 @@ impl LsmStorageInner {
                             && live_vlog_ids.contains(&(metadata.file_id as u32)))
                 });
             }
-            let output_metadata = self.hash_immutable_file_metadata(
-                &new_sst_ids
-                    .iter()
-                    .chain(new_range_only_sst_ids.iter())
-                    .copied()
-                    .collect::<Vec<_>>(),
-                &compact_vlog_ids,
-            )?;
             snapshot.merge_immutable_file_metadata(output_metadata.clone())?;
 
             snapshot.refresh_sst_stats();
-            self.sync_dir()?;
 
             #[cfg(feature = "chaos-testing")]
             {
@@ -2352,6 +2407,7 @@ impl LsmStorageInner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytes::Bytes;
     use tempfile::tempdir;
 
     use crate::{
@@ -3291,5 +3347,245 @@ mod tests {
     #[test]
     fn test_compaction_controller_flush_to_l0() {
         assert!(CompactionController::NoCompaction.flush_to_l0());
+    }
+
+    fn flush_memtable_for_test(storage: &LsmStorageInner) {
+        let state_lock = storage.state_lock.lock();
+        storage.force_freeze_memtable(&state_lock).unwrap();
+        drop(state_lock);
+        storage.force_flush_next_imm_memtable().unwrap();
+    }
+
+    fn list_sst_files(dir: &std::path::Path) -> std::collections::BTreeSet<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| {
+                let name = entry.ok()?.file_name().into_string().ok()?;
+                name.ends_with(".sst").then_some(name)
+            })
+            .collect()
+    }
+
+    fn leveled_test_options() -> LsmStorageOptions {
+        LsmStorageOptions {
+            compaction_options: CompactionOptions::Leveled(LeveledCompactionOptions {
+                level_size_multiplier: 2,
+                level0_file_num_compaction_trigger: 2,
+                max_levels: 3,
+                base_level_size_mb: 1,
+            }),
+            ..LsmStorageOptions::default_for_test()
+        }
+    }
+
+    #[test]
+    fn publish_compaction_task_prepares_metadata_outside_state_lock() {
+        use std::{sync::mpsc, time::Duration};
+
+        let dir = tempdir().unwrap();
+        let storage = Arc::new(LsmStorageInner::open(&dir, leveled_test_options()).unwrap());
+
+        storage.put(b"k1", b"v1").unwrap();
+        flush_memtable_for_test(&storage);
+        storage.put(b"k2", b"v2").unwrap();
+        flush_memtable_for_test(&storage);
+
+        let task = storage
+            .compaction_controller
+            .generate_compaction_task(storage.state.load().as_ref())
+            .expect("expected leveled compaction task");
+
+        let (hashed_tx, hashed_rx) = mpsc::channel();
+        let hashed_tx = Arc::new(parking_lot::Mutex::new(Some(hashed_tx)));
+        *storage.compaction_pre_publish_hash_hook.lock() = Some(Arc::new(move || {
+            if let Some(tx) = hashed_tx.lock().take() {
+                let _ = tx.send(());
+            }
+        }));
+
+        // Hold `state_lock` across the worker's directory sync and metadata
+        // hashing phase to prove neither step acquires `state_lock`.
+        let state_guard = storage.state_lock.lock();
+        let worker_storage = Arc::clone(&storage);
+        let worker = std::thread::spawn(move || worker_storage.publish_compaction_task(&task));
+
+        hashed_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("compaction must sync and hash outputs without holding state_lock");
+        drop(state_guard);
+
+        worker.join().unwrap().unwrap();
+        *storage.compaction_pre_publish_hash_hook.lock() = None;
+
+        let state = storage.state.load();
+        let output_sst_ids: Vec<usize> = state
+            .levels
+            .iter()
+            .flat_map(|(_, ids)| ids.iter().copied())
+            .collect();
+        assert!(!output_sst_ids.is_empty());
+        for sst_id in output_sst_ids {
+            assert!(
+                state.immutable_file_metadata.iter().any(|meta| {
+                    meta.kind == crate::manifest::ImmutableFileKind::Sst
+                        && meta.file_id == sst_id as u64
+                }),
+                "missing immutable metadata for compacted SST {sst_id}"
+            );
+        }
+        drop(state);
+        drop(storage);
+
+        let reopened = LsmStorageInner::open(&dir, leveled_test_options()).unwrap();
+        assert_eq!(
+            reopened.get(b"k1").unwrap(),
+            Some(Bytes::from_static(b"v1"))
+        );
+        assert_eq!(
+            reopened.get(b"k2").unwrap(),
+            Some(Bytes::from_static(b"v2"))
+        );
+    }
+
+    #[test]
+    fn force_full_compaction_prepares_metadata_outside_state_lock() {
+        use std::{sync::mpsc, time::Duration};
+
+        let dir = tempdir().unwrap();
+        let storage = Arc::new(LsmStorageInner::open(&dir, leveled_test_options()).unwrap());
+
+        storage.put(b"a1", b"va1").unwrap();
+        flush_memtable_for_test(&storage);
+        storage.put(b"a2", b"va2").unwrap();
+        flush_memtable_for_test(&storage);
+
+        let (hashed_tx, hashed_rx) = mpsc::channel();
+        let hashed_tx = Arc::new(parking_lot::Mutex::new(Some(hashed_tx)));
+        *storage.compaction_pre_publish_hash_hook.lock() = Some(Arc::new(move || {
+            if let Some(tx) = hashed_tx.lock().take() {
+                let _ = tx.send(());
+            }
+        }));
+
+        let state_guard = storage.state_lock.lock();
+        let worker_storage = Arc::clone(&storage);
+        let worker = std::thread::spawn(move || worker_storage.force_full_compaction());
+
+        hashed_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("force_full_compaction must sync and hash outputs without holding state_lock");
+        drop(state_guard);
+
+        worker.join().unwrap().unwrap();
+        *storage.compaction_pre_publish_hash_hook.lock() = None;
+
+        let state = storage.state.load();
+        assert!(!state.levels[0].1.is_empty());
+        for &sst_id in &state.levels[0].1 {
+            assert!(
+                state.immutable_file_metadata.iter().any(|meta| {
+                    meta.kind == crate::manifest::ImmutableFileKind::Sst
+                        && meta.file_id == sst_id as u64
+                }),
+                "missing immutable metadata for force-full compacted SST {sst_id}"
+            );
+        }
+        drop(state);
+        drop(storage);
+
+        let reopened = LsmStorageInner::open(&dir, leveled_test_options()).unwrap();
+        assert_eq!(
+            reopened.get(b"a1").unwrap(),
+            Some(Bytes::from_static(b"va1"))
+        );
+        assert_eq!(
+            reopened.get(b"a2").unwrap(),
+            Some(Bytes::from_static(b"va2"))
+        );
+    }
+
+    #[test]
+    fn publish_compaction_task_aborts_on_post_hash_reader_without_leaking_orphans() {
+        use std::{sync::mpsc, time::Duration};
+
+        let dir = tempdir().unwrap();
+        let options = LsmStorageOptions {
+            compaction_options: CompactionOptions::Leveled(LeveledCompactionOptions {
+                level_size_multiplier: 2,
+                level0_file_num_compaction_trigger: 2,
+                max_levels: 1,
+                base_level_size_mb: 1,
+            }),
+            enable_cache_backfill: true,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let storage = Arc::new(LsmStorageInner::open(&dir, options).unwrap());
+
+        storage.put(b"old:drop", b"v1").unwrap();
+        flush_memtable_for_test(&storage);
+        storage
+            .add_compaction_filter(crate::lsm_storage::CompactionFilterRequest::prefix(
+                Bytes::from_static(b"old:"),
+            ))
+            .unwrap();
+        storage.put(b"live:keep", b"v2").unwrap();
+        flush_memtable_for_test(&storage);
+
+        let sst_files_before = list_sst_files(dir.path());
+        let l0_before = storage.state.load().l0_sstables.clone();
+        let cache_entries_before = storage.block_cache.entry_count();
+        let task = storage
+            .compaction_controller
+            .generate_compaction_task(storage.state.load().as_ref())
+            .expect("expected leveled compaction task");
+        assert!(
+            task.compact_to_bottom_level(),
+            "test task must target the bottom level so apply_filters is enabled"
+        );
+
+        let (hashed_tx, hashed_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let hashed_tx = Arc::new(parking_lot::Mutex::new(Some(hashed_tx)));
+        let resume_rx = Arc::new(parking_lot::Mutex::new(Some(resume_rx)));
+        let hook_storage = Arc::clone(&storage);
+        *storage.compaction_pre_publish_hash_hook.lock() = Some(Arc::new(move || {
+            assert!(
+                hook_storage.block_cache.entry_count() > cache_entries_before,
+                "compaction output blocks must be backfilled before aborting publication"
+            );
+            if let Some(tx) = hashed_tx.lock().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = resume_rx.lock().take() {
+                rx.recv_timeout(Duration::from_secs(5))
+                    .expect("timed out waiting to resume publish after hash");
+            }
+        }));
+
+        let worker_storage = Arc::clone(&storage);
+        let worker = std::thread::spawn(move || worker_storage.publish_compaction_task(&task));
+
+        hashed_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("timed out waiting for pre-publish hash hook");
+        // Register an active reader after pre-lock hashing completes so the
+        // authoritative in-lock filter-safety check must abort publication.
+        let reader = storage.new_txn().unwrap();
+        resume_tx.send(()).unwrap();
+
+        worker.join().unwrap().unwrap();
+        *storage.compaction_pre_publish_hash_hook.lock() = None;
+
+        assert_eq!(storage.state.load().l0_sstables, l0_before);
+        assert_eq!(list_sst_files(dir.path()), sst_files_before);
+        assert_eq!(storage.block_cache.entry_count(), cache_entries_before);
+        assert_eq!(
+            reader.get(b"old:drop").unwrap(),
+            Some(Bytes::from_static(b"v1"))
+        );
+        assert_eq!(
+            storage.get(b"old:drop").unwrap(),
+            Some(Bytes::from_static(b"v1"))
+        );
     }
 }
