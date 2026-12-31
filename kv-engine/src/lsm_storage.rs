@@ -3464,9 +3464,14 @@ fn run_v8_background_archive_worker(
                     // from the persisted obligation state under the barrier.
                     (None, obligation_state, false)
                 }
-                Some(crate::pitr::manifest::ObligationState::Sealing) => {
-                    (None, obligation_state, true)
-                }
+                Some(
+                    crate::pitr::manifest::ObligationState::Sealing
+                    | crate::pitr::manifest::ObligationState::Freezing,
+                ) => (None, obligation_state, true),
+                Some(
+                    crate::pitr::manifest::ObligationState::Frozen
+                    | crate::pitr::manifest::ObligationState::Archiving,
+                ) => (None, obligation_state, false),
                 Some(crate::pitr::manifest::ObligationState::Sealed) => {
                     if manifest_state.mode == crate::pitr::manifest::PitrMode::PublicationUncertain
                         || engine.pitr_publication_unknown.load(Ordering::Acquire)
@@ -3961,22 +3966,27 @@ fn pitr_io_error(error: anyhow::Error) -> std::io::Error {
 
 fn pitr_chain_anchor_from_persisted(
     anchor: crate::pitr::manifest::PersistedChainAnchor,
-) -> crate::pitr::ChainAnchor {
+) -> Result<crate::pitr::ChainAnchor> {
     match anchor {
         crate::pitr::manifest::PersistedChainAnchor::Genesis { archive_epoch_id } => {
-            crate::pitr::ChainAnchor::Genesis {
+            Ok(crate::pitr::ChainAnchor::Genesis {
                 archive_epoch_id: crate::pitr::ArchiveEpochId(archive_epoch_id),
-            }
+            })
         }
         crate::pitr::manifest::PersistedChainAnchor::Segment {
             segment_id,
             wal_digest,
             seal_digest,
-        } => crate::pitr::ChainAnchor::Segment(crate::pitr::SegmentAnchor {
-            segment_id: crate::pitr::SegmentId(segment_id),
-            wal_digest,
-            seal_digest,
-        }),
+        } => Ok(crate::pitr::ChainAnchor::Segment(
+            crate::pitr::SegmentAnchor {
+                segment_id: crate::pitr::SegmentId(segment_id),
+                wal_digest,
+                seal_digest,
+            },
+        )),
+        crate::pitr::manifest::PersistedChainAnchor::LogicalSegmentV9 { .. } => {
+            anyhow::bail!("V9 logical chain anchor is not yet supported by legacy path")
+        }
     }
 }
 
@@ -4934,6 +4944,7 @@ impl KvEngine {
         let predecessor = state
             .predecessor_anchor
             .map(pitr_chain_anchor_from_persisted)
+            .transpose()?
             .ok_or_else(|| anyhow!("PITR lifecycle state is missing predecessor anchor"))?;
         let source_spool_limit = state
             .config
@@ -7364,6 +7375,7 @@ impl KvEngine {
             let predecessor = state
                 .predecessor_anchor
                 .map(pitr_chain_anchor_from_persisted)
+                .transpose()?
                 .ok_or_else(|| anyhow!("sealed v7 successor has no predecessor anchor"))?;
             ensure!(
                 obligation.successor_segment_id == boundary.segment_id,
@@ -7422,7 +7434,7 @@ impl KvEngine {
                         .install_pitr_v8_successor(header, &state_lock, retained_resources, None)?
                         .image_owner()
                 }
-                PitrWalFormat::Unspecified | PitrWalFormat::LegacyV5V6 => {
+                PitrWalFormat::Unspecified | PitrWalFormat::LegacyV5V6 | PitrWalFormat::V9 => {
                     anyhow::bail!("sealed v7 source has an unsupported successor format")
                 }
             };
@@ -7466,6 +7478,7 @@ impl KvEngine {
             let predecessor = state
                 .predecessor_anchor
                 .map(pitr_chain_anchor_from_persisted)
+                .transpose()?
                 .ok_or_else(|| anyhow!("sealed v8 successor has no predecessor anchor"))?;
             let header = crate::wal::v8::codec::WalV8Header {
                 timeline_id: crate::pitr::TimelineId(boundary.timeline_id),
@@ -7984,6 +7997,9 @@ impl KvEngine {
                             _ => unreachable!("guarded to versioned PITR formats"),
                         };
                         (expected_format, Some(boundary.sealed_end))
+                    }
+                    crate::pitr::manifest::PitrWalFormat::V9 => {
+                        anyhow::bail!("V9 PITR source is not yet supported by legacy seal loader")
                     }
                     crate::pitr::manifest::PitrWalFormat::LegacyV5V6
                     | crate::pitr::manifest::PitrWalFormat::Unspecified => (
@@ -8789,6 +8805,9 @@ impl KvEngine {
                     _ => unreachable!("guarded to versioned PITR formats"),
                 };
                 (expected_format, Some(boundary.sealed_end))
+            }
+            crate::pitr::manifest::PitrWalFormat::V9 => {
+                anyhow::bail!("V9 PITR source is not yet supported by legacy seal summary loader")
             }
             crate::pitr::manifest::PitrWalFormat::LegacyV5V6
             | crate::pitr::manifest::PitrWalFormat::Unspecified => (
@@ -11488,7 +11507,7 @@ impl KvEngine {
                         .ok_or_else(|| {
                             anyhow!("multi-lane PITR state is missing lane {lane_id} predecessor")
                         })?,
-                );
+                )?;
                 let lane_dir = lane_dir_for_lane(
                     &self.inner.path,
                     &self.inner.options.wal_v8_lane_dirs,
@@ -12589,6 +12608,7 @@ impl KvEngine {
                 .get(&lane_id)
                 .copied()
                 .map(pitr_chain_anchor_from_persisted)
+                .transpose()?
                 .ok_or_else(|| anyhow!("missing predecessor anchor for lane {lane_id}"))?;
             let lane_owner = if let Some(multi) = multi_lane.as_ref() {
                 multi
@@ -12987,7 +13007,7 @@ impl KvEngine {
                 timeline_id: TimelineId(boundary.timeline_id),
                 archive_epoch_id: ArchiveEpochId(boundary.archive_epoch_id),
                 segment_id: SegmentId(boundary.segment_id),
-                predecessor: pitr_chain_anchor_from_persisted(predecessor_persisted),
+                predecessor: pitr_chain_anchor_from_persisted(predecessor_persisted)?,
                 incarnation: boundary.incarnation,
                 flags: boundary.wal_header_flags,
                 lane_id: boundary.lane_id,
@@ -14103,6 +14123,11 @@ impl KvEngine {
                         seal_digest,
                     },
                 ),
+                crate::pitr::manifest::PersistedChainAnchor::LogicalSegmentV9 { .. } => {
+                    anyhow::bail!(
+                        "V9 logical chain anchor is not yet supported by legacy recovery gap"
+                    )
+                }
             },
             last_archived_commit_ts: gap.last_archived_commit_ts,
             first_uncovered_commit_ts: gap.first_uncovered_commit_ts,
@@ -18360,6 +18385,7 @@ impl LsmStorageInner {
         let predecessor = state
             .predecessor_anchor
             .map(pitr_chain_anchor_from_persisted)
+            .transpose()?
             .ok_or_else(|| anyhow!("PITR state is missing its predecessor anchor"))?;
         ensure!(
             header.timeline_id.0 == timeline_id
@@ -18431,6 +18457,7 @@ impl LsmStorageInner {
         let predecessor = state
             .predecessor_anchor
             .map(pitr_chain_anchor_from_persisted)
+            .transpose()?
             .ok_or_else(|| anyhow!("PITR state is missing its predecessor anchor"))?;
         ensure!(
             header.timeline_id.0 == timeline_id
@@ -18712,44 +18739,48 @@ impl LsmStorageInner {
             .config
             .as_ref()
             .ok_or_else(|| anyhow!("PITR state is missing its persisted configuration"))?;
-        let (expected_format, sidecar_image_limit, encoded_sidecar_limit) =
-            match obligation.wal_format {
-                PitrWalFormat::LegacyV5V6 => {
-                    ensure!(
-                        obligation.immutable_boundary.is_none(),
-                        "legacy PITR source has a versioned immutable boundary"
-                    );
-                    (
-                        SealSidecarFormat::V5,
-                        Some(config.max_segment_bytes),
-                        Some(crate::pitr::seal::V5Seal::max_encoded_len_for_segment(
-                            obligation.logical_length,
-                        )?),
-                    )
-                }
-                PitrWalFormat::V7 | PitrWalFormat::V8 => {
-                    let boundary = obligation.immutable_boundary.ok_or_else(|| {
-                        anyhow!("versioned PITR source has no immutable boundary")
-                    })?;
-                    ensure!(
-                        obligation.logical_length == boundary.sealed_end
-                            && boundary.active.segment_id == segment_id
-                            && boundary.active.wal_format == obligation.wal_format,
-                        "versioned PITR source boundary differs from its manifest obligation"
-                    );
-                    let format = match obligation.wal_format {
-                        PitrWalFormat::V7 => SealSidecarFormat::V7,
-                        PitrWalFormat::V8 => SealSidecarFormat::V8,
-                        PitrWalFormat::Unspecified | PitrWalFormat::LegacyV5V6 => {
-                            unreachable!("guarded to versioned PITR formats")
-                        }
-                    };
-                    (format, Some(boundary.sealed_end), None)
-                }
-                PitrWalFormat::Unspecified => {
-                    anyhow::bail!("PITR source has an unspecified WAL format")
-                }
-            };
+        let (expected_format, sidecar_image_limit, encoded_sidecar_limit) = match obligation
+            .wal_format
+        {
+            PitrWalFormat::LegacyV5V6 => {
+                ensure!(
+                    obligation.immutable_boundary.is_none(),
+                    "legacy PITR source has a versioned immutable boundary"
+                );
+                (
+                    SealSidecarFormat::V5,
+                    Some(config.max_segment_bytes),
+                    Some(crate::pitr::seal::V5Seal::max_encoded_len_for_segment(
+                        obligation.logical_length,
+                    )?),
+                )
+            }
+            PitrWalFormat::V7 | PitrWalFormat::V8 => {
+                let boundary = obligation
+                    .immutable_boundary
+                    .ok_or_else(|| anyhow!("versioned PITR source has no immutable boundary"))?;
+                ensure!(
+                    obligation.logical_length == boundary.sealed_end
+                        && boundary.active.segment_id == segment_id
+                        && boundary.active.wal_format == obligation.wal_format,
+                    "versioned PITR source boundary differs from its manifest obligation"
+                );
+                let format = match obligation.wal_format {
+                    PitrWalFormat::V7 => SealSidecarFormat::V7,
+                    PitrWalFormat::V8 => SealSidecarFormat::V8,
+                    PitrWalFormat::Unspecified | PitrWalFormat::LegacyV5V6 | PitrWalFormat::V9 => {
+                        unreachable!("guarded to versioned PITR formats")
+                    }
+                };
+                (format, Some(boundary.sealed_end), None)
+            }
+            PitrWalFormat::V9 => {
+                anyhow::bail!("V9 PITR source is not yet supported by legacy seal reader")
+            }
+            PitrWalFormat::Unspecified => {
+                anyhow::bail!("PITR source has an unspecified WAL format")
+            }
+        };
         let (format, bytes) = crate::pitr::seal::read_seal_sidecar_for_format_with_limit(
             seal_path,
             sidecar_image_limit,
@@ -18932,7 +18963,9 @@ impl LsmStorageInner {
             PitrWalFormat::V8 => {
                 crate::wal::v8::WAL_V8_HEADER_LEN + crate::wal::v8::codec::WAL_V8_FRAME_LEN
             }
-            PitrWalFormat::Unspecified | PitrWalFormat::LegacyV5V6 => unreachable!(),
+            PitrWalFormat::Unspecified | PitrWalFormat::LegacyV5V6 | PitrWalFormat::V9 => {
+                unreachable!()
+            }
         };
         ensure!(
             state.active_segment_id == Some(boundary.segment_id)
@@ -18972,7 +19005,7 @@ impl LsmStorageInner {
                     immutable_boundary.active.wal_header_flags,
                 )?
             }
-            PitrWalFormat::Unspecified | PitrWalFormat::V7 => 0,
+            PitrWalFormat::Unspecified | PitrWalFormat::V7 | PitrWalFormat::V9 => 0,
         };
         // Reconstruct the disk and temporary-memory budget before reading the
         // legacy source into memory or rebuilding a versioned seal index.
@@ -19031,6 +19064,9 @@ impl LsmStorageInner {
                     wal_digest: seal.boundary.wal_digest,
                     seal_digest: sha2::Sha256::digest(&seal_bytes).into(),
                 }
+            }
+            PitrWalFormat::V9 => {
+                anyhow::bail!("V9 Active successor recovery is not yet implemented")
             }
             PitrWalFormat::Unspecified => {
                 anyhow::bail!("missing Active successor has an unspecified predecessor format")
@@ -19115,7 +19151,9 @@ impl LsmStorageInner {
                     );
                 }
             }
-            PitrWalFormat::Unspecified | PitrWalFormat::LegacyV5V6 => unreachable!(),
+            PitrWalFormat::Unspecified | PitrWalFormat::LegacyV5V6 | PitrWalFormat::V9 => {
+                unreachable!()
+            }
         }
         drop(recovery_workspace);
 
@@ -19339,6 +19377,9 @@ impl LsmStorageInner {
                                 "legacy PITR obligation {segment_id} is shorter than its file header"
                             )
                         })?,
+                    crate::pitr::manifest::PitrWalFormat::V9 => {
+                        anyhow::bail!("V9 PITR obligation accounting is not yet implemented")
+                    }
                     crate::pitr::manifest::PitrWalFormat::Unspecified => obligation.logical_length,
                 };
                 retained.reserve_obligation_logical(segment_id, logical_wal_bytes)?;
@@ -19990,7 +20031,8 @@ impl LsmStorageInner {
                             recovered_v8_active_segment_id = Some(boundary.segment_id);
                         }
                         crate::pitr::manifest::PitrWalFormat::Unspecified
-                        | crate::pitr::manifest::PitrWalFormat::LegacyV5V6 => {
+                        | crate::pitr::manifest::PitrWalFormat::LegacyV5V6
+                        | crate::pitr::manifest::PitrWalFormat::V9 => {
                             anyhow::bail!("manifest Active boundary has an unsupported WAL format");
                         }
                     }
@@ -20311,6 +20353,7 @@ impl LsmStorageInner {
                         let expected_predecessor = pitr_state
                             .predecessor_anchor
                             .map(pitr_chain_anchor_from_persisted)
+                            .transpose()?
                             .ok_or_else(|| {
                                 anyhow!("PITR state is missing its predecessor anchor")
                             })?;
@@ -20805,6 +20848,13 @@ impl LsmStorageInner {
                             }) => crate::pitr::ChainAnchor::Genesis {
                                 archive_epoch_id: crate::pitr::ArchiveEpochId(archive_epoch_id),
                             },
+                            Some(
+                                crate::pitr::manifest::PersistedChainAnchor::LogicalSegmentV9 {
+                                    ..
+                                },
+                            ) => anyhow::bail!(
+                                "V9 logical chain anchor is not yet supported by legacy v5 successor"
+                            ),
                             None => anyhow::bail!(
                                 "the durable PITR frontier has no anchor to build its successor from"
                             ),
@@ -21200,6 +21250,7 @@ impl LsmStorageInner {
                             let expected_predecessor = pitr_state
                                 .predecessor_anchor
                                 .map(pitr_chain_anchor_from_persisted)
+                                .transpose()?
                                 .ok_or_else(|| {
                                     anyhow!("PITR state is missing its predecessor anchor")
                                 })?;
@@ -21586,6 +21637,11 @@ impl LsmStorageInner {
                             wal_digest,
                             seal_digest,
                         }),
+                        Some(crate::pitr::manifest::PersistedChainAnchor::LogicalSegmentV9 {
+                            ..
+                        }) => anyhow::bail!(
+                            "V9 logical chain anchor is not yet supported by legacy v5 recovery"
+                        ),
                         None => crate::pitr::ChainAnchor::Genesis { archive_epoch_id },
                     };
                     Arc::new(MemTable::create_with_wal_v5(
@@ -29422,6 +29478,11 @@ impl LsmStorageInner {
                         wal_digest,
                         seal_digest,
                     }),
+                    Some(crate::pitr::manifest::PersistedChainAnchor::LogicalSegmentV9 {
+                        ..
+                    }) => anyhow::bail!(
+                        "V9 logical chain anchor is not yet supported by legacy v5 WAL"
+                    ),
                     None => crate::pitr::ChainAnchor::Genesis { archive_epoch_id },
                 };
                 mem_table::MemTable::create_with_wal_v5(
@@ -29669,6 +29730,7 @@ impl LsmStorageInner {
                 state
                     .predecessor_anchor
                     .map(pitr_chain_anchor_from_persisted)
+                    .transpose()?
                     == Some(source_header.predecessor),
                 "v7 Sealing source predecessor differs from its manifest"
             );
@@ -30075,7 +30137,7 @@ impl LsmStorageInner {
                 )?;
                 (resources, sha2::Sha256::digest(&seal.encode()?).into())
             }
-            PitrWalFormat::Unspecified | PitrWalFormat::LegacyV5V6 => {
+            PitrWalFormat::Unspecified | PitrWalFormat::LegacyV5V6 | PitrWalFormat::V9 => {
                 anyhow::bail!("v8 successor source format is unsupported")
             }
         };
@@ -30400,7 +30462,7 @@ impl LsmStorageInner {
             state
                 .predecessor_anchor
                 .ok_or_else(|| anyhow!("v8 PITR state has no predecessor anchor"))?,
-        );
+        )?;
         let memtable = self.state.load().memtable.clone();
         ensure!(memtable.uses_v8_wal(), "active WAL is not PITR v8");
         let (empty_boundary, writer_boundary) = memtable.v8_active_boundaries()?;
@@ -31022,7 +31084,7 @@ impl LsmStorageInner {
             state
                 .predecessor_anchor
                 .ok_or_else(|| anyhow!("v7 PITR state has no predecessor anchor"))?,
-        );
+        )?;
         let max_segment_bytes = state
             .config
             .as_ref()
@@ -32244,9 +32306,11 @@ mod tests {
             let successor_segment_id = 8;
             let mut state = PitrState {
                 active_segment_id: Some(match obligation_state {
-                    ObligationState::Sealing => source_segment_id,
-                    ObligationState::Sealed => successor_segment_id,
-                    ObligationState::Archived
+                    ObligationState::Sealing | ObligationState::Freezing => source_segment_id,
+                    ObligationState::Sealed
+                    | ObligationState::Frozen
+                    | ObligationState::Archiving
+                    | ObligationState::Archived
                     | ObligationState::Reclaimable
                     | ObligationState::Abandoned => successor_segment_id,
                 }),
@@ -32291,6 +32355,7 @@ mod tests {
                     logical_length: 8192,
                     wal_format: PitrWalFormat::V7,
                     immutable_boundary: None,
+                    v9_frozen_boundary: None,
                     migration_successor_boundary: (obligation_state == ObligationState::Sealing
                         && migration)
                         .then_some(ActiveBoundary {
@@ -33360,6 +33425,9 @@ mod tests {
                 wal_digest,
                 seal_digest,
             }),
+            crate::pitr::manifest::PersistedChainAnchor::LogicalSegmentV9 { .. } => {
+                anyhow::bail!("V9 logical chain anchor is not yet supported by legacy path")
+            }
         };
         let _wal = crate::wal::Wal::create_v5(
             database
@@ -33436,6 +33504,7 @@ mod tests {
                 logical_length: 8192,
                 wal_format: crate::pitr::manifest::PitrWalFormat::LegacyV5V6,
                 immutable_boundary: None,
+                v9_frozen_boundary: None,
                 migration_successor_boundary: None,
                 lane_id: 0,
                 sealed_resolved_commit_ts: None,
@@ -35438,7 +35507,8 @@ mod tests {
             timeline_id: TimelineId(state.timeline_id.unwrap()),
             archive_epoch_id: ArchiveEpochId(state.archive_epoch_id.unwrap()),
             segment_id: SegmentId(state.active_segment_id.unwrap()),
-            predecessor: super::pitr_chain_anchor_from_persisted(state.predecessor_anchor.unwrap()),
+            predecessor: super::pitr_chain_anchor_from_persisted(state.predecessor_anchor.unwrap())
+                .unwrap(),
             incarnation: [7; 16],
         };
         let wal_path = database.join(format!("pitr-{:020}.wal", header.segment_id.0));
@@ -35579,7 +35649,8 @@ mod tests {
             segment_id: SegmentId(segment_id),
             predecessor: super::pitr_chain_anchor_from_persisted(
                 pitr_state.predecessor_anchor.unwrap(),
-            ),
+            )
+            .unwrap(),
             incarnation: [8; 16],
             flags: 0,
             lane_id: 0,
@@ -35689,6 +35760,7 @@ mod tests {
                 logical_length: 8192,
                 wal_format: PitrWalFormat::LegacyV5V6,
                 immutable_boundary: None,
+                v9_frozen_boundary: None,
                 migration_successor_boundary: None,
                 lane_id: 0,
                 sealed_resolved_commit_ts: None,
@@ -37944,7 +38016,8 @@ mod tests {
             segment_id: SegmentId(segment_id),
             predecessor: super::pitr_chain_anchor_from_persisted(
                 pitr_state.predecessor_anchor.unwrap(),
-            ),
+            )
+            .unwrap(),
             incarnation: [0x86; 16],
             flags: 0,
             lane_id: 0,
@@ -38121,7 +38194,7 @@ mod tests {
                     sealed_state
                         .predecessor_anchor
                         .ok_or_else(|| anyhow::anyhow!("sealed v8 source has no predecessor"))?,
-                ),
+                )?,
                 incarnation: wrong_incarnation,
                 flags: 0,
                 lane_id: 0,
@@ -40876,6 +40949,7 @@ mod tests {
                 logical_length: sealed_end,
                 wal_format: PitrWalFormat::V8,
                 immutable_boundary: Some(boundary),
+                v9_frozen_boundary: None,
                 migration_successor_boundary: None,
                 lane_id: 0,
                 sealed_resolved_commit_ts: None,
@@ -41592,6 +41666,7 @@ mod tests {
                 logical_length,
                 wal_format: PitrWalFormat::LegacyV5V6,
                 immutable_boundary: None,
+                v9_frozen_boundary: None,
                 migration_successor_boundary: None,
                 lane_id: 0,
                 sealed_resolved_commit_ts: None,
@@ -49740,7 +49815,7 @@ mod tests {
                 state
                     .predecessor_anchor
                     .ok_or_else(|| anyhow::anyhow!("v7 recovery fixture has no predecessor"))?,
-            );
+            )?;
             let installed = crate::wal::v7::install::recover_and_install_active(
                 &wal_path,
                 crate::wal::v7::recovery::WalV7RecoveryAuthority::Active {
@@ -63780,8 +63855,9 @@ mod tests {
                 let succ_path =
                     crate::wal::v8::multi_lane::lane_wal_path(&db, &[], 0, boundary.segment_id);
                 if mode == "lane0_precreated" {
-                    let pred =
-                        super::pitr_chain_anchor_from_persisted(state.lane_predecessor_anchors[&0]);
+                    let pred = super::pitr_chain_anchor_from_persisted(
+                        state.lane_predecessor_anchors[&0],
+                    )?;
                     let header = crate::wal::v8::codec::WalV8Header {
                         timeline_id: crate::pitr::TimelineId(boundary.timeline_id),
                         archive_epoch_id: crate::pitr::ArchiveEpochId(boundary.archive_epoch_id),

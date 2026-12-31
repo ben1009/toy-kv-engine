@@ -2450,6 +2450,935 @@ mod v8_compatibility_guard_tests {
         let (_dir, path) = write_and_append_tail(&already_sealed, &sealed_encoded[..LANES_LEN]);
         assert!(Manifest::recover(&path).is_err());
     }
+
+    #[test]
+    fn v9_generation_installed_tail_recovery_every_offset_and_rejections() {
+        use std::collections::BTreeMap;
+
+        use super::{V9SwitchRecoveryAction, reconcile_v9_memtable_switch};
+        use crate::pitr::manifest::{
+            ActiveBoundary, LogicalFrozenBoundary, PersistedChainAnchor, PersistedCommitAnchor,
+            PersistedPitrConfig, PersistedRecordedAt, PitrManifestRecord, PitrWalFormat,
+            V9FreezeStartEntry, V9GenerationInstalledEntry, V9LaneSuccessorPlan,
+            V9SuccessorSwitchPlan,
+        };
+        use crate::wal::v8::codec::{
+            WAL_V8_HEADER_FLAG_MULTI_LANE, WAL_V8_HEADER_FLAG_PACKED_DATA,
+        };
+        use crate::wal::v9::{
+            LogicalSegmentAnchor, WAL_V9_FRAME_LEN, WAL_V9_HEADER_LEN, WalV9Header,
+        };
+
+        let flags = WAL_V8_HEADER_FLAG_MULTI_LANE | WAL_V8_HEADER_FLAG_PACKED_DATA;
+        let genesis = PersistedChainAnchor::Genesis {
+            archive_epoch_id: [3; 16],
+        };
+        let make_empty = |lane_id: u8, seg: u64, inc: [u8; 16], pred: PersistedChainAnchor| {
+            let hdr = WalV9Header {
+                timeline_id: crate::pitr::TimelineId([2; 16]),
+                archive_epoch_id: crate::pitr::ArchiveEpochId([3; 16]),
+                segment_id: crate::pitr::SegmentId(seg),
+                predecessor: pred.to_archive_chain_anchor(),
+                incarnation: inc,
+                flags,
+                lane_id,
+                lane_count: 2,
+            };
+            ActiveBoundary {
+                timeline_id: [2; 16],
+                archive_epoch_id: [3; 16],
+                segment_id: seg,
+                incarnation: inc,
+                wal_format: PitrWalFormat::V9,
+                wal_header_flags: flags,
+                lane_id,
+                lane_count: 2,
+                ticket_end: 0,
+                durable_end: WAL_V9_HEADER_LEN as u64,
+                last_commit_ts: 0,
+                prefix_digest: hdr.initial_prefix_digest().unwrap(),
+            }
+        };
+        let make_frozen = |active: ActiveBoundary, pred: PersistedChainAnchor, byte: u8| {
+            let hdr = WalV9Header {
+                timeline_id: crate::pitr::TimelineId(active.timeline_id),
+                archive_epoch_id: crate::pitr::ArchiveEpochId(active.archive_epoch_id),
+                segment_id: crate::pitr::SegmentId(active.segment_id),
+                predecessor: pred.to_archive_chain_anchor(),
+                incarnation: active.incarnation,
+                flags: active.wal_header_flags,
+                lane_id: active.lane_id,
+                lane_count: active.lane_count,
+            };
+            let terminal_frontier_digest = [byte; 32];
+            let logical_anchor_digest = hdr
+                .logical_anchor_digest(&LogicalSegmentAnchor {
+                    segment_id: active.segment_id,
+                    incarnation: active.incarnation,
+                    ticket_end: active.ticket_end,
+                    durable_end: active.durable_end,
+                    last_commit_ts: active.last_commit_ts,
+                    prefix_digest: active.prefix_digest,
+                    terminal_frontier_digest,
+                })
+                .unwrap();
+            LogicalFrozenBoundary {
+                active,
+                sealed_end: active.durable_end + WAL_V9_FRAME_LEN as u64,
+                terminal_frontier_digest,
+                logical_anchor_digest,
+            }
+        };
+        let write_manifest_bytes = |base: &[Vec<u8>], tail: &[u8]| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("MANIFEST");
+            let mut bytes = Vec::new();
+            for rec in base {
+                bytes.extend_from_slice(rec);
+            }
+            bytes.extend_from_slice(tail);
+            std::fs::write(&path, bytes).unwrap();
+            (dir, path)
+        };
+        let encode_all = |recs: &[ManifestRecord]| -> Vec<Vec<u8>> {
+            recs.iter()
+                .map(|r| serde_json::to_vec(r).unwrap())
+                .collect()
+        };
+
+        let l0 = make_empty(0, 0, [0x11; 16], genesis);
+        let l1 = make_empty(1, 1, [0x12; 16], genesis);
+        let base_enable = encode_all(&[
+            ManifestRecord::MultiLaneCompatibilityGuard { snapshot_id: 1 },
+            ManifestRecord::Pitr(PitrManifestRecord::EnableIntentMultiLane {
+                repository_id: [1; 16],
+                timeline_id: [2; 16],
+                archive_epoch_id: [3; 16],
+                config: PersistedPitrConfig {
+                    archive_interval_ms: 1000,
+                    max_segment_bytes: 16 * 1024 * 1024,
+                    max_unarchived_bytes: 64 * 1024 * 1024,
+                    max_source_spool_bytes: 128 * 1024 * 1024,
+                },
+                wal_lane_count: 2,
+            }),
+            ManifestRecord::Pitr(PitrManifestRecord::EnableCompleteMultiLane {
+                lane_boundaries: BTreeMap::from([(0, l0), (1, l1)]),
+            }),
+        ]);
+
+        // 1. All-empty V9 rotation: every byte prefix recovers cleanly.
+        let plan_empty = V9SuccessorSwitchPlan {
+            successor_memtable_id: 2,
+            successor_base_segment_id: 2,
+            lanes: BTreeMap::from([
+                (
+                    0,
+                    V9LaneSuccessorPlan {
+                        lane_id: 0,
+                        frozen_segment_id: 0,
+                        successor_segment_id: 2,
+                        successor_incarnation: [0x21; 16],
+                        successor_header_flags: flags,
+                    },
+                ),
+                (
+                    1,
+                    V9LaneSuccessorPlan {
+                        lane_id: 1,
+                        frozen_segment_id: 1,
+                        successor_segment_id: 3,
+                        successor_incarnation: [0x22; 16],
+                        successor_header_flags: flags,
+                    },
+                ),
+            ]),
+        };
+        let f0 = make_frozen(l0, genesis, 0x31);
+        let f1 = make_frozen(l1, genesis, 0x32);
+        let a0 = PersistedChainAnchor::LogicalSegmentV9 {
+            segment_id: 0,
+            logical_anchor_digest: f0.logical_anchor_digest,
+        };
+        let a1 = PersistedChainAnchor::LogicalSegmentV9 {
+            segment_id: 1,
+            logical_anchor_digest: f1.logical_anchor_digest,
+        };
+        let mut empty_base = base_enable.clone();
+        empty_base.push(
+            serde_json::to_vec(&ManifestRecord::Pitr(PitrManifestRecord::V9FreezeStarted {
+                lanes: BTreeMap::from([
+                    (
+                        0,
+                        V9FreezeStartEntry {
+                            segment_id: 0,
+                            frozen_boundary: f0,
+                        },
+                    ),
+                    (
+                        1,
+                        V9FreezeStartEntry {
+                            segment_id: 1,
+                            frozen_boundary: f1,
+                        },
+                    ),
+                ]),
+                switch_plan: plan_empty.clone(),
+            }))
+            .unwrap(),
+        );
+        let empty_install = ManifestRecord::Pitr(PitrManifestRecord::V9GenerationInstalled {
+            lanes: BTreeMap::from([
+                (
+                    0,
+                    V9GenerationInstalledEntry {
+                        segment_id: 0,
+                        segment_anchor: a0,
+                        successor_active_boundary: make_empty(0, 2, [0x21; 16], a0),
+                    },
+                ),
+                (
+                    1,
+                    V9GenerationInstalledEntry {
+                        segment_id: 1,
+                        segment_anchor: a1,
+                        successor_active_boundary: make_empty(1, 3, [0x22; 16], a1),
+                    },
+                ),
+            ]),
+            switch_plan: plan_empty,
+            last_recorded_at: None,
+            last_commit_anchor: None,
+        });
+        const V9_GEN_DISCRIMINATOR: &[u8] = b"{\"Pitr\":{\"V9GenerationInstalled\"";
+        const NEW_MEMTABLE_DISCRIMINATOR: &[u8] = b"{\"NewPitrMemtable\":{\"id\":";
+        let empty_install_bytes = serde_json::to_vec(&empty_install).unwrap();
+        for len in V9_GEN_DISCRIMINATOR.len()..empty_install_bytes.len() {
+            let (_dir, path) = write_manifest_bytes(&empty_base, &empty_install_bytes[..len]);
+            let (_, recovered) = Manifest::recover(&path).unwrap_or_else(|e| {
+                panic!("empty V9GenerationInstalled len={len} failed: {e}");
+            });
+            assert_eq!(recovered.len(), empty_base.len() - 1);
+        }
+        for short_prefix in [
+            b"{".as_slice(),
+            b"{\"Pitr\":{\"V9".as_slice(),
+            b"{\"NewPitr".as_slice(),
+        ] {
+            let (_dir, path) = write_manifest_bytes(&empty_base, short_prefix);
+            assert!(
+                Manifest::recover(&path).is_err(),
+                "ambiguous short prefix must be rejected: {:?}",
+                String::from_utf8_lossy(short_prefix)
+            );
+        }
+
+        // 2. Non-empty V9 rotation: every byte prefix recovers cleanly; tamper/regression rejected.
+        let mut l0_adv = l0;
+        l0_adv.ticket_end = 1;
+        l0_adv.durable_end = 3 * 4096;
+        l0_adv.last_commit_ts = 10;
+        l0_adv.prefix_digest = [0x51; 32];
+        let mut l1_adv = l1;
+        l1_adv.ticket_end = 1;
+        l1_adv.durable_end = 3 * 4096;
+        l1_adv.last_commit_ts = 12;
+        l1_adv.prefix_digest = [0x52; 32];
+        let fn0 = make_frozen(l0_adv, genesis, 0x61);
+        let fn1 = make_frozen(l1_adv, genesis, 0x62);
+        let an0 = PersistedChainAnchor::LogicalSegmentV9 {
+            segment_id: 0,
+            logical_anchor_digest: fn0.logical_anchor_digest,
+        };
+        let an1 = PersistedChainAnchor::LogicalSegmentV9 {
+            segment_id: 1,
+            logical_anchor_digest: fn1.logical_anchor_digest,
+        };
+        let plan_nonempty = V9SuccessorSwitchPlan {
+            successor_memtable_id: 4,
+            successor_base_segment_id: 2,
+            lanes: BTreeMap::from([
+                (
+                    0,
+                    V9LaneSuccessorPlan {
+                        lane_id: 0,
+                        frozen_segment_id: 0,
+                        successor_segment_id: 2,
+                        successor_incarnation: [0x41; 16],
+                        successor_header_flags: flags,
+                    },
+                ),
+                (
+                    1,
+                    V9LaneSuccessorPlan {
+                        lane_id: 1,
+                        frozen_segment_id: 1,
+                        successor_segment_id: 3,
+                        successor_incarnation: [0x42; 16],
+                        successor_header_flags: flags,
+                    },
+                ),
+            ]),
+        };
+        let mut nonempty_base = base_enable;
+        for rec in [
+            ManifestRecord::Pitr(PitrManifestRecord::RecordedAtAdvanced {
+                recorded_at: PersistedRecordedAt {
+                    secs: 100,
+                    nanos: 50,
+                },
+            }),
+            ManifestRecord::Pitr(PitrManifestRecord::LaneActiveBoundaryAdvanced {
+                boundary: l0_adv,
+            }),
+            ManifestRecord::Pitr(PitrManifestRecord::LaneActiveBoundaryAdvanced {
+                boundary: l1_adv,
+            }),
+            ManifestRecord::Pitr(PitrManifestRecord::V9FreezeStarted {
+                lanes: BTreeMap::from([
+                    (
+                        0,
+                        V9FreezeStartEntry {
+                            segment_id: 0,
+                            frozen_boundary: fn0,
+                        },
+                    ),
+                    (
+                        1,
+                        V9FreezeStartEntry {
+                            segment_id: 1,
+                            frozen_boundary: fn1,
+                        },
+                    ),
+                ]),
+                switch_plan: plan_nonempty.clone(),
+            }),
+        ] {
+            nonempty_base.push(serde_json::to_vec(&rec).unwrap());
+        }
+        let recorded_at = PersistedRecordedAt {
+            secs: 100,
+            nanos: 500,
+        };
+        let nonempty_install = ManifestRecord::Pitr(PitrManifestRecord::V9GenerationInstalled {
+            lanes: BTreeMap::from([
+                (
+                    0,
+                    V9GenerationInstalledEntry {
+                        segment_id: 0,
+                        segment_anchor: an0,
+                        successor_active_boundary: make_empty(0, 2, [0x41; 16], an0),
+                    },
+                ),
+                (
+                    1,
+                    V9GenerationInstalledEntry {
+                        segment_id: 1,
+                        segment_anchor: an1,
+                        successor_active_boundary: make_empty(1, 3, [0x42; 16], an1),
+                    },
+                ),
+            ]),
+            switch_plan: plan_nonempty,
+            last_recorded_at: Some(recorded_at),
+            last_commit_anchor: Some(PersistedCommitAnchor {
+                segment_id: 1,
+                commit_ts: 12,
+                recorded_at,
+                entry_digest: [0x88; 32],
+            }),
+        });
+        let nonempty_install_bytes = serde_json::to_vec(&nonempty_install).unwrap();
+        for len in V9_GEN_DISCRIMINATOR.len()..nonempty_install_bytes.len() {
+            let (_dir, path) = write_manifest_bytes(&nonempty_base, &nonempty_install_bytes[..len]);
+            let (_, recovered) = Manifest::recover(&path).unwrap_or_else(|e| {
+                panic!("nonempty V9GenerationInstalled len={len} failed: {e}");
+            });
+            assert_eq!(recovered.len(), nonempty_base.len() - 1);
+        }
+
+        // Regressing secs (99 < 100) and nanos (10 < 50 at secs=100) rejected.
+        let mut regressed_secs: ManifestRecord =
+            serde_json::from_slice(&nonempty_install_bytes).unwrap();
+        if let ManifestRecord::Pitr(PitrManifestRecord::V9GenerationInstalled {
+            last_recorded_at,
+            last_commit_anchor,
+            ..
+        }) = &mut regressed_secs
+        {
+            let bad = PersistedRecordedAt {
+                secs: 99,
+                nanos: 500,
+            };
+            *last_recorded_at = Some(bad);
+            last_commit_anchor.as_mut().unwrap().recorded_at = bad;
+        }
+        let regressed_secs_bytes = serde_json::to_vec(&regressed_secs).unwrap();
+        let (_dir, path) = write_manifest_bytes(
+            &nonempty_base,
+            &regressed_secs_bytes[..regressed_secs_bytes.len() - 1],
+        );
+        assert!(Manifest::recover(&path).is_err());
+
+        let mut regressed_nanos: ManifestRecord =
+            serde_json::from_slice(&nonempty_install_bytes).unwrap();
+        if let ManifestRecord::Pitr(PitrManifestRecord::V9GenerationInstalled {
+            last_recorded_at,
+            last_commit_anchor,
+            ..
+        }) = &mut regressed_nanos
+        {
+            let bad = PersistedRecordedAt {
+                secs: 100,
+                nanos: 10,
+            };
+            *last_recorded_at = Some(bad);
+            last_commit_anchor.as_mut().unwrap().recorded_at = bad;
+        }
+        let regressed_nanos_bytes = serde_json::to_vec(&regressed_nanos).unwrap();
+        let (_dir, path) = write_manifest_bytes(
+            &nonempty_base,
+            &regressed_nanos_bytes[..regressed_nanos_bytes.len() - 1],
+        );
+        assert!(Manifest::recover(&path).is_err());
+
+        // Wrong incarnation and wrong digest rejected.
+        let mut wrong_inc: ManifestRecord =
+            serde_json::from_slice(&nonempty_install_bytes).unwrap();
+        if let ManifestRecord::Pitr(PitrManifestRecord::V9GenerationInstalled { lanes, .. }) =
+            &mut wrong_inc
+        {
+            lanes
+                .get_mut(&0)
+                .unwrap()
+                .successor_active_boundary
+                .incarnation[0] ^= 1;
+        }
+        let wrong_inc_bytes = serde_json::to_vec(&wrong_inc).unwrap();
+        let (_dir, path) = write_manifest_bytes(
+            &nonempty_base,
+            &wrong_inc_bytes[..wrong_inc_bytes.len() - 1],
+        );
+        assert!(Manifest::recover(&path).is_err());
+
+        // Truncated V9GenerationInstalled tail recovery must fail closed when
+        // manifest memtable mappings occupy planned successor IDs or duplicate
+        // a reverse segment mapping.
+        for conflicting_records in [
+            vec![ManifestRecord::NewPitrMemtable {
+                id: 4,
+                segment_id: 99,
+            }],
+            vec![ManifestRecord::NewPitrMemtable {
+                id: 99,
+                segment_id: 2,
+            }],
+            vec![ManifestRecord::NewPitrMemtable {
+                id: 99,
+                segment_id: 3,
+            }],
+            vec![
+                ManifestRecord::NewPitrMemtable {
+                    id: 101,
+                    segment_id: 200,
+                },
+                ManifestRecord::NewPitrMemtable {
+                    id: 102,
+                    segment_id: 200,
+                },
+            ],
+        ] {
+            let mut conflict_base = nonempty_base.clone();
+            for rec in conflicting_records {
+                conflict_base.push(serde_json::to_vec(&rec).unwrap());
+            }
+            let (_dir, path) = write_manifest_bytes(
+                &conflict_base,
+                &nonempty_install_bytes[..V9_GEN_DISCRIMINATOR.len() + 10],
+            );
+            assert!(
+                Manifest::recover(&path).is_err(),
+                "expected truncated V9GenerationInstalled recovery to reject conflicting memtable mappings"
+            );
+        }
+
+        // 3. Reconcile V9 MemTable switch: all 4 outcomes + truncated NewPitrMemtable tail.
+        let mut installed_bytes = nonempty_base.clone();
+        installed_bytes.push(nonempty_install_bytes);
+        let installed_records: Vec<ManifestRecord> = installed_bytes
+            .iter()
+            .map(|b| serde_json::from_slice(b).unwrap())
+            .collect();
+        let (pitr_state, pitr_memtables) =
+            Manifest::replay_pitr_state_and_memtables_for_tail(&installed_records).unwrap();
+        assert!(matches!(
+            reconcile_v9_memtable_switch(&pitr_state, &pitr_memtables).unwrap(),
+            V9SwitchRecoveryAction::AppendMissingNewPitrMemtable {
+                memtable_id: 4,
+                base_segment_id: 2,
+                ..
+            }
+        ));
+        let expected_mt = ManifestRecord::NewPitrMemtable {
+            id: 4,
+            segment_id: 2,
+        };
+        let expected_mt_bytes = serde_json::to_vec(&expected_mt).unwrap();
+        for len in NEW_MEMTABLE_DISCRIMINATOR.len()..expected_mt_bytes.len() {
+            let (_dir, path) = write_manifest_bytes(&installed_bytes, &expected_mt_bytes[..len]);
+            let (_, recovered) = Manifest::recover(&path).unwrap();
+            assert_eq!(recovered.len(), installed_bytes.len() - 1);
+        }
+        let wrong_mt_bytes = serde_json::to_vec(&ManifestRecord::NewPitrMemtable {
+            id: 4,
+            segment_id: 99,
+        })
+        .unwrap();
+        let (_dir, path) = write_manifest_bytes(
+            &installed_bytes,
+            &wrong_mt_bytes[..wrong_mt_bytes.len() - 1],
+        );
+        assert!(Manifest::recover(&path).is_err());
+
+        // AlreadyConsistent when mapping matches.
+        let mut consistent_map = BTreeMap::new();
+        consistent_map.insert(4, 2);
+        assert_eq!(
+            reconcile_v9_memtable_switch(&pitr_state, &consistent_map).unwrap(),
+            V9SwitchRecoveryAction::AlreadyConsistent {
+                memtable_id: 4,
+                base_segment_id: 2,
+            }
+        );
+
+        // Fail closed on 1:1 violations, including duplicate reverse mappings.
+        let mut wrong_seg_map = BTreeMap::new();
+        wrong_seg_map.insert(4, 99);
+        assert!(reconcile_v9_memtable_switch(&pitr_state, &wrong_seg_map).is_err());
+
+        let mut wrong_mt_map = BTreeMap::new();
+        wrong_mt_map.insert(99, 2);
+        assert!(reconcile_v9_memtable_switch(&pitr_state, &wrong_mt_map).is_err());
+
+        let mut duplicate_reverse_map = BTreeMap::new();
+        duplicate_reverse_map.insert(4, 2);
+        duplicate_reverse_map.insert(5, 2);
+        assert!(
+            reconcile_v9_memtable_switch(&pitr_state, &duplicate_reverse_map)
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate PITR memtable reverse mapping")
+        );
+
+        let mut duplicate_unrelated_map = BTreeMap::new();
+        duplicate_unrelated_map.insert(4, 2);
+        // Duplicate unrelated reverse mapping rejected.
+        duplicate_unrelated_map.insert(101, 200);
+        duplicate_unrelated_map.insert(102, 200);
+        assert!(
+            reconcile_v9_memtable_switch(&pitr_state, &duplicate_unrelated_map)
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate PITR memtable reverse mapping")
+        );
+
+        // Installed plan rejects sibling-lane successor segment conflicts ({4:2, 99:3} and {99:3}).
+        let mut sibling_conflict_with_base = BTreeMap::new();
+        sibling_conflict_with_base.insert(4, 2);
+        sibling_conflict_with_base.insert(99, 3);
+        assert!(
+            reconcile_v9_memtable_switch(&pitr_state, &sibling_conflict_with_base)
+                .unwrap_err()
+                .to_string()
+                .contains("sibling successor segment")
+        );
+        let mut sibling_conflict_without_base = BTreeMap::new();
+        sibling_conflict_without_base.insert(99, 3);
+        assert!(
+            reconcile_v9_memtable_switch(&pitr_state, &sibling_conflict_without_base)
+                .unwrap_err()
+                .to_string()
+                .contains("sibling successor segment")
+        );
+
+        // Missing mapping with mismatched active_segment_id must fail closed.
+        let mut mismatched_active = pitr_state.clone();
+        mismatched_active.active_segment_id = Some(99);
+        assert!(
+            reconcile_v9_memtable_switch(&mismatched_active, &BTreeMap::new())
+                .unwrap_err()
+                .to_string()
+                .contains("disagrees with active segment")
+        );
+
+        // ResumeFreeze uses real freezing state and rejects occupied successor IDs.
+        let freezing_records: Vec<ManifestRecord> = installed_bytes[..installed_bytes.len() - 1]
+            .iter()
+            .map(|b| serde_json::from_slice(b).unwrap())
+            .collect();
+        let (freezing_state, _) =
+            Manifest::replay_pitr_state_and_memtables_for_tail(&freezing_records).unwrap();
+        assert!(matches!(
+            reconcile_v9_memtable_switch(&freezing_state, &BTreeMap::new()).unwrap(),
+            V9SwitchRecoveryAction::ResumeFreeze { .. }
+        ));
+        let mut occupied_mt = BTreeMap::new();
+        occupied_mt.insert(4, 99);
+        assert!(
+            reconcile_v9_memtable_switch(&freezing_state, &occupied_mt)
+                .unwrap_err()
+                .to_string()
+                .contains("already occupied")
+        );
+        let mut occupied_lane0_seg = BTreeMap::new();
+        occupied_lane0_seg.insert(99, 2);
+        assert!(
+            reconcile_v9_memtable_switch(&freezing_state, &occupied_lane0_seg)
+                .unwrap_err()
+                .to_string()
+                .contains("already occupied")
+        );
+        let mut occupied_lane1_seg = BTreeMap::new();
+        occupied_lane1_seg.insert(99, 3);
+        assert!(
+            reconcile_v9_memtable_switch(&freezing_state, &occupied_lane1_seg)
+                .unwrap_err()
+                .to_string()
+                .contains("already occupied")
+        );
+
+        // None when neither plan is present.
+        let mut no_plan = pitr_state;
+        no_plan.v9_installed_switch_plan = None;
+        assert_eq!(
+            reconcile_v9_memtable_switch(&no_plan, &BTreeMap::new()).unwrap(),
+            V9SwitchRecoveryAction::None
+        );
+
+        // Permissive legacy SegmentSealed matcher must NOT receive generic-JSON EOF fallback.
+        let single_seal_base = encode_all(&[
+            ManifestRecord::Pitr(PitrManifestRecord::EnableIntent {
+                repository_id: [1; 16],
+                timeline_id: [2; 16],
+                archive_epoch_id: [3; 16],
+                config: PersistedPitrConfig {
+                    archive_interval_ms: 1000,
+                    max_segment_bytes: 16 * 1024 * 1024,
+                    max_unarchived_bytes: 64 * 1024 * 1024,
+                    max_source_spool_bytes: 128 * 1024 * 1024,
+                },
+            }),
+            ManifestRecord::Pitr(PitrManifestRecord::EnableComplete {
+                active_segment_id: 1,
+            }),
+            ManifestRecord::Pitr(PitrManifestRecord::SealStarted {
+                segment_id: 1,
+                successor_segment_id: 2,
+                logical_length: 4096,
+                immutable_boundary: None,
+            }),
+        ]);
+        let (_dir, path) = write_manifest_bytes(
+            &single_seal_base,
+            br#"{"Pitr":{"SegmentSealed":{"segment_id":1,"segment_anchor":null"#,
+        );
+        assert!(Manifest::recover(&path).is_err());
+
+        // Strict V9FreezeStarted tail recovery: every byte offset from discriminator passes,
+        // while bad digest, wrong sealed_end, occupied IDs, and pending plan are rejected.
+        let freeze_base = &nonempty_base[..nonempty_base.len() - 1];
+        let freeze_bytes = &nonempty_base[nonempty_base.len() - 1];
+        const FREEZE_DISC: &[u8] = b"{\"Pitr\":{\"V9FreezeStarted\"";
+        for len in FREEZE_DISC.len()..freeze_bytes.len() {
+            let (_dir, path) = write_manifest_bytes(freeze_base, &freeze_bytes[..len]);
+            let (_, recovered) = Manifest::recover(&path).unwrap_or_else(|e| {
+                panic!("V9FreezeStarted len={len} failed: {e}");
+            });
+            assert_eq!(recovered.len(), freeze_base.len() - 1);
+        }
+        // Already-pending plan rejects another truncated V9FreezeStarted.
+        let (_dir, path) = write_manifest_bytes(&nonempty_base, &freeze_bytes[..FREEZE_DISC.len()]);
+        assert!(Manifest::recover(&path).is_err());
+
+        // Bad digest, wrong sealed_end, and occupied successor IDs rejected.
+        let mut bad_freeze_digest: ManifestRecord = serde_json::from_slice(freeze_bytes).unwrap();
+        if let ManifestRecord::Pitr(PitrManifestRecord::V9FreezeStarted { lanes, .. }) =
+            &mut bad_freeze_digest
+        {
+            lanes
+                .get_mut(&0)
+                .unwrap()
+                .frozen_boundary
+                .logical_anchor_digest[0] ^= 1;
+        }
+        let bad_bytes = serde_json::to_vec(&bad_freeze_digest).unwrap();
+        let (_dir, path) = write_manifest_bytes(freeze_base, &bad_bytes[..bad_bytes.len() - 1]);
+        assert!(Manifest::recover(&path).is_err());
+
+        // Digest array complete but truncated right before `}}` or between `}` and `}`.
+        const ANCHOR_KEY: &[u8] = b"\"logical_anchor_digest\":[";
+        let anchor_key_pos = bad_bytes
+            .windows(ANCHOR_KEY.len())
+            .position(|w| w == ANCHOR_KEY)
+            .expect("lane 0 logical_anchor_digest key present");
+        let close_bracket = anchor_key_pos
+            + ANCHOR_KEY.len()
+            + bad_bytes[anchor_key_pos + ANCHOR_KEY.len()..]
+                .iter()
+                .position(|&b| b == b']')
+                .expect("lane 0 logical_anchor_digest closing bracket present");
+        assert_eq!(&bad_bytes[close_bracket + 1..close_bracket + 3], b"}}");
+        let (_dir, path) = write_manifest_bytes(freeze_base, &bad_bytes[..=close_bracket]);
+        assert!(
+            Manifest::recover(&path).is_err(),
+            "corrupted digest truncated before `}}}}` must be rejected"
+        );
+        let (_dir, path) = write_manifest_bytes(freeze_base, &bad_bytes[..=close_bracket + 1]);
+        assert!(
+            Manifest::recover(&path).is_err(),
+            "corrupted digest truncated after first `}}` must be rejected"
+        );
+
+        let mut bad_sealed_end: ManifestRecord = serde_json::from_slice(freeze_bytes).unwrap();
+        if let ManifestRecord::Pitr(PitrManifestRecord::V9FreezeStarted { lanes, .. }) =
+            &mut bad_sealed_end
+        {
+            lanes.get_mut(&0).unwrap().frozen_boundary.sealed_end += 4096;
+        }
+        let bad_end_bytes = serde_json::to_vec(&bad_sealed_end).unwrap();
+        let (_dir, path) =
+            write_manifest_bytes(freeze_base, &bad_end_bytes[..bad_end_bytes.len() - 1]);
+        assert!(Manifest::recover(&path).is_err());
+
+        let mut freeze_occupied_mt = freeze_base.to_vec();
+        freeze_occupied_mt.push(
+            serde_json::to_vec(&ManifestRecord::NewPitrMemtable {
+                id: 4,
+                segment_id: 99,
+            })
+            .unwrap(),
+        );
+        let (_dir, path) =
+            write_manifest_bytes(&freeze_occupied_mt, &freeze_bytes[..freeze_bytes.len() - 1]);
+        assert!(Manifest::recover(&path).is_err());
+
+        let mut freeze_occupied_seg = freeze_base.to_vec();
+        freeze_occupied_seg.push(
+            serde_json::to_vec(&ManifestRecord::NewPitrMemtable {
+                id: 99,
+                segment_id: 2,
+            })
+            .unwrap(),
+        );
+        let (_dir, path) = write_manifest_bytes(
+            &freeze_occupied_seg,
+            &freeze_bytes[..freeze_bytes.len() - 1],
+        );
+        assert!(Manifest::recover(&path).is_err());
+
+        // Strict V9SegmentArchiving and V9SegmentArchiveFailed tail recovery.
+        const ARCHIVING_DISC: &[u8] = b"{\"Pitr\":{\"V9SegmentArchiving\"";
+        const ARCHIVE_FAILED_DISC: &[u8] = b"{\"Pitr\":{\"V9SegmentArchiveFailed\"";
+        let archiving_rec = serde_json::to_vec(&ManifestRecord::Pitr(
+            PitrManifestRecord::V9SegmentArchiving { segment_id: 0 },
+        ))
+        .unwrap();
+        for len in ARCHIVING_DISC.len()..archiving_rec.len() {
+            let (_dir, path) = write_manifest_bytes(&installed_bytes, &archiving_rec[..len]);
+            let (_, recovered) = Manifest::recover(&path).unwrap();
+            assert_eq!(recovered.len(), installed_bytes.len() - 1);
+        }
+        // Reject V9SegmentArchiveFailed when segment is still Frozen.
+        let failed_rec = serde_json::to_vec(&ManifestRecord::Pitr(
+            PitrManifestRecord::V9SegmentArchiveFailed { segment_id: 0 },
+        ))
+        .unwrap();
+        let (_dir, path) = write_manifest_bytes(
+            &installed_bytes,
+            &failed_rec[..ARCHIVE_FAILED_DISC.len() + 5],
+        );
+        assert!(Manifest::recover(&path).is_err());
+
+        // Accept V9SegmentArchiveFailed when segment is Archiving; reject V9SegmentArchiving.
+        let mut archiving_base = installed_bytes.clone();
+        archiving_base.push(archiving_rec.clone());
+        for len in ARCHIVE_FAILED_DISC.len()..failed_rec.len() {
+            let (_dir, path) = write_manifest_bytes(&archiving_base, &failed_rec[..len]);
+            let (_, recovered) = Manifest::recover(&path).unwrap();
+            assert_eq!(recovered.len(), archiving_base.len() - 1);
+        }
+        let (_dir, path) =
+            write_manifest_bytes(&archiving_base, &archiving_rec[..archiving_rec.len() - 1]);
+        assert!(Manifest::recover(&path).is_err());
+
+        // Interrupted V8 -> V9 MultiLaneSegmentSealed handoff tail recovery.
+        let v8_flags = WAL_V8_HEADER_FLAG_MULTI_LANE | WAL_V8_HEADER_FLAG_PACKED_DATA;
+        let v8_empty = |lane_id: u8, seg: u64| {
+            let hdr = crate::wal::v8::codec::WalV8Header {
+                timeline_id: crate::pitr::TimelineId([2; 16]),
+                archive_epoch_id: crate::pitr::ArchiveEpochId([3; 16]),
+                segment_id: crate::pitr::SegmentId(seg),
+                predecessor: crate::pitr::ChainAnchor::Genesis {
+                    archive_epoch_id: crate::pitr::ArchiveEpochId([3; 16]),
+                },
+                incarnation: [0x71 + lane_id; 16],
+                flags: v8_flags,
+                lane_id,
+                lane_count: 2,
+            };
+            ActiveBoundary {
+                timeline_id: [2; 16],
+                archive_epoch_id: [3; 16],
+                segment_id: seg,
+                incarnation: [0x71 + lane_id; 16],
+                wal_format: PitrWalFormat::V8,
+                wal_header_flags: v8_flags,
+                lane_id,
+                lane_count: 2,
+                ticket_end: 0,
+                durable_end: 4096,
+                last_commit_ts: 0,
+                prefix_digest: hdr.initial_prefix_digest().unwrap(),
+            }
+        };
+        let v8_l0 = v8_empty(0, 0);
+        let v8_l1 = v8_empty(1, 1);
+        let v8_handoff_base = encode_all(&[
+            ManifestRecord::MultiLaneCompatibilityGuard { snapshot_id: 1 },
+            ManifestRecord::Pitr(PitrManifestRecord::EnableIntentMultiLane {
+                repository_id: [1; 16],
+                timeline_id: [2; 16],
+                archive_epoch_id: [3; 16],
+                config: PersistedPitrConfig {
+                    archive_interval_ms: 1000,
+                    max_segment_bytes: 16 * 1024 * 1024,
+                    max_unarchived_bytes: 64 * 1024 * 1024,
+                    max_source_spool_bytes: 128 * 1024 * 1024,
+                },
+                wal_lane_count: 2,
+            }),
+            ManifestRecord::Pitr(PitrManifestRecord::EnableCompleteMultiLane {
+                lane_boundaries: BTreeMap::from([(0, v8_l0), (1, v8_l1)]),
+            }),
+            ManifestRecord::Pitr(PitrManifestRecord::MultiLaneSealStarted {
+                lanes: BTreeMap::from([
+                    (
+                        0,
+                        crate::pitr::manifest::MultiLaneSealStartEntry {
+                            segment_id: 0,
+                            successor_segment_id: 2,
+                            immutable_boundary: crate::pitr::manifest::ImmutableBoundary {
+                                active: v8_l0,
+                                sealed_end: 8192,
+                                terminal_frontier_digest: [0x11; 32],
+                                wal_digest: [0x21; 32],
+                            },
+                        },
+                    ),
+                    (
+                        1,
+                        crate::pitr::manifest::MultiLaneSealStartEntry {
+                            segment_id: 1,
+                            successor_segment_id: 3,
+                            immutable_boundary: crate::pitr::manifest::ImmutableBoundary {
+                                active: v8_l1,
+                                sealed_end: 8192,
+                                terminal_frontier_digest: [0x12; 32],
+                                wal_digest: [0x22; 32],
+                            },
+                        },
+                    ),
+                ]),
+            }),
+        ]);
+        let v8_to_v9_entry = |lane_id: u8, seg: u64, succ_seg: u64, wal_d: [u8; 32]| {
+            let anchor = PersistedChainAnchor::Segment {
+                segment_id: seg,
+                wal_digest: wal_d,
+                seal_digest: [0x31 + lane_id; 32],
+            };
+            crate::pitr::manifest::MultiLaneSegmentSealedEntry {
+                segment_id: seg,
+                segment_anchor: anchor,
+                successor_active_boundary: make_empty(
+                    lane_id,
+                    succ_seg,
+                    [0x81 + lane_id; 16],
+                    anchor,
+                ),
+            }
+        };
+        let handoff_sealed = ManifestRecord::Pitr(PitrManifestRecord::MultiLaneSegmentSealed {
+            lanes: BTreeMap::from([
+                (0, v8_to_v9_entry(0, 0, 2, [0x21; 32])),
+                (1, v8_to_v9_entry(1, 1, 3, [0x22; 32])),
+            ]),
+            last_recorded_at: None,
+            last_commit_anchor: None,
+        });
+        let handoff_bytes = serde_json::to_vec(&handoff_sealed).unwrap();
+        const ML_SEALED_DISC: &[u8] = b"{\"Pitr\":{\"MultiLaneSegmentSealed\"";
+        for len in ML_SEALED_DISC.len()..handoff_bytes.len() {
+            let (_dir, path) = write_manifest_bytes(&v8_handoff_base, &handoff_bytes[..len]);
+            let (_, recovered) = Manifest::recover(&path).unwrap_or_else(|e| {
+                panic!("V8->V9 MultiLaneSegmentSealed len={len} failed: {e}");
+            });
+            assert_eq!(recovered.len(), v8_handoff_base.len() - 1);
+        }
+        // Reject tampered V9 prefix_digest on V8->V9 handoff tail.
+        let mut tampered_handoff: ManifestRecord = serde_json::from_slice(&handoff_bytes).unwrap();
+        if let ManifestRecord::Pitr(PitrManifestRecord::MultiLaneSegmentSealed { lanes, .. }) =
+            &mut tampered_handoff
+        {
+            lanes
+                .get_mut(&0)
+                .unwrap()
+                .successor_active_boundary
+                .prefix_digest[0] ^= 1;
+        }
+        let tampered_bytes = serde_json::to_vec(&tampered_handoff).unwrap();
+        let (_dir, path) = write_manifest_bytes(
+            &v8_handoff_base,
+            &tampered_bytes[..tampered_bytes.len() - 1],
+        );
+        assert!(Manifest::recover(&path).is_err());
+
+        // Reject mixed V8/V9 lanes on MultiLaneSegmentSealed handoff tail.
+        let mut mixed_handoff: ManifestRecord = serde_json::from_slice(&handoff_bytes).unwrap();
+        if let ManifestRecord::Pitr(PitrManifestRecord::MultiLaneSegmentSealed { lanes, .. }) =
+            &mut mixed_handoff
+        {
+            let entry = lanes.get_mut(&1).unwrap();
+            let PersistedChainAnchor::Segment {
+                segment_id,
+                wal_digest,
+                seal_digest,
+            } = entry.segment_anchor
+            else {
+                unreachable!();
+            };
+            let v8_hdr = crate::wal::v8::codec::WalV8Header {
+                timeline_id: crate::pitr::TimelineId([2; 16]),
+                archive_epoch_id: crate::pitr::ArchiveEpochId([3; 16]),
+                segment_id: crate::pitr::SegmentId(3),
+                predecessor: crate::pitr::ChainAnchor::Segment(crate::pitr::SegmentAnchor {
+                    segment_id: crate::pitr::SegmentId(segment_id),
+                    wal_digest,
+                    seal_digest,
+                }),
+                incarnation: entry.successor_active_boundary.incarnation,
+                flags: v8_flags,
+                lane_id: 1,
+                lane_count: 2,
+            };
+            entry.successor_active_boundary.wal_format = PitrWalFormat::V8;
+            entry.successor_active_boundary.prefix_digest = v8_hdr.initial_prefix_digest().unwrap();
+        }
+        let mixed_bytes = serde_json::to_vec(&mixed_handoff).unwrap();
+        let (_dir, path) =
+            write_manifest_bytes(&v8_handoff_base, &mixed_bytes[..mixed_bytes.len() - 1]);
+        assert!(Manifest::recover(&path).is_err());
+    }
 }
 
 #[cfg(test)]
@@ -2592,6 +3521,106 @@ pub(crate) enum ManifestRecord {
     },
 }
 
+/// RFC 042 §4 post-restart / live recovery action for a V9 MemTable switch.
+#[allow(dead_code)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum V9SwitchRecoveryAction {
+    None,
+    ResumeFreeze {
+        plan: crate::pitr::manifest::V9SuccessorSwitchPlan,
+    },
+    AppendMissingNewPitrMemtable {
+        memtable_id: usize,
+        base_segment_id: u64,
+        plan: crate::pitr::manifest::V9SuccessorSwitchPlan,
+    },
+    AlreadyConsistent {
+        memtable_id: usize,
+        base_segment_id: u64,
+    },
+}
+
+/// Reconcile the persisted PITR V9 switch plan against the engine manifest's
+/// `pitr_memtable_segments` map to preserve a unique 1:1
+/// `(memtable_id <-> generation <-> base_segment_id)` mapping across crashes.
+#[allow(dead_code)]
+pub(crate) fn reconcile_v9_memtable_switch(
+    pitr_state: &crate::pitr::manifest::PitrState,
+    pitr_memtable_segments: &std::collections::BTreeMap<usize, u64>,
+) -> Result<V9SwitchRecoveryAction> {
+    let mut seen_segments = std::collections::HashSet::with_capacity(pitr_memtable_segments.len());
+    for (&memtable_id, &segment_id) in pitr_memtable_segments {
+        ensure!(
+            seen_segments.insert(segment_id),
+            "duplicate PITR memtable reverse mapping for segment {segment_id} (memtable {memtable_id})"
+        );
+    }
+
+    if let Some(plan) = &pitr_state.v9_pending_switch_plan {
+        plan.validate(pitr_state.wal_lane_count)?;
+        ensure!(
+            !pitr_memtable_segments.contains_key(&plan.successor_memtable_id),
+            "V9 pending switch plan memtable {} is already occupied",
+            plan.successor_memtable_id
+        );
+        for plan_lane in plan.lanes.values() {
+            ensure!(
+                !seen_segments.contains(&plan_lane.successor_segment_id),
+                "V9 pending switch plan lane {} successor segment {} is already occupied",
+                plan_lane.lane_id,
+                plan_lane.successor_segment_id
+            );
+        }
+        return Ok(V9SwitchRecoveryAction::ResumeFreeze { plan: plan.clone() });
+    }
+    let Some(plan) = &pitr_state.v9_installed_switch_plan else {
+        return Ok(V9SwitchRecoveryAction::None);
+    };
+    plan.validate(pitr_state.wal_lane_count)?;
+    let memtable_id = plan.successor_memtable_id;
+    let base_segment_id = plan.successor_base_segment_id;
+    ensure!(
+        pitr_state.active_segment_id == Some(base_segment_id),
+        "V9 installed switch plan base segment {base_segment_id} disagrees with active segment {:?}",
+        pitr_state.active_segment_id
+    );
+    for plan_lane in plan
+        .lanes
+        .values()
+        .filter(|lane| lane.successor_segment_id != base_segment_id)
+    {
+        ensure!(
+            !seen_segments.contains(&plan_lane.successor_segment_id),
+            "V9 installed switch plan lane {} sibling successor segment {} is already mapped to another memtable",
+            plan_lane.lane_id,
+            plan_lane.successor_segment_id
+        );
+    }
+    let mapped_segment = pitr_memtable_segments.get(&memtable_id).copied();
+    let reverse_matches: Vec<usize> = pitr_memtable_segments
+        .iter()
+        .filter_map(|(&id, &seg_id)| (seg_id == base_segment_id).then_some(id))
+        .collect();
+
+    if mapped_segment == Some(base_segment_id) && reverse_matches == [memtable_id] {
+        return Ok(V9SwitchRecoveryAction::AlreadyConsistent {
+            memtable_id,
+            base_segment_id,
+        });
+    }
+    if mapped_segment.is_none() && reverse_matches.is_empty() {
+        return Ok(V9SwitchRecoveryAction::AppendMissingNewPitrMemtable {
+            memtable_id,
+            base_segment_id,
+            plan: plan.clone(),
+        });
+    }
+
+    anyhow::bail!(
+        "V9 installed switch plan ({memtable_id} -> {base_segment_id}) conflicts with manifest mappings (forward={mapped_segment:?}, reverse={reverse_matches:?})"
+    );
+}
+
 impl ManifestRecord {
     pub(crate) fn requires_multi_lane_guard(&self) -> bool {
         match self {
@@ -2608,6 +3637,8 @@ impl ManifestRecord {
                 | PitrManifestRecord::MultiLaneSegmentSealed { .. }
                 | PitrManifestRecord::MultiLaneSegmentsReclaimed { .. },
             ) => true,
+            Self::Pitr(PitrManifestRecord::V9FreezeStarted { lanes, .. }) => lanes.len() > 1,
+            Self::Pitr(PitrManifestRecord::V9GenerationInstalled { lanes, .. }) => lanes.len() > 1,
             _ => false,
         }
     }
@@ -3350,27 +4381,32 @@ impl Manifest {
         loop {
             match manifest_records.next() {
                 Some(std::result::Result::Ok(record)) => records.push(record),
-                Some(Err(error)) if error.is_eof() => {
+                Some(Err(error)) => {
                     let valid_len = manifest_records.byte_offset();
+                    let tail = &buf[valid_len..];
+                    let generic_json_eof = !error.is_eof()
+                        && matches!(
+                            serde_json::from_slice::<serde_json::Value>(tail),
+                            Err(val_err) if val_err.is_eof()
+                        );
+                    if !error.is_eof() && !generic_json_eof {
+                        return Err(error).context("failed to deserialize manifest record");
+                    }
                     ensure!(
                         valid_len > 0 || !records.is_empty(),
                         "manifest ends in an incomplete record without a complete recovery prefix"
                     );
+                    let strict_match =
+                        Self::is_recoverable_multi_lane_segment_sealed_tail(records, tail)
+                            || Self::is_recoverable_v9_generation_installed_tail(records, tail)
+                            || Self::is_recoverable_v9_lifecycle_tail(records, tail)
+                            || Self::is_recoverable_multi_lane_reclaimed_tail(records, tail);
+                    let legacy_match = error.is_eof()
+                        && (Self::is_recoverable_segment_sealed_tail(records, tail)
+                            || Self::is_recoverable_multi_lane_enable_tail(records, tail));
                     ensure!(
-                        Self::is_recoverable_segment_sealed_tail(records, &buf[valid_len..])
-                            || Self::is_recoverable_multi_lane_enable_tail(
-                                records,
-                                &buf[valid_len..],
-                            )
-                            || Self::is_recoverable_multi_lane_segment_sealed_tail(
-                                records,
-                                &buf[valid_len..],
-                            )
-                            || Self::is_recoverable_multi_lane_reclaimed_tail(
-                                records,
-                                &buf[valid_len..],
-                            ),
-                        "manifest ends in an incomplete record outside an authorized SegmentSealed, multi-lane enable, multi-lane seal, or multi-lane reclamation transition"
+                        strict_match || legacy_match,
+                        "manifest ends in an incomplete record outside an authorized SegmentSealed, multi-lane enable, multi-lane seal, V9 lifecycle, V9 generation install, or multi-lane reclamation transition"
                     );
                     // SegmentSealed is reconstructible from its preceding
                     // durable sealing intent and the frozen source/seal files.
@@ -3379,9 +4415,6 @@ impl Manifest {
                     // discarded.
                     buf.truncate(valid_len);
                     break;
-                }
-                Some(Err(error)) => {
-                    return Err(error).context("failed to deserialize manifest record");
                 }
                 None => break,
             }
@@ -3753,6 +4786,7 @@ impl Manifest {
 
         let mut sealing_lanes = Vec::with_capacity(usize::from(lane_count));
         let mut max_sealed_commit: Option<(u64, u64)> = None;
+        let mut expected_successor_format: Option<PitrWalFormat> = None;
         for lane_id in 0..lane_count {
             let Some(boundary) = pitr_state.lane_boundaries.get(&lane_id) else {
                 return false;
@@ -3833,10 +4867,33 @@ impl Manifest {
                 return false;
             }
 
-            step_or_return!(match_literal(
-                &mut rest,
-                b",\"wal_format\":\"V8\",\"wal_header_flags\":"
-            ));
+            step_or_return!(match_literal(&mut rest, b",\"wal_format\":\""));
+            let fmt_start = rest;
+            let succ_format = match match_literal(&mut rest, b"V8") {
+                PrefixStep::Matched => PitrWalFormat::V8,
+                PrefixStep::Truncated => return true,
+                PrefixStep::Mismatch => {
+                    rest = fmt_start;
+                    match match_literal(&mut rest, b"V9") {
+                        PrefixStep::Matched => PitrWalFormat::V9,
+                        PrefixStep::Truncated => return true,
+                        PrefixStep::Mismatch => return false,
+                    }
+                }
+            };
+            if let Some(expected_fmt) = expected_successor_format {
+                if succ_format != expected_fmt {
+                    return false;
+                }
+            } else {
+                expected_successor_format = Some(succ_format);
+            }
+            let known_flags = match succ_format {
+                PitrWalFormat::V8 => WAL_V8_HEADER_KNOWN_FLAGS,
+                PitrWalFormat::V9 => crate::wal::v9::WAL_V9_HEADER_KNOWN_FLAGS,
+                _ => return false,
+            };
+            step_or_return!(match_literal(&mut rest, b"\",\"wal_header_flags\":"));
             let flags_start = rest;
             let (flags_step, flags_val) = match_u64_decimal(&mut rest, false);
             match flags_step {
@@ -3845,9 +4902,9 @@ impl Manifest {
                     else {
                         return false;
                     };
-                    return (0..=WAL_V8_HEADER_KNOWN_FLAGS).any(|f| {
+                    return (0..=known_flags).any(|f| {
                         f & WAL_V8_HEADER_FLAG_MULTI_LANE != 0
-                            && f & !WAL_V8_HEADER_KNOWN_FLAGS == 0
+                            && f & !known_flags == 0
                             && f.to_string().starts_with(prefix_str)
                     });
                 }
@@ -3856,8 +4913,7 @@ impl Manifest {
                     let Some(v) = flags_val.and_then(|v| u16::try_from(v).ok()) else {
                         return false;
                     };
-                    if v & WAL_V8_HEADER_FLAG_MULTI_LANE == 0 || v & !WAL_V8_HEADER_KNOWN_FLAGS != 0
-                    {
+                    if v & WAL_V8_HEADER_FLAG_MULTI_LANE == 0 || v & !known_flags != 0 {
                         return false;
                     }
                 }
@@ -3894,21 +4950,48 @@ impl Manifest {
                 return false;
             }
             let succ = entry.successor_active_boundary;
-            let header = WalV8Header {
-                timeline_id: crate::pitr::TimelineId(succ.timeline_id),
-                archive_epoch_id: crate::pitr::ArchiveEpochId(succ.archive_epoch_id),
-                segment_id: crate::pitr::SegmentId(succ.segment_id),
-                predecessor: crate::pitr::ChainAnchor::Segment(crate::pitr::SegmentAnchor {
-                    segment_id: crate::pitr::SegmentId(anchor_seg),
-                    wal_digest,
-                    seal_digest,
-                }),
-                incarnation: succ.incarnation,
-                flags: succ.wal_header_flags,
-                lane_id: succ.lane_id,
-                lane_count: succ.lane_count,
+            let prefix_matches = match succ_format {
+                PitrWalFormat::V8 => {
+                    let header = WalV8Header {
+                        timeline_id: crate::pitr::TimelineId(succ.timeline_id),
+                        archive_epoch_id: crate::pitr::ArchiveEpochId(succ.archive_epoch_id),
+                        segment_id: crate::pitr::SegmentId(succ.segment_id),
+                        predecessor: crate::pitr::ChainAnchor::Segment(
+                            crate::pitr::SegmentAnchor {
+                                segment_id: crate::pitr::SegmentId(anchor_seg),
+                                wal_digest,
+                                seal_digest,
+                            },
+                        ),
+                        incarnation: succ.incarnation,
+                        flags: succ.wal_header_flags,
+                        lane_id: succ.lane_id,
+                        lane_count: succ.lane_count,
+                    };
+                    header.initial_prefix_digest().ok() == Some(succ.prefix_digest)
+                }
+                PitrWalFormat::V9 => {
+                    let header = crate::wal::v9::WalV9Header {
+                        timeline_id: crate::pitr::TimelineId(succ.timeline_id),
+                        archive_epoch_id: crate::pitr::ArchiveEpochId(succ.archive_epoch_id),
+                        segment_id: crate::pitr::SegmentId(succ.segment_id),
+                        predecessor: crate::pitr::ArchiveChainAnchor::LegacySegment(
+                            crate::pitr::SegmentAnchor {
+                                segment_id: crate::pitr::SegmentId(anchor_seg),
+                                wal_digest,
+                                seal_digest,
+                            },
+                        ),
+                        incarnation: succ.incarnation,
+                        flags: succ.wal_header_flags,
+                        lane_id: succ.lane_id,
+                        lane_count: succ.lane_count,
+                    };
+                    header.initial_prefix_digest().ok() == Some(succ.prefix_digest)
+                }
+                _ => false,
             };
-            if header.initial_prefix_digest().ok() != Some(succ.prefix_digest) {
+            if !prefix_matches {
                 return false;
             }
         }
@@ -3972,6 +5055,712 @@ impl Manifest {
         rest.len() < 3 && b"}}}".starts_with(rest)
     }
 
+    fn is_recoverable_v9_lifecycle_tail(records: &[ManifestRecord], tail: &[u8]) -> bool {
+        use std::collections::HashSet;
+
+        use crate::pitr::manifest::{
+            LogicalFrozenBoundary, ObligationState, PitrMode, PitrWalFormat,
+        };
+        use crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE;
+        use crate::wal::v9::{WAL_V9_FRAME_LEN, WAL_V9_HEADER_KNOWN_FLAGS};
+
+        #[derive(Clone, Copy, Eq, PartialEq)]
+        enum PrefixStep {
+            Matched,
+            Truncated,
+            Mismatch,
+        }
+
+        fn match_literal(rest: &mut &[u8], expected: &[u8]) -> PrefixStep {
+            if rest.is_empty() {
+                return PrefixStep::Truncated;
+            }
+            if let Some(next) = rest.strip_prefix(expected) {
+                *rest = next;
+                PrefixStep::Matched
+            } else if expected.starts_with(rest) {
+                *rest = &[];
+                PrefixStep::Truncated
+            } else {
+                PrefixStep::Mismatch
+            }
+        }
+
+        fn match_u64_decimal(rest: &mut &[u8]) -> (PrefixStep, Option<u64>) {
+            let bytes = *rest;
+            if bytes.is_empty() {
+                return (PrefixStep::Truncated, None);
+            }
+            let mut idx = 0_usize;
+            while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+                idx += 1;
+            }
+            if idx == 0 {
+                return (PrefixStep::Mismatch, None);
+            }
+            let digits = &bytes[..idx];
+            if digits.len() > 1 && digits[0] == b'0' {
+                return (PrefixStep::Mismatch, None);
+            }
+            let std::result::Result::Ok(text) = std::str::from_utf8(digits) else {
+                return (PrefixStep::Mismatch, None);
+            };
+            let std::result::Result::Ok(value) = text.parse::<u64>() else {
+                return (PrefixStep::Mismatch, None);
+            };
+            *rest = &bytes[idx..];
+            if rest.is_empty() {
+                (PrefixStep::Truncated, Some(value))
+            } else {
+                (PrefixStep::Matched, Some(value))
+            }
+        }
+
+        fn match_u8_array(rest: &mut &[u8], count: usize) -> PrefixStep {
+            match match_literal(rest, b"[") {
+                PrefixStep::Matched => {}
+                other => return other,
+            }
+            for i in 0..count {
+                if i > 0 {
+                    match match_literal(rest, b",") {
+                        PrefixStep::Matched => {}
+                        other => return other,
+                    }
+                }
+                let (step, val) = match_u64_decimal(rest);
+                if val.is_none_or(|v| v > 255) {
+                    return if step == PrefixStep::Truncated && val.is_none() {
+                        PrefixStep::Truncated
+                    } else {
+                        PrefixStep::Mismatch
+                    };
+                }
+                if step == PrefixStep::Truncated {
+                    return PrefixStep::Truncated;
+                }
+            }
+            match_literal(rest, b"]")
+        }
+
+        macro_rules! step_or_return {
+            ($expr:expr) => {
+                match $expr {
+                    PrefixStep::Matched => {}
+                    PrefixStep::Truncated => return true,
+                    PrefixStep::Mismatch => return false,
+                }
+            };
+        }
+
+        const ARCHIVING_DISC: &[u8] = b"{\"Pitr\":{\"V9SegmentArchiving\"";
+        const ARCHIVE_FAILED_DISC: &[u8] = b"{\"Pitr\":{\"V9SegmentArchiveFailed\"";
+        const FREEZE_STARTED_DISC: &[u8] = b"{\"Pitr\":{\"V9FreezeStarted\"";
+
+        let tail = tail.trim_ascii_start();
+        if tail.starts_with(ARCHIVING_DISC) {
+            let Some((pitr_state, _)) = Self::replay_pitr_state_and_memtables_for_tail(records)
+            else {
+                return false;
+            };
+            if pitr_state.mode != PitrMode::Enabled {
+                return false;
+            }
+            return pitr_state.obligations.iter().any(|(&seg_id, ob)| {
+                if ob.wal_format != PitrWalFormat::V9 || ob.state != ObligationState::Frozen {
+                    return false;
+                }
+                let expected = ManifestRecord::Pitr(PitrManifestRecord::V9SegmentArchiving {
+                    segment_id: seg_id,
+                });
+                let std::result::Result::Ok(expected_bytes) = serde_json::to_vec(&expected) else {
+                    return false;
+                };
+                tail.len() < expected_bytes.len() && expected_bytes.starts_with(tail)
+            });
+        }
+        if tail.starts_with(ARCHIVE_FAILED_DISC) {
+            let Some((pitr_state, _)) = Self::replay_pitr_state_and_memtables_for_tail(records)
+            else {
+                return false;
+            };
+            if pitr_state.mode != PitrMode::Enabled {
+                return false;
+            }
+            return pitr_state.obligations.iter().any(|(&seg_id, ob)| {
+                if ob.wal_format != PitrWalFormat::V9 || ob.state != ObligationState::Archiving {
+                    return false;
+                }
+                let expected = ManifestRecord::Pitr(PitrManifestRecord::V9SegmentArchiveFailed {
+                    segment_id: seg_id,
+                });
+                let std::result::Result::Ok(expected_bytes) = serde_json::to_vec(&expected) else {
+                    return false;
+                };
+                tail.len() < expected_bytes.len() && expected_bytes.starts_with(tail)
+            });
+        }
+        if !tail.starts_with(FREEZE_STARTED_DISC) {
+            return false;
+        }
+
+        let Some((pitr_state, pitr_memtable_segments)) =
+            Self::replay_pitr_state_and_memtables_for_tail(records)
+        else {
+            return false;
+        };
+        if pitr_state.mode != PitrMode::Enabled
+            || pitr_state.v9_pending_switch_plan.is_some()
+            || pitr_state.obligations.values().any(|ob| {
+                matches!(
+                    ob.state,
+                    ObligationState::Sealing | ObligationState::Freezing
+                )
+            })
+        {
+            return false;
+        }
+        let mut occupied_segments = HashSet::with_capacity(pitr_memtable_segments.len());
+        for &seg_id in pitr_memtable_segments.values() {
+            if !occupied_segments.insert(seg_id) {
+                return false;
+            }
+        }
+        let lane_count = pitr_state.wal_lane_count;
+        if lane_count == 0 {
+            return false;
+        }
+        let mut lane_active = Vec::with_capacity(usize::from(lane_count));
+        for lane_id in 0..lane_count {
+            let active = if lane_count > 1 {
+                pitr_state.lane_boundaries.get(&lane_id).copied()
+            } else {
+                pitr_state.active_boundary
+            };
+            let predecessor = if lane_count > 1 {
+                pitr_state.lane_predecessor_anchors.get(&lane_id).copied()
+            } else {
+                pitr_state.predecessor_anchor
+            };
+            let (Some(active), Some(predecessor)) = (active, predecessor) else {
+                return false;
+            };
+            if active.wal_format != PitrWalFormat::V9
+                || active.lane_id != lane_id
+                || pitr_state.obligations.contains_key(&active.segment_id)
+            {
+                return false;
+            }
+            if active
+                .durable_end
+                .checked_add(WAL_V9_FRAME_LEN as u64)
+                .is_none()
+            {
+                return false;
+            }
+            lane_active.push((lane_id, active, predecessor));
+        }
+
+        let mut rest = tail;
+        step_or_return!(match_literal(
+            &mut rest,
+            b"{\"Pitr\":{\"V9FreezeStarted\":{\"lanes\":{"
+        ));
+        for &(lane_id, active, predecessor) in &lane_active {
+            if lane_id > 0 {
+                step_or_return!(match_literal(&mut rest, b","));
+            }
+            let lane_key = format!("\"{lane_id}\":");
+            step_or_return!(match_literal(&mut rest, lane_key.as_bytes()));
+            let std::result::Result::Ok(active_json) = serde_json::to_string(&active) else {
+                return false;
+            };
+            let sealed_end = active.durable_end + WAL_V9_FRAME_LEN as u64;
+            let entry_prefix = format!(
+                "{{\"segment_id\":{},\"frozen_boundary\":{{\"active\":{active_json},\"sealed_end\":{sealed_end},\"terminal_frontier_digest\":",
+                active.segment_id
+            );
+            step_or_return!(match_literal(&mut rest, entry_prefix.as_bytes()));
+            let frontier_start = rest;
+            step_or_return!(match_u8_array(&mut rest, 32));
+            let frontier_bytes = &frontier_start[..frontier_start.len() - rest.len()];
+            step_or_return!(match_literal(&mut rest, b",\"logical_anchor_digest\":"));
+            let anchor_start = rest;
+            step_or_return!(match_u8_array(&mut rest, 32));
+            let anchor_bytes = &anchor_start[..anchor_start.len() - rest.len()];
+            let (
+                std::result::Result::Ok(terminal_frontier_digest),
+                std::result::Result::Ok(logical_anchor_digest),
+            ) = (
+                serde_json::from_slice::<[u8; 32]>(frontier_bytes),
+                serde_json::from_slice::<[u8; 32]>(anchor_bytes),
+            )
+            else {
+                return false;
+            };
+            let frozen_boundary = LogicalFrozenBoundary {
+                active,
+                sealed_end,
+                terminal_frontier_digest,
+                logical_anchor_digest,
+            };
+            if frozen_boundary.verify_digest(predecessor).is_err() {
+                return false;
+            }
+            step_or_return!(match_literal(&mut rest, b"}}"));
+        }
+
+        step_or_return!(match_literal(
+            &mut rest,
+            b"},\"switch_plan\":{\"successor_memtable_id\":"
+        ));
+        let (mt_step, mt_val) = match_u64_decimal(&mut rest);
+        match mt_step {
+            PrefixStep::Truncated => return true,
+            PrefixStep::Mismatch => return false,
+            PrefixStep::Matched => {
+                let Some(mt_id) = mt_val.and_then(|v| usize::try_from(v).ok()) else {
+                    return false;
+                };
+                if pitr_memtable_segments.contains_key(&mt_id) {
+                    return false;
+                }
+            }
+        }
+        step_or_return!(match_literal(&mut rest, b",\"successor_base_segment_id\":"));
+        let (base_step, base_val) = match_u64_decimal(&mut rest);
+        let base_segment_id = match base_step {
+            PrefixStep::Truncated => return true,
+            PrefixStep::Mismatch => return false,
+            PrefixStep::Matched => {
+                let Some(seg) = base_val else {
+                    return false;
+                };
+                if seg < pitr_state.next_segment_id || occupied_segments.contains(&seg) {
+                    return false;
+                }
+                seg
+            }
+        };
+        step_or_return!(match_literal(&mut rest, b",\"lanes\":{"));
+        let expect_multi_lane = lane_count >= 2;
+        let mut seen_successors = HashSet::with_capacity(usize::from(lane_count));
+        for &(lane_id, active, _) in &lane_active {
+            if lane_id > 0 {
+                step_or_return!(match_literal(&mut rest, b","));
+            }
+            let lane_prefix = format!(
+                "\"{lane_id}\":{{\"lane_id\":{lane_id},\"frozen_segment_id\":{},\"successor_segment_id\":",
+                active.segment_id
+            );
+            step_or_return!(match_literal(&mut rest, lane_prefix.as_bytes()));
+            let (succ_step, succ_val) = match_u64_decimal(&mut rest);
+            match succ_step {
+                PrefixStep::Truncated => {
+                    if let Some(v) = succ_val
+                        && lane_id == 0
+                        && !base_segment_id.to_string().starts_with(&v.to_string())
+                    {
+                        return false;
+                    }
+                    return true;
+                }
+                PrefixStep::Mismatch => return false,
+                PrefixStep::Matched => {
+                    let Some(succ_seg) = succ_val else {
+                        return false;
+                    };
+                    if succ_seg < pitr_state.next_segment_id
+                        || succ_seg <= active.segment_id
+                        || occupied_segments.contains(&succ_seg)
+                        || !seen_successors.insert(succ_seg)
+                        || (lane_id == 0 && succ_seg != base_segment_id)
+                    {
+                        return false;
+                    }
+                }
+            }
+            step_or_return!(match_literal(&mut rest, b",\"successor_incarnation\":"));
+            let inc_start = rest;
+            step_or_return!(match_u8_array(&mut rest, 16));
+            let inc_bytes = &inc_start[..inc_start.len() - rest.len()];
+            let std::result::Result::Ok(incarnation) =
+                serde_json::from_slice::<[u8; 16]>(inc_bytes)
+            else {
+                return false;
+            };
+            if incarnation == [0; 16] {
+                return false;
+            }
+            step_or_return!(match_literal(&mut rest, b",\"successor_header_flags\":"));
+            let flags_start = rest;
+            let (flags_step, flags_val) = match_u64_decimal(&mut rest);
+            match flags_step {
+                PrefixStep::Truncated => {
+                    let std::result::Result::Ok(prefix_str) = std::str::from_utf8(flags_start)
+                    else {
+                        return false;
+                    };
+                    return (0..=WAL_V9_HEADER_KNOWN_FLAGS).any(|f| {
+                        let has_ml = f & WAL_V8_HEADER_FLAG_MULTI_LANE != 0;
+                        has_ml == expect_multi_lane
+                            && f & !WAL_V9_HEADER_KNOWN_FLAGS == 0
+                            && f.to_string().starts_with(prefix_str)
+                    });
+                }
+                PrefixStep::Mismatch => return false,
+                PrefixStep::Matched => {
+                    let Some(v) = flags_val.and_then(|v| u16::try_from(v).ok()) else {
+                        return false;
+                    };
+                    let has_ml = v & WAL_V8_HEADER_FLAG_MULTI_LANE != 0;
+                    if has_ml != expect_multi_lane || v & !WAL_V9_HEADER_KNOWN_FLAGS != 0 {
+                        return false;
+                    }
+                }
+            }
+            step_or_return!(match_literal(&mut rest, b"}"));
+        }
+
+        rest.len() < 5 && b"}}}}}".starts_with(rest)
+    }
+
+    fn is_recoverable_v9_generation_installed_tail(
+        records: &[ManifestRecord],
+        tail: &[u8],
+    ) -> bool {
+        use std::collections::BTreeMap;
+
+        use crate::pitr::manifest::{
+            ActiveBoundary, ObligationState, PersistedChainAnchor, PitrMode, PitrWalFormat,
+            V9GenerationInstalledEntry,
+        };
+        use crate::wal::v9::WalV9Header;
+
+        #[derive(Clone, Copy, Eq, PartialEq)]
+        enum PrefixStep {
+            Matched,
+            Truncated,
+            Mismatch,
+        }
+
+        fn match_literal(rest: &mut &[u8], expected: &[u8]) -> PrefixStep {
+            if rest.is_empty() {
+                return PrefixStep::Truncated;
+            }
+            if let Some(next) = rest.strip_prefix(expected) {
+                *rest = next;
+                PrefixStep::Matched
+            } else if expected.starts_with(rest) {
+                *rest = &[];
+                PrefixStep::Truncated
+            } else {
+                PrefixStep::Mismatch
+            }
+        }
+
+        fn match_u64_decimal(rest: &mut &[u8], allow_negative: bool) -> (PrefixStep, Option<i128>) {
+            let bytes = *rest;
+            if bytes.is_empty() {
+                return (PrefixStep::Truncated, None);
+            }
+            let mut idx = 0_usize;
+            if allow_negative && bytes[idx] == b'-' {
+                idx += 1;
+                if idx == bytes.len() {
+                    *rest = &[];
+                    return (PrefixStep::Truncated, None);
+                }
+            }
+            let digit_start = idx;
+            while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+                idx += 1;
+            }
+            if idx == digit_start {
+                return (PrefixStep::Mismatch, None);
+            }
+            let digits = &bytes[digit_start..idx];
+            if digits.len() > 1 && digits[0] == b'0' {
+                return (PrefixStep::Mismatch, None);
+            }
+            if allow_negative && bytes[0] == b'-' && digits == b"0" {
+                return (PrefixStep::Mismatch, None);
+            }
+            let std::result::Result::Ok(text) = std::str::from_utf8(&bytes[..idx]) else {
+                return (PrefixStep::Mismatch, None);
+            };
+            let std::result::Result::Ok(value) = text.parse::<i128>() else {
+                return (PrefixStep::Mismatch, None);
+            };
+            *rest = &bytes[idx..];
+            if rest.is_empty() {
+                (PrefixStep::Truncated, Some(value))
+            } else {
+                (PrefixStep::Matched, Some(value))
+            }
+        }
+
+        fn match_u8_array(rest: &mut &[u8], count: usize) -> PrefixStep {
+            match match_literal(rest, b"[") {
+                PrefixStep::Matched => {}
+                other => return other,
+            }
+            for i in 0..count {
+                if i > 0 {
+                    match match_literal(rest, b",") {
+                        PrefixStep::Matched => {}
+                        other => return other,
+                    }
+                }
+                let (step, val) = match_u64_decimal(rest, false);
+                if val.is_none_or(|v| !(0..=255).contains(&v)) {
+                    return if step == PrefixStep::Truncated && val.is_none() {
+                        PrefixStep::Truncated
+                    } else {
+                        PrefixStep::Mismatch
+                    };
+                }
+                if step == PrefixStep::Truncated {
+                    return PrefixStep::Truncated;
+                }
+            }
+            match_literal(rest, b"]")
+        }
+
+        macro_rules! step_or_return {
+            ($expr:expr) => {
+                match $expr {
+                    PrefixStep::Matched => {}
+                    PrefixStep::Truncated => return true,
+                    PrefixStep::Mismatch => return false,
+                }
+            };
+        }
+
+        const V9_GEN_DISCRIMINATOR: &[u8] = b"{\"Pitr\":{\"V9GenerationInstalled\"";
+        const NEW_MEMTABLE_DISCRIMINATOR: &[u8] = b"{\"NewPitrMemtable\":{\"id\":";
+
+        let tail = tail.trim_ascii_start();
+        if tail.is_empty() {
+            return false;
+        }
+
+        // Case 1: truncated NewPitrMemtable following a durable V9GenerationInstalled.
+        if tail.starts_with(NEW_MEMTABLE_DISCRIMINATOR) {
+            let Some((pitr_state, pitr_memtable_segments)) =
+                Self::replay_pitr_state_and_memtables_for_tail(records)
+            else {
+                return false;
+            };
+            let std::result::Result::Ok(V9SwitchRecoveryAction::AppendMissingNewPitrMemtable {
+                memtable_id,
+                base_segment_id,
+                ..
+            }) = reconcile_v9_memtable_switch(&pitr_state, &pitr_memtable_segments)
+            else {
+                return false;
+            };
+            let expected = ManifestRecord::NewPitrMemtable {
+                id: memtable_id,
+                segment_id: base_segment_id,
+            };
+            let std::result::Result::Ok(expected_bytes) = serde_json::to_vec(&expected) else {
+                return false;
+            };
+            return tail.len() < expected_bytes.len() && expected_bytes.starts_with(tail);
+        }
+
+        // Case 2: truncated V9GenerationInstalled following a durable V9FreezeStarted.
+        if !tail.starts_with(V9_GEN_DISCRIMINATOR) {
+            return false;
+        }
+
+        let Some((pitr_state, pitr_memtable_segments)) =
+            Self::replay_pitr_state_and_memtables_for_tail(records)
+        else {
+            return false;
+        };
+        if !matches!(
+            pitr_state.mode,
+            PitrMode::Enabled | PitrMode::ReconciliationRequired
+        ) {
+            return false;
+        }
+        let std::result::Result::Ok(V9SwitchRecoveryAction::ResumeFreeze { plan }) =
+            reconcile_v9_memtable_switch(&pitr_state, &pitr_memtable_segments)
+        else {
+            return false;
+        };
+        let Some(timeline_id) = pitr_state.timeline_id else {
+            return false;
+        };
+        let Some(archive_epoch_id) = pitr_state.archive_epoch_id else {
+            return false;
+        };
+        let mut entries = BTreeMap::new();
+        let mut max_frozen_commit: Option<(u64, u64)> = None;
+        let expected_lane_count = if pitr_state.wal_lane_count > 1 {
+            pitr_state.wal_lane_count
+        } else {
+            0
+        };
+        for lane_id in 0..pitr_state.wal_lane_count {
+            let Some(plan_lane) = plan.lanes.get(&lane_id) else {
+                return false;
+            };
+            let Some(ob) = pitr_state.obligations.get(&plan_lane.frozen_segment_id) else {
+                return false;
+            };
+            if ob.state != ObligationState::Freezing
+                || ob.wal_format != PitrWalFormat::V9
+                || ob.lane_id != lane_id
+                || ob.successor_segment_id != plan_lane.successor_segment_id
+            {
+                return false;
+            }
+            let Some(frozen) = ob.v9_frozen_boundary else {
+                return false;
+            };
+            let segment_anchor = PersistedChainAnchor::LogicalSegmentV9 {
+                segment_id: plan_lane.frozen_segment_id,
+                logical_anchor_digest: frozen.logical_anchor_digest,
+            };
+            let header = WalV9Header {
+                timeline_id: crate::pitr::TimelineId(timeline_id),
+                archive_epoch_id: crate::pitr::ArchiveEpochId(archive_epoch_id),
+                segment_id: crate::pitr::SegmentId(plan_lane.successor_segment_id),
+                predecessor: segment_anchor.to_archive_chain_anchor(),
+                incarnation: plan_lane.successor_incarnation,
+                flags: plan_lane.successor_header_flags,
+                lane_id,
+                lane_count: expected_lane_count,
+            };
+            let std::result::Result::Ok(prefix_digest) = header.initial_prefix_digest() else {
+                return false;
+            };
+            let successor_active_boundary = ActiveBoundary {
+                timeline_id,
+                archive_epoch_id,
+                segment_id: plan_lane.successor_segment_id,
+                incarnation: plan_lane.successor_incarnation,
+                wal_format: PitrWalFormat::V9,
+                wal_header_flags: plan_lane.successor_header_flags,
+                lane_id,
+                lane_count: expected_lane_count,
+                ticket_end: 0,
+                durable_end: crate::wal::v9::WAL_V9_HEADER_LEN as u64,
+                last_commit_ts: 0,
+                prefix_digest,
+            };
+            if frozen.active.ticket_end != 0 {
+                let ts = frozen.active.last_commit_ts;
+                if max_frozen_commit.is_none_or(|(_, max_ts)| ts > max_ts) {
+                    max_frozen_commit = Some((plan_lane.frozen_segment_id, ts));
+                }
+            }
+            entries.insert(
+                lane_id,
+                V9GenerationInstalledEntry {
+                    segment_id: plan_lane.frozen_segment_id,
+                    segment_anchor,
+                    successor_active_boundary,
+                },
+            );
+        }
+
+        // All-empty V9 rotation is 100% deterministic.
+        if max_frozen_commit.is_none() {
+            let expected = ManifestRecord::Pitr(PitrManifestRecord::V9GenerationInstalled {
+                lanes: entries,
+                switch_plan: plan,
+                last_recorded_at: None,
+                last_commit_anchor: None,
+            });
+            let std::result::Result::Ok(expected_bytes) = serde_json::to_vec(&expected) else {
+                return false;
+            };
+            return tail.len() < expected_bytes.len() && expected_bytes.starts_with(tail);
+        }
+
+        // Non-empty V9 rotation: exact deterministic prefix up to last_recorded_at.
+        let (max_seg_id, max_ts) = max_frozen_commit.expect("checked Some");
+        let placeholder = ManifestRecord::Pitr(PitrManifestRecord::V9GenerationInstalled {
+            lanes: entries,
+            switch_plan: plan,
+            last_recorded_at: None,
+            last_commit_anchor: None,
+        });
+        let std::result::Result::Ok(placeholder_bytes) = serde_json::to_vec(&placeholder) else {
+            return false;
+        };
+        const MARKER: &[u8] = b",\"last_recorded_at\":null,\"last_commit_anchor\":null}}}";
+        let Some(deterministic_prefix) = placeholder_bytes.strip_suffix(MARKER) else {
+            return false;
+        };
+
+        let mut rest = tail;
+        step_or_return!(match_literal(&mut rest, deterministic_prefix));
+        step_or_return!(match_literal(
+            &mut rest,
+            b",\"last_recorded_at\":{\"secs\":"
+        ));
+        let (secs_step, secs_val) = match_u64_decimal(&mut rest, true);
+        let high_water_secs = match secs_step {
+            PrefixStep::Truncated => {
+                if let Some(v) = secs_val
+                    && i64::try_from(v).is_err()
+                {
+                    return false;
+                }
+                return true;
+            }
+            PrefixStep::Mismatch => return false,
+            PrefixStep::Matched => {
+                let Some(v) = secs_val.and_then(|v| i64::try_from(v).ok()) else {
+                    return false;
+                };
+                if let Some(prev) = pitr_state.last_recorded_at
+                    && v < prev.secs
+                {
+                    return false;
+                }
+                v
+            }
+        };
+        step_or_return!(match_literal(&mut rest, b",\"nanos\":"));
+        let (nanos_step, nanos_val) = match_u64_decimal(&mut rest, false);
+        let high_water_nanos = match nanos_step {
+            PrefixStep::Truncated => {
+                if let Some(v) = nanos_val
+                    && !(0..1_000_000_000).contains(&v)
+                {
+                    return false;
+                }
+                return true;
+            }
+            PrefixStep::Mismatch => return false,
+            PrefixStep::Matched => {
+                let Some(v) = nanos_val.filter(|v| (0..1_000_000_000).contains(v)) else {
+                    return false;
+                };
+                if let Some(prev) = pitr_state.last_recorded_at
+                    && (high_water_secs, v as u32) < (prev.secs, prev.nanos)
+                {
+                    return false;
+                }
+                v
+            }
+        };
+        let anchor_prefix = format!(
+            "}},\"last_commit_anchor\":{{\"segment_id\":{max_seg_id},\"commit_ts\":{max_ts},\"recorded_at\":{{\"secs\":{high_water_secs},\"nanos\":{high_water_nanos}}},\"entry_digest\":"
+        );
+        step_or_return!(match_literal(&mut rest, anchor_prefix.as_bytes()));
+        step_or_return!(match_u8_array(&mut rest, 32));
+        step_or_return!(match_literal(&mut rest, b"}"));
+
+        rest.len() < 3 && b"}}}".starts_with(rest)
+    }
+
     fn is_recoverable_multi_lane_reclaimed_tail(records: &[ManifestRecord], tail: &[u8]) -> bool {
         use std::collections::BTreeSet;
 
@@ -3993,10 +5782,12 @@ impl Manifest {
         let lane_count = pitr_state.wal_lane_count;
         if lane_count < 2
             || pitr_state.lane_boundaries.len() != usize::from(lane_count)
-            || pitr_state
-                .obligations
-                .values()
-                .any(|ob| ob.state == ObligationState::Sealing)
+            || pitr_state.obligations.values().any(|ob| {
+                matches!(
+                    ob.state,
+                    ObligationState::Sealing | ObligationState::Freezing
+                )
+            })
         {
             return false;
         }

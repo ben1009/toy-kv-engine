@@ -17,7 +17,9 @@ const PRE_V10_PITR_MANIFEST_FORMAT_VERSION: u32 = 9;
 // Version 10 persists the WAL format that gives an Active prefix digest meaning.
 const PRE_V11_PITR_MANIFEST_FORMAT_VERSION: u32 = 10;
 // Version 11 persists per-lane Active boundaries and lane identity for multi-lane V8 WALs.
-pub(crate) const PITR_MANIFEST_FORMAT_VERSION: u32 = 11;
+const PRE_V12_PITR_MANIFEST_FORMAT_VERSION: u32 = 11;
+// Version 12 persists V9 lightweight-freeze boundaries, logical anchors, and switch plans.
+pub(crate) const PITR_MANIFEST_FORMAT_VERSION: u32 = 12;
 pub(crate) const MAX_PITR_SNAPSHOT_BYTES: usize = 1 << 20;
 pub(crate) const MAX_PITR_RECORD_STREAM_BYTES: usize = 4 << 20;
 const PITR_SNAPSHOT_MAGIC: &[u8; 5] = b"PITR7";
@@ -70,6 +72,53 @@ pub(crate) enum PersistedChainAnchor {
         wal_digest: [u8; 32],
         seal_digest: [u8; 32],
     },
+    LogicalSegmentV9 {
+        segment_id: u64,
+        logical_anchor_digest: [u8; 32],
+    },
+}
+
+impl PersistedChainAnchor {
+    pub(crate) fn to_archive_chain_anchor(self) -> crate::pitr::ArchiveChainAnchor {
+        match self {
+            Self::Genesis { archive_epoch_id } => crate::pitr::ArchiveChainAnchor::Genesis {
+                archive_epoch_id: crate::pitr::ArchiveEpochId(archive_epoch_id),
+            },
+            Self::Segment {
+                segment_id,
+                wal_digest,
+                seal_digest,
+            } => crate::pitr::ArchiveChainAnchor::LegacySegment(crate::pitr::SegmentAnchor {
+                segment_id: crate::pitr::SegmentId(segment_id),
+                wal_digest,
+                seal_digest,
+            }),
+            Self::LogicalSegmentV9 {
+                segment_id,
+                logical_anchor_digest,
+            } => crate::pitr::ArchiveChainAnchor::LogicalSegmentV9(crate::pitr::SegmentAnchorV9 {
+                segment_id: crate::pitr::SegmentId(segment_id),
+                logical_anchor_digest,
+            }),
+        }
+    }
+
+    pub(crate) fn from_archive_chain_anchor(anchor: crate::pitr::ArchiveChainAnchor) -> Self {
+        match anchor {
+            crate::pitr::ArchiveChainAnchor::Genesis { archive_epoch_id } => Self::Genesis {
+                archive_epoch_id: archive_epoch_id.0,
+            },
+            crate::pitr::ArchiveChainAnchor::LegacySegment(segment) => Self::Segment {
+                segment_id: segment.segment_id.0,
+                wal_digest: segment.wal_digest,
+                seal_digest: segment.seal_digest,
+            },
+            crate::pitr::ArchiveChainAnchor::LogicalSegmentV9(segment) => Self::LogicalSegmentV9 {
+                segment_id: segment.segment_id.0,
+                logical_anchor_digest: segment.logical_anchor_digest,
+            },
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
@@ -160,9 +209,23 @@ impl ActiveBoundary {
             && self.lane_count == header.lane_count
     }
 
+    pub(crate) fn matches_v9_header_identity(&self, header: &crate::wal::v9::WalV9Header) -> bool {
+        self.wal_format == PitrWalFormat::V9
+            && self.timeline_id == header.timeline_id.0
+            && self.archive_epoch_id == header.archive_epoch_id.0
+            && self.segment_id == header.segment_id.0
+            && self.incarnation == header.incarnation
+            && self.wal_header_flags == header.flags
+            && self.lane_id == header.lane_id
+            && self.lane_count == header.lane_count
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         ensure!(
-            matches!(self.wal_format, PitrWalFormat::V7 | PitrWalFormat::V8),
+            matches!(
+                self.wal_format,
+                PitrWalFormat::V7 | PitrWalFormat::V8 | PitrWalFormat::V9
+            ),
             "Active WAL boundary has no supported digest format"
         );
         match self.wal_format {
@@ -170,6 +233,17 @@ impl ActiveBoundary {
                 ensure!(
                     self.wal_header_flags & !crate::wal::v8::codec::WAL_V8_HEADER_KNOWN_FLAGS == 0,
                     "Active WAL boundary carries unknown V8 header flags"
+                );
+                crate::wal::v8::codec::validate_wal_v8_lane_identity(
+                    self.wal_header_flags,
+                    self.lane_id,
+                    self.lane_count,
+                )?;
+            }
+            PitrWalFormat::V9 => {
+                ensure!(
+                    self.wal_header_flags & !crate::wal::v9::WAL_V9_HEADER_KNOWN_FLAGS == 0,
+                    "Active WAL boundary carries unknown V9 header flags"
                 );
                 crate::wal::v8::codec::validate_wal_v8_lane_identity(
                     self.wal_header_flags,
@@ -251,6 +325,164 @@ impl ImmutableBoundary {
     }
 }
 
+/// Logical frozen boundary captured for a V9 segment without scanning the WAL
+/// file or computing whole-file SHA-256 during rotation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct LogicalFrozenBoundary {
+    pub(crate) active: ActiveBoundary,
+    pub(crate) sealed_end: u64,
+    pub(crate) terminal_frontier_digest: [u8; 32],
+    pub(crate) logical_anchor_digest: [u8; 32],
+}
+
+impl LogicalFrozenBoundary {
+    pub(crate) fn to_logical_segment_anchor(self) -> crate::wal::v9::LogicalSegmentAnchor {
+        crate::wal::v9::LogicalSegmentAnchor {
+            segment_id: self.active.segment_id,
+            incarnation: self.active.incarnation,
+            ticket_end: self.active.ticket_end,
+            durable_end: self.active.durable_end,
+            last_commit_ts: self.active.last_commit_ts,
+            prefix_digest: self.active.prefix_digest,
+            terminal_frontier_digest: self.terminal_frontier_digest,
+        }
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        self.active.validate()?;
+        ensure!(
+            self.active.wal_format == PitrWalFormat::V9,
+            "logical frozen boundary requires V9 WAL format"
+        );
+        ensure!(
+            self.active.prefix_digest != [0; 32],
+            "logical frozen boundary prefix digest is empty"
+        );
+        ensure!(
+            self.terminal_frontier_digest != [0; 32],
+            "logical frozen boundary terminal frontier digest is empty"
+        );
+        ensure!(
+            self.logical_anchor_digest != [0; 32],
+            "logical frozen boundary anchor digest is empty"
+        );
+        let min_sealed_end = self
+            .active
+            .durable_end
+            .checked_add(crate::wal::v9::WAL_V9_FRAME_LEN as u64)
+            .ok_or_else(|| anyhow::anyhow!("logical frozen boundary overflows"))?;
+        ensure!(
+            self.sealed_end
+                .is_multiple_of(crate::wal::v9::WAL_V9_FRAME_LEN as u64)
+                && self.sealed_end == min_sealed_end
+                && self.sealed_end <= crate::wal::MAX_WAL_FILE_SIZE,
+            "logical frozen boundary sealed_end must equal durable_end + frame size"
+        );
+
+        Ok(())
+    }
+
+    pub(crate) fn verify_digest(&self, predecessor: PersistedChainAnchor) -> Result<()> {
+        self.validate()?;
+        let header = crate::wal::v9::WalV9Header {
+            timeline_id: crate::pitr::TimelineId(self.active.timeline_id),
+            archive_epoch_id: crate::pitr::ArchiveEpochId(self.active.archive_epoch_id),
+            segment_id: crate::pitr::SegmentId(self.active.segment_id),
+            predecessor: predecessor.to_archive_chain_anchor(),
+            incarnation: self.active.incarnation,
+            flags: self.active.wal_header_flags,
+            lane_id: self.active.lane_id,
+            lane_count: self.active.lane_count,
+        };
+        let expected = header.logical_anchor_digest(&self.to_logical_segment_anchor())?;
+        ensure!(
+            expected == self.logical_anchor_digest,
+            "logical frozen boundary digest mismatch"
+        );
+
+        Ok(())
+    }
+}
+
+/// Per-lane deterministic successor specification persisted in `V9FreezeStarted`
+/// and `V9GenerationInstalled`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct V9LaneSuccessorPlan {
+    pub(crate) lane_id: u8,
+    pub(crate) frozen_segment_id: u64,
+    pub(crate) successor_segment_id: u64,
+    pub(crate) successor_incarnation: [u8; 16],
+    pub(crate) successor_header_flags: u16,
+}
+
+/// Deterministic MemTable and WAL successor switch plan persisted across
+/// `V9FreezeStarted` -> `V9GenerationInstalled` -> `NewPitrMemtable`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct V9SuccessorSwitchPlan {
+    pub(crate) successor_memtable_id: usize,
+    pub(crate) successor_base_segment_id: u64,
+    pub(crate) lanes: BTreeMap<u8, V9LaneSuccessorPlan>,
+}
+
+impl V9SuccessorSwitchPlan {
+    pub(crate) fn validate(&self, wal_lane_count: u8) -> Result<()> {
+        ensure!(
+            wal_lane_count >= 1,
+            "V9 switch plan lane count must be >= 1"
+        );
+        ensure!(
+            self.lanes.len() == usize::from(wal_lane_count),
+            "V9 switch plan lane count mismatch"
+        );
+        let expect_multi_lane = wal_lane_count >= 2;
+        let mut seen_frozen = HashSet::with_capacity(self.lanes.len());
+        let mut seen_successors = HashSet::with_capacity(self.lanes.len());
+        for lane_id in 0..wal_lane_count {
+            let entry = self
+                .lanes
+                .get(&lane_id)
+                .ok_or_else(|| anyhow::anyhow!("V9 switch plan is missing lane {lane_id}"))?;
+            ensure!(
+                entry.lane_id == lane_id,
+                "V9 switch plan lane {lane_id} identity mismatch"
+            );
+            ensure!(
+                entry.successor_segment_id > entry.frozen_segment_id,
+                "V9 switch plan lane {lane_id} successor segment is not monotonic"
+            );
+            ensure!(
+                seen_frozen.insert(entry.frozen_segment_id),
+                "V9 switch plan reuses frozen segment ID"
+            );
+            ensure!(
+                seen_successors.insert(entry.successor_segment_id),
+                "V9 switch plan reuses successor segment ID"
+            );
+            ensure!(
+                entry.successor_incarnation != [0; 16],
+                "V9 switch plan lane {lane_id} incarnation is empty"
+            );
+            ensure!(
+                entry.successor_header_flags & !crate::wal::v9::WAL_V9_HEADER_KNOWN_FLAGS == 0,
+                "V9 switch plan lane {lane_id} carries unknown header flags"
+            );
+            let has_multi_lane_flag = entry.successor_header_flags
+                & crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE
+                != 0;
+            ensure!(
+                has_multi_lane_flag == expect_multi_lane,
+                "V9 switch plan lane {lane_id} MULTI_LANE flag mismatch"
+            );
+        }
+        ensure!(
+            self.successor_base_segment_id == self.lanes[&0].successor_segment_id,
+            "V9 switch plan successor_base_segment_id does not mirror lane 0"
+        );
+
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) enum CoverageBreakReason {
     RepositoryUnavailable,
@@ -283,6 +515,9 @@ pub(crate) enum PitrMode {
 pub(crate) enum ObligationState {
     Sealing,
     Sealed,
+    Freezing,
+    Frozen,
+    Archiving,
     Archived,
     Reclaimable,
     Abandoned,
@@ -295,6 +530,7 @@ pub(crate) enum PitrWalFormat {
     LegacyV5V6,
     V7,
     V8,
+    V9,
 }
 
 fn legacy_active_boundary_format() -> PitrWalFormat {
@@ -327,6 +563,10 @@ pub(crate) struct PitrObligation {
     /// Legacy v5/v6 obligations do not have this boundary.
     #[serde(default)]
     pub(crate) immutable_boundary: Option<ImmutableBoundary>,
+    /// Lightweight logical frozen boundary captured for V9 obligations before
+    /// truncation and successor installation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) v9_frozen_boundary: Option<LogicalFrozenBoundary>,
     /// Empty v7 successor identity durably chosen before sealing a legacy
     /// source for migration. Cleared when `SegmentSealed` publishes the handoff.
     /// Retained for cleanup if a coverage gap abandons the pending migration.
@@ -381,6 +621,14 @@ pub(crate) struct PitrState {
     pub(crate) obligations: BTreeMap<u64, PitrObligation>,
     pub(crate) uncertain_segment_id: Option<u64>,
     pub(crate) recovery_gap: Option<PersistedRecoveryGap>,
+    /// Pending deterministic switch plan captured by `V9FreezeStarted` and
+    /// cleared when `V9GenerationInstalled` commits (or `CoverageGap` abandons).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) v9_pending_switch_plan: Option<V9SuccessorSwitchPlan>,
+    /// Most recently installed V9 switch plan, used to idempotently reconcile
+    /// `ManifestRecord::NewPitrMemtable` across crashes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) v9_installed_switch_plan: Option<V9SuccessorSwitchPlan>,
     /// Recovery-only marker for pre-v9 manifests that could omit the initial
     /// boundary of a v7 successor. Never serialized into a new snapshot.
     #[serde(skip)]
@@ -410,6 +658,8 @@ impl Default for PitrState {
             obligations: BTreeMap::new(),
             uncertain_segment_id: None,
             recovery_gap: None,
+            v9_pending_switch_plan: None,
+            v9_installed_switch_plan: None,
             legacy_v7_boundary_recovery: false,
         }
     }
@@ -572,7 +822,9 @@ impl PitrState {
                     && self.lane_archive_watermarks.is_empty()
                     && self.wal_lane_count == 1
                     && self.obligations.is_empty()
-                    && self.uncertain_segment_id.is_none(),
+                    && self.uncertain_segment_id.is_none()
+                    && self.v9_pending_switch_plan.is_none()
+                    && self.v9_installed_switch_plan.is_none(),
                 "disabled PITR state is not canonical"
             );
             if is_legacy {
@@ -632,7 +884,9 @@ impl PitrState {
                     && self.lane_predecessor_anchors.is_empty()
                     && self.lane_archive_watermarks.is_empty()
                     && self.wal_lane_count >= 1
-                    && self.obligations.is_empty(),
+                    && self.obligations.is_empty()
+                    && self.v9_pending_switch_plan.is_none()
+                    && self.v9_installed_switch_plan.is_none(),
                 "enabling PITR state has live segments"
             );
             ensure!(
@@ -670,7 +924,10 @@ impl PitrState {
                 self.predecessor_anchor.is_some(),
                 "active PITR epoch is missing predecessor anchor"
             );
-            if let Some(PersistedChainAnchor::Segment { segment_id, .. }) = self.predecessor_anchor
+            if let Some(
+                PersistedChainAnchor::Segment { segment_id, .. }
+                | PersistedChainAnchor::LogicalSegmentV9 { segment_id, .. },
+            ) = self.predecessor_anchor
             {
                 ensure!(
                     segment_id < active,
@@ -697,6 +954,15 @@ impl PitrState {
                             "single-lane PITR lane_boundaries does not match active_boundary"
                         );
                     }
+                    if matches!(
+                        self.predecessor_anchor,
+                        Some(PersistedChainAnchor::LogicalSegmentV9 { .. })
+                    ) {
+                        ensure!(
+                            boundary.wal_format == PitrWalFormat::V9,
+                            "single-lane PITR state cannot downgrade from V9"
+                        );
+                    }
                     if boundary.wal_format == PitrWalFormat::V8
                         && boundary.ticket_end == 0
                         && let Some(anchor @ PersistedChainAnchor::Segment { .. }) =
@@ -704,10 +970,26 @@ impl PitrState {
                     {
                         validate_v8_empty_successor_prefix_binding(boundary, anchor, "v8 active")?;
                     }
+                    if boundary.wal_format == PitrWalFormat::V9
+                        && boundary.ticket_end == 0
+                        && let Some(
+                            anchor @ (PersistedChainAnchor::Segment { .. }
+                            | PersistedChainAnchor::LogicalSegmentV9 { .. }),
+                        ) = self.predecessor_anchor
+                    {
+                        validate_v9_empty_successor_prefix_binding(boundary, anchor, "v9 active")?;
+                    }
                 } else {
                     ensure!(
                         self.lane_boundaries.is_empty(),
                         "single-lane PITR state retains lane_boundaries without active_boundary"
+                    );
+                    ensure!(
+                        !matches!(
+                            self.predecessor_anchor,
+                            Some(PersistedChainAnchor::LogicalSegmentV9 { .. })
+                        ),
+                        "single-lane V9 predecessor requires an Active V9 boundary"
                     );
                 }
             } else {
@@ -733,11 +1015,11 @@ impl PitrState {
                     })?;
                     boundary.validate()?;
                     ensure!(
-                        boundary.wal_format == PitrWalFormat::V8
+                        matches!(boundary.wal_format, PitrWalFormat::V8 | PitrWalFormat::V9)
                             && boundary.wal_header_flags
                                 & crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE
                                 != 0,
-                        "multi-lane PITR Active boundary must use multi-lane V8 format"
+                        "multi-lane PITR Active boundary must use multi-lane V8 or V9 format"
                     );
                     ensure!(
                         boundary.lane_id == lane_id && boundary.lane_count == self.wal_lane_count,
@@ -793,10 +1075,58 @@ impl PitrState {
                                 );
                             }
                             if boundary.ticket_end == 0 {
-                                validate_v8_empty_successor_prefix_binding(
+                                match boundary.wal_format {
+                                    PitrWalFormat::V8 => {
+                                        validate_v8_empty_successor_prefix_binding(
+                                            boundary,
+                                            anchor,
+                                            "multi-lane active",
+                                        )?;
+                                    }
+                                    PitrWalFormat::V9 => {
+                                        validate_v9_empty_successor_prefix_binding(
+                                            boundary,
+                                            anchor,
+                                            "multi-lane v9 active",
+                                        )?;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        PersistedChainAnchor::LogicalSegmentV9 {
+                            segment_id,
+                            logical_anchor_digest,
+                        } => {
+                            ensure!(
+                                boundary.wal_format == PitrWalFormat::V9,
+                                "multi-lane PITR lane {lane_id} cannot downgrade from V9"
+                            );
+                            ensure!(
+                                segment_id < boundary.segment_id,
+                                "multi-lane PITR lane {lane_id} V9 predecessor is not before active segment"
+                            );
+                            ensure!(
+                                seen_predecessor_segments.insert(segment_id),
+                                "multi-lane PITR lanes reuse predecessor segment ID"
+                            );
+                            if let Some(obligation) = self.obligations.get(&segment_id) {
+                                ensure!(
+                                    obligation.lane_id == lane_id
+                                        && obligation.wal_format == PitrWalFormat::V9
+                                        && obligation.state != ObligationState::Freezing
+                                        && obligation.v9_frozen_boundary.is_some_and(|frozen| {
+                                            frozen.logical_anchor_digest == logical_anchor_digest
+                                        })
+                                        && obligation.successor_segment_id == boundary.segment_id,
+                                    "multi-lane PITR lane {lane_id} V9 predecessor anchor disagrees with obligation"
+                                );
+                            }
+                            if boundary.ticket_end == 0 {
+                                validate_v9_empty_successor_prefix_binding(
                                     boundary,
                                     anchor,
-                                    "multi-lane active",
+                                    "multi-lane v9 active",
                                 )?;
                             }
                         }
@@ -807,24 +1137,41 @@ impl PitrState {
                             "multi-lane PITR Active boundary obligation belongs to wrong lane"
                         );
                         ensure!(
-                            obligation.state == ObligationState::Sealing
-                                || (self.mode == PitrMode::ReconciliationRequired
-                                    && obligation.state == ObligationState::Abandoned),
+                            matches!(
+                                obligation.state,
+                                ObligationState::Sealing | ObligationState::Freezing
+                            ) || (self.mode == PitrMode::ReconciliationRequired
+                                && obligation.state == ObligationState::Abandoned),
                             "Active WAL boundary has an incompatible segment obligation"
                         );
-                        let immutable = obligation.immutable_boundary.ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "Active versioned sealing obligation is missing its immutable boundary"
-                            )
-                        })?;
-                        immutable.validate()?;
-                        ensure!(
-                            immutable.active == boundary
-                                && immutable.active.wal_format == obligation.wal_format
-                                && immutable.sealed_end == obligation.logical_length,
-                            "Active sealing obligation disagrees with its durable boundary"
-                        );
-                        validate_active_sealing_length(boundary, obligation.logical_length)?;
+                        if obligation.wal_format == PitrWalFormat::V9 {
+                            let frozen = obligation.v9_frozen_boundary.ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "Active V9 freezing obligation is missing its frozen boundary"
+                                )
+                            })?;
+                            frozen.validate()?;
+                            ensure!(
+                                frozen.active == boundary
+                                    && frozen.sealed_end == obligation.logical_length,
+                                "Active V9 freezing obligation disagrees with its durable boundary"
+                            );
+                            frozen.verify_digest(anchor)?;
+                        } else {
+                            let immutable = obligation.immutable_boundary.ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "Active versioned sealing obligation is missing its immutable boundary"
+                                )
+                            })?;
+                            immutable.validate()?;
+                            ensure!(
+                                immutable.active == boundary
+                                    && immutable.active.wal_format == obligation.wal_format
+                                    && immutable.sealed_end == obligation.logical_length,
+                                "Active sealing obligation disagrees with its durable boundary"
+                            );
+                            validate_active_sealing_length(boundary, obligation.logical_length)?;
+                        }
                     }
                 }
                 let sealing_count = self
@@ -832,9 +1179,22 @@ impl PitrState {
                     .values()
                     .filter(|obligation| obligation.state == ObligationState::Sealing)
                     .count();
+                let freezing_count = self
+                    .obligations
+                    .values()
+                    .filter(|obligation| obligation.state == ObligationState::Freezing)
+                    .count();
+                ensure!(
+                    !(sealing_count > 0 && freezing_count > 0),
+                    "multi-lane PITR state cannot mix Sealing and Freezing obligations"
+                );
                 ensure!(
                     sealing_count == 0 || sealing_count == usize::from(self.wal_lane_count),
                     "multi-lane PITR state has an incomplete coordinated sealing set"
+                );
+                ensure!(
+                    freezing_count == 0 || freezing_count == usize::from(self.wal_lane_count),
+                    "multi-lane PITR state has an incomplete coordinated V9 freezing set"
                 );
                 if sealing_count > 0 {
                     for (&lane_id, &boundary) in &self.lane_boundaries {
@@ -843,6 +1203,16 @@ impl PitrState {
                                 o.state == ObligationState::Sealing && o.lane_id == lane_id
                             }),
                             "multi-lane PITR coordinated sealing omits active lane {lane_id}"
+                        );
+                    }
+                }
+                if freezing_count > 0 {
+                    for (&lane_id, &boundary) in &self.lane_boundaries {
+                        ensure!(
+                            self.obligations.get(&boundary.segment_id).is_some_and(|o| {
+                                o.state == ObligationState::Freezing && o.lane_id == lane_id
+                            }),
+                            "multi-lane PITR coordinated V9 freezing omits active lane {lane_id}"
                         );
                     }
                 }
@@ -878,31 +1248,154 @@ impl PitrState {
             );
             if let Some(obligation) = self.obligations.get(&boundary.segment_id) {
                 ensure!(
-                    obligation.state == ObligationState::Sealing
-                        || (self.mode == PitrMode::ReconciliationRequired
-                            && obligation.state == ObligationState::Abandoned),
+                    matches!(
+                        obligation.state,
+                        ObligationState::Sealing | ObligationState::Freezing
+                    ) || (self.mode == PitrMode::ReconciliationRequired
+                        && obligation.state == ObligationState::Abandoned),
                     "Active WAL boundary has an incompatible segment obligation"
                 );
-                let immutable = obligation.immutable_boundary.ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "Active versioned sealing obligation is missing its immutable boundary"
-                    )
+                if obligation.wal_format == PitrWalFormat::V9 {
+                    let frozen = obligation.v9_frozen_boundary.ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Active V9 freezing obligation is missing its frozen boundary"
+                        )
+                    })?;
+                    frozen.validate()?;
+                    ensure!(
+                        frozen.active == boundary && frozen.sealed_end == obligation.logical_length,
+                        "Active V9 freezing obligation disagrees with its durable boundary"
+                    );
+                } else {
+                    let immutable = obligation.immutable_boundary.ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Active versioned sealing obligation is missing its immutable boundary"
+                        )
+                    })?;
+                    immutable.validate()?;
+                    ensure!(
+                        immutable.active == boundary
+                            && immutable.active.wal_format == obligation.wal_format
+                            && immutable.sealed_end == obligation.logical_length,
+                        "Active sealing obligation disagrees with its durable boundary"
+                    );
+                    validate_active_sealing_length(boundary, obligation.logical_length)?;
+                }
+            }
+        }
+        let total_freezing_count = self
+            .obligations
+            .values()
+            .filter(|obligation| obligation.state == ObligationState::Freezing)
+            .count();
+        ensure!(
+            self.v9_pending_switch_plan.is_some() == (total_freezing_count > 0),
+            "V9 pending switch plan does not match Freezing obligations"
+        );
+        if let Some(plan) = &self.v9_pending_switch_plan {
+            plan.validate(self.wal_lane_count)?;
+            ensure!(
+                total_freezing_count == usize::from(self.wal_lane_count),
+                "V9 pending switch plan does not cover every lane"
+            );
+            for lane_id in 0..self.wal_lane_count {
+                let plan_lane = plan.lanes[&lane_id];
+                let active_boundary = if self.wal_lane_count > 1 {
+                    self.lane_boundaries.get(&lane_id).copied()
+                } else {
+                    self.active_boundary
+                }
+                .ok_or_else(|| {
+                    anyhow::anyhow!("V9 pending switch plan lane {lane_id} lacks Active boundary")
                 })?;
-                immutable.validate()?;
                 ensure!(
-                    immutable.active == boundary
-                        && immutable.active.wal_format == obligation.wal_format
-                        && immutable.sealed_end == obligation.logical_length,
-                    "Active sealing obligation disagrees with its durable boundary"
+                    active_boundary.wal_format == PitrWalFormat::V9
+                        && active_boundary.segment_id == plan_lane.frozen_segment_id,
+                    "V9 pending switch plan lane {lane_id} disagrees with Active boundary"
                 );
-                validate_active_sealing_length(boundary, obligation.logical_length)?;
+                let ob = self
+                    .obligations
+                    .get(&plan_lane.frozen_segment_id)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "V9 pending switch plan lane {lane_id} lacks Freezing obligation"
+                        )
+                    })?;
+                ensure!(
+                    ob.state == ObligationState::Freezing
+                        && ob.wal_format == PitrWalFormat::V9
+                        && ob.lane_id == lane_id
+                        && ob.successor_segment_id == plan_lane.successor_segment_id,
+                    "V9 pending switch plan lane {lane_id} disagrees with Freezing obligation"
+                );
+                if self.wal_lane_count == 1
+                    && let Some(predecessor) = self.predecessor_anchor
+                    && let Some(frozen) = ob.v9_frozen_boundary
+                {
+                    frozen.verify_digest(predecessor)?;
+                }
+            }
+        }
+        if let Some(plan) = &self.v9_installed_switch_plan {
+            plan.validate(self.wal_lane_count)?;
+            ensure!(
+                !matches!(self.mode, PitrMode::Disabled | PitrMode::Enabling),
+                "V9 installed switch plan cannot exist in {:?} mode",
+                self.mode
+            );
+            ensure!(
+                self.active_segment_id == Some(plan.successor_base_segment_id),
+                "V9 installed switch plan base segment disagrees with active_segment_id"
+            );
+            for lane_id in 0..self.wal_lane_count {
+                let plan_lane = plan.lanes[&lane_id];
+                let active_boundary = if self.wal_lane_count > 1 {
+                    self.lane_boundaries.get(&lane_id).copied()
+                } else {
+                    self.active_boundary
+                }
+                .ok_or_else(|| {
+                    anyhow::anyhow!("V9 installed switch plan lane {lane_id} lacks Active boundary")
+                })?;
+                ensure!(
+                    active_boundary.wal_format == PitrWalFormat::V9
+                        && active_boundary.segment_id == plan_lane.successor_segment_id
+                        && active_boundary.incarnation == plan_lane.successor_incarnation
+                        && active_boundary.wal_header_flags == plan_lane.successor_header_flags,
+                    "V9 installed switch plan lane {lane_id} disagrees with Active boundary"
+                );
+                let predecessor = if self.wal_lane_count > 1 {
+                    self.lane_predecessor_anchors.get(&lane_id).copied()
+                } else {
+                    self.predecessor_anchor
+                };
+                ensure!(
+                    matches!(
+                        predecessor,
+                        Some(PersistedChainAnchor::LogicalSegmentV9 { segment_id, .. })
+                            if segment_id == plan_lane.frozen_segment_id
+                    ),
+                    "V9 installed switch plan lane {lane_id} disagrees with predecessor anchor"
+                );
+                if let Some(ob) = self.obligations.get(&plan_lane.frozen_segment_id) {
+                    ensure!(
+                        ob.lane_id == lane_id
+                            && ob.wal_format == PitrWalFormat::V9
+                            && ob.successor_segment_id == plan_lane.successor_segment_id
+                            && ob.state != ObligationState::Freezing,
+                        "V9 installed switch plan lane {lane_id} disagrees with retained predecessor obligation"
+                    );
+                }
             }
         }
         if let Some(active_segment_id) = self.active_segment_id {
             ensure!(
                 self.obligations.values().all(|obligation| {
                     obligation.successor_segment_id != active_segment_id
-                        || !matches!(obligation.wal_format, PitrWalFormat::V7 | PitrWalFormat::V8)
+                        || !matches!(
+                            obligation.wal_format,
+                            PitrWalFormat::V7 | PitrWalFormat::V8 | PitrWalFormat::V9
+                        )
                         || self.active_boundary.is_some()
                 }) || (allow_legacy_boundary && self.has_legacy_v7_successor_without_boundary()),
                 "active versioned successor is missing its Active WAL boundary"
@@ -917,10 +1410,11 @@ impl PitrState {
                 .uncertain_segment_id
                 .ok_or_else(|| anyhow::anyhow!("publication uncertainty is missing segment"))?;
             ensure!(
-                self.obligations
-                    .get(&segment)
-                    .is_some_and(|value| value.state == ObligationState::Sealed),
-                "uncertain segment is not sealed"
+                self.obligations.get(&segment).is_some_and(|value| matches!(
+                    value.state,
+                    ObligationState::Sealed | ObligationState::Frozen | ObligationState::Archiving
+                )),
+                "uncertain segment is not sealed or frozen"
             );
         }
         ensure!(
@@ -1029,8 +1523,11 @@ impl PitrState {
             );
             if let Some(resolved) = obligation.sealed_resolved_commit_ts {
                 ensure!(
-                    obligation.state != ObligationState::Sealing,
-                    "Sealing PITR obligation cannot carry sealed_resolved_commit_ts"
+                    !matches!(
+                        obligation.state,
+                        ObligationState::Sealing | ObligationState::Freezing
+                    ),
+                    "Sealing or Freezing PITR obligation cannot carry sealed_resolved_commit_ts"
                 );
                 ensure!(
                     resolved != 0
@@ -1039,20 +1536,20 @@ impl PitrState {
                             .is_some_and(|anchor| resolved <= anchor.commit_ts),
                     "PITR obligation sealed_resolved_commit_ts exceeds commit high-water or is zero"
                 );
-                if let Some(immutable) = obligation.immutable_boundary
-                    && immutable.active.ticket_end != 0
+                if let Some(active) = obligation_frozen_active_boundary(obligation)
+                    && active.ticket_end != 0
                 {
                     ensure!(
-                        resolved >= immutable.active.last_commit_ts,
+                        resolved >= active.last_commit_ts,
                         "PITR obligation sealed_resolved_commit_ts is below its last commit"
                     );
                 }
             }
             if self.wal_lane_count > 1 {
                 ensure!(
-                    obligation.wal_format == PitrWalFormat::V8
+                    matches!(obligation.wal_format, PitrWalFormat::V8 | PitrWalFormat::V9)
                         && obligation.migration_successor_boundary.is_none(),
-                    "multi-lane PITR obligation must use V8 without migration metadata"
+                    "multi-lane PITR obligation must use V8 or V9 without migration metadata"
                 );
                 if let Some(successor_obligation) =
                     self.obligations.get(&obligation.successor_segment_id)
@@ -1061,12 +1558,22 @@ impl PitrState {
                         successor_obligation.lane_id == obligation.lane_id,
                         "multi-lane PITR obligation successor crosses lanes"
                     );
+                    ensure!(
+                        !(obligation.wal_format == PitrWalFormat::V9
+                            && successor_obligation.wal_format != PitrWalFormat::V9),
+                        "multi-lane PITR obligation cannot downgrade from V9"
+                    );
                 }
                 for (&active_lane_id, active_lane_boundary) in &self.lane_boundaries {
                     if active_lane_boundary.segment_id == obligation.successor_segment_id {
                         ensure!(
                             active_lane_id == obligation.lane_id,
                             "multi-lane PITR obligation successor crosses active lanes"
+                        );
+                        ensure!(
+                            !(obligation.wal_format == PitrWalFormat::V9
+                                && active_lane_boundary.wal_format != PitrWalFormat::V9),
+                            "multi-lane PITR active lane cannot downgrade from V9"
                         );
                     }
                 }
@@ -1076,6 +1583,20 @@ impl PitrState {
                     == obligation.immutable_boundary.is_some(),
                 "PITR obligation format and immutable boundary disagree"
             );
+            ensure!(
+                (obligation.wal_format == PitrWalFormat::V9)
+                    == obligation.v9_frozen_boundary.is_some(),
+                "PITR obligation format and V9 frozen boundary disagree"
+            );
+            if matches!(
+                obligation.state,
+                ObligationState::Freezing | ObligationState::Frozen | ObligationState::Archiving
+            ) {
+                ensure!(
+                    obligation.wal_format == PitrWalFormat::V9,
+                    "Freezing, Frozen, and Archiving states require V9 WAL format"
+                );
+            }
             if let Some(immutable) = obligation.immutable_boundary {
                 ensure!(
                     immutable.active.wal_format == obligation.wal_format,
@@ -1236,6 +1757,124 @@ impl PitrState {
                     );
                 }
             }
+            if let Some(frozen) = obligation.v9_frozen_boundary {
+                frozen.validate()?;
+                ensure!(
+                    frozen.active.lane_id == obligation.lane_id,
+                    "V9 frozen boundary lane_id differs from its PITR obligation"
+                );
+                if self.wal_lane_count > 1 {
+                    ensure!(
+                        frozen.active.lane_count == self.wal_lane_count
+                            && frozen.active.wal_header_flags
+                                & crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE
+                                != 0,
+                        "multi-lane V9 frozen boundary must use multi-lane V9 format"
+                    );
+                }
+                ensure!(
+                    Some(frozen.active.timeline_id) == self.timeline_id
+                        && Some(frozen.active.archive_epoch_id) == self.archive_epoch_id,
+                    "V9 frozen boundary does not match its PITR timeline or archive epoch"
+                );
+                ensure!(
+                    frozen.active.segment_id == segment
+                        && frozen.sealed_end == obligation.logical_length,
+                    "V9 frozen boundary does not match its PITR obligation"
+                );
+                let lane_predecessor = if self.wal_lane_count > 1 {
+                    self.lane_predecessor_anchors
+                        .get(&obligation.lane_id)
+                        .copied()
+                } else {
+                    self.predecessor_anchor
+                };
+                if let Some(PersistedChainAnchor::LogicalSegmentV9 {
+                    segment_id: anchor_segment_id,
+                    logical_anchor_digest,
+                }) = lane_predecessor
+                    && anchor_segment_id == segment
+                {
+                    ensure!(
+                        frozen.logical_anchor_digest == logical_anchor_digest,
+                        "V9 frozen boundary digest does not match predecessor anchor"
+                    );
+                }
+                let active_lane_boundary = if self.wal_lane_count > 1 {
+                    self.lane_boundaries.get(&obligation.lane_id).copied()
+                } else {
+                    self.active_boundary
+                };
+                let active_lane_segment_id = if self.wal_lane_count > 1 {
+                    active_lane_boundary.map(|boundary| boundary.segment_id)
+                } else {
+                    self.active_segment_id
+                };
+                let is_unfrozen = obligation.state == ObligationState::Freezing
+                    || (obligation.state == ObligationState::Abandoned
+                        && active_lane_segment_id == Some(segment));
+                if is_unfrozen {
+                    ensure!(
+                        active_lane_boundary == Some(frozen.active),
+                        "unfrozen V9 obligation does not match the Active V9 boundary"
+                    );
+                } else {
+                    if frozen.active.ticket_end != 0 {
+                        if self.wal_lane_count > 1 {
+                            ensure!(
+                                seen_immutable_commit_ts.insert(frozen.active.last_commit_ts),
+                                "multi-lane V9 frozen WAL commit boundaries share duplicate last_commit_ts"
+                            );
+                            let previous = previous_immutable_commit_ts_by_lane
+                                .get(&obligation.lane_id)
+                                .copied();
+                            ensure!(
+                                previous.is_none_or(|prev| frozen.active.last_commit_ts > prev),
+                                "multi-lane V9 frozen WAL commit boundaries are not strictly increasing per lane"
+                            );
+                            previous_immutable_commit_ts_by_lane
+                                .insert(obligation.lane_id, frozen.active.last_commit_ts);
+                            ensure!(
+                                self.last_commit_anchor.is_some_and(|anchor| {
+                                    if anchor.segment_id == segment {
+                                        anchor.commit_ts == frozen.active.last_commit_ts
+                                    } else {
+                                        anchor.commit_ts > frozen.active.last_commit_ts
+                                    }
+                                }),
+                                "V9 frozen boundary exceeds the sealed commit high-water"
+                            );
+                        } else {
+                            ensure!(
+                                previous_immutable_commit_ts.is_none_or(|previous| {
+                                    frozen.active.last_commit_ts > previous
+                                }),
+                                "V9 frozen WAL commit boundaries are not strictly increasing"
+                            );
+                            previous_immutable_commit_ts = Some(frozen.active.last_commit_ts);
+                            ensure!(
+                                self.last_commit_anchor.is_some_and(|anchor| {
+                                    anchor.segment_id >= segment
+                                        && if anchor.segment_id == segment {
+                                            anchor.commit_ts >= frozen.active.last_commit_ts
+                                        } else {
+                                            anchor.commit_ts > frozen.active.last_commit_ts
+                                        }
+                                }),
+                                "V9 frozen boundary exceeds the sealed commit high-water"
+                            );
+                        }
+                    }
+                    ensure!(
+                        self.last_commit_anchor.is_none_or(|anchor| {
+                            anchor.segment_id != segment
+                                || (frozen.active.ticket_end != 0
+                                    && anchor.commit_ts == frozen.active.last_commit_ts)
+                        }),
+                        "sealed commit anchor does not match its V9 frozen boundary"
+                    );
+                }
+            }
         }
         if self.wal_lane_count > 1 {
             for (&lane_id, wm) in &self.lane_archive_watermarks {
@@ -1293,6 +1932,21 @@ pub(crate) struct MultiLaneSealStartEntry {
 /// Per-lane completion entry for a coordinated multi-lane V8 segment seal/rotation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct MultiLaneSegmentSealedEntry {
+    pub(crate) segment_id: u64,
+    pub(crate) segment_anchor: PersistedChainAnchor,
+    pub(crate) successor_active_boundary: ActiveBoundary,
+}
+
+/// Per-lane freeze intent entry for a V9 lightweight rotation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct V9FreezeStartEntry {
+    pub(crate) segment_id: u64,
+    pub(crate) frozen_boundary: LogicalFrozenBoundary,
+}
+
+/// Per-lane completion entry for installing a successor V9 generation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct V9GenerationInstalledEntry {
     pub(crate) segment_id: u64,
     pub(crate) segment_anchor: PersistedChainAnchor,
     pub(crate) successor_active_boundary: ActiveBoundary,
@@ -1385,6 +2039,29 @@ pub(crate) enum PitrManifestRecord {
         lanes: BTreeMap<u8, MultiLaneSegmentSealedEntry>,
         last_recorded_at: Option<PersistedRecordedAt>,
         last_commit_anchor: Option<PersistedCommitAnchor>,
+    },
+    /// Persist V9 lightweight freeze boundaries and deterministic successor
+    /// switch plan BEFORE truncating any WAL file.
+    V9FreezeStarted {
+        lanes: BTreeMap<u8, V9FreezeStartEntry>,
+        switch_plan: V9SuccessorSwitchPlan,
+    },
+    /// Install the planned successor V9 generation after truncation/fsync and
+    /// successor WAL creation, transitioning obligations from `Freezing` to `Frozen`.
+    V9GenerationInstalled {
+        lanes: BTreeMap<u8, V9GenerationInstalledEntry>,
+        switch_plan: V9SuccessorSwitchPlan,
+        last_recorded_at: Option<PersistedRecordedAt>,
+        last_commit_anchor: Option<PersistedCommitAnchor>,
+    },
+    /// Mark a frozen V9 segment as actively being archived.
+    V9SegmentArchiving {
+        segment_id: u64,
+    },
+    /// Return a V9 segment from `Archiving` back to `Frozen` after a retryable
+    /// archive failure.
+    V9SegmentArchiveFailed {
+        segment_id: u64,
     },
     SegmentArchived {
         segment_id: u64,
@@ -1609,11 +2286,11 @@ fn replay_pitr_records_inner(
                     })?;
                     boundary.validate()?;
                     ensure!(
-                        boundary.wal_format == PitrWalFormat::V8
+                        matches!(boundary.wal_format, PitrWalFormat::V8 | PitrWalFormat::V9)
                             && boundary.wal_header_flags
                                 & crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE
                                 != 0,
-                        "multi-lane enable boundary must use multi-lane V8 format"
+                        "multi-lane enable boundary must use multi-lane V8 or V9 format"
                     );
                     ensure!(
                         boundary.lane_id == lane_id && boundary.lane_count == lane_count,
@@ -1636,6 +2313,13 @@ fn replay_pitr_records_inner(
                     );
                     max_segment_id = max_segment_id.max(boundary.segment_id);
                 }
+                let expected_enable_format = lane_boundaries[&0].wal_format;
+                ensure!(
+                    lane_boundaries
+                        .values()
+                        .all(|boundary| boundary.wal_format == expected_enable_format),
+                    "multi-lane enable boundaries must share a single WAL format"
+                );
                 let genesis = state.epoch_genesis_anchor.ok_or_else(|| {
                     anyhow::anyhow!("multi-lane enable is missing epoch genesis anchor")
                 })?;
@@ -1675,6 +2359,13 @@ fn replay_pitr_records_inner(
                         .is_none_or(|obligation| obligation.state != ObligationState::Sealing),
                     "Active WAL boundary advanced after sealing started"
                 );
+                ensure!(
+                    state
+                        .obligations
+                        .get(&boundary.segment_id)
+                        .is_none_or(|obligation| obligation.state != ObligationState::Freezing),
+                    "Active WAL boundary advanced after freezing started"
+                );
                 if let Some(previous) = state.active_boundary {
                     validate_active_boundary_advance(previous, boundary)?;
                 } else {
@@ -1701,11 +2392,11 @@ fn replay_pitr_records_inner(
                 );
                 boundary.validate()?;
                 ensure!(
-                    boundary.wal_format == PitrWalFormat::V8
+                    matches!(boundary.wal_format, PitrWalFormat::V8 | PitrWalFormat::V9)
                         && boundary.wal_header_flags
                             & crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE
                             != 0,
-                    "lane Active WAL boundary must use multi-lane V8 format"
+                    "lane Active WAL boundary must use multi-lane V8 or V9 format"
                 );
                 ensure!(
                     boundary.lane_count == state.wal_lane_count
@@ -1732,6 +2423,13 @@ fn replay_pitr_records_inner(
                         .get(&boundary.segment_id)
                         .is_none_or(|obligation| obligation.state != ObligationState::Sealing),
                     "Active WAL boundary advanced after sealing started"
+                );
+                ensure!(
+                    state
+                        .obligations
+                        .get(&boundary.segment_id)
+                        .is_none_or(|obligation| obligation.state != ObligationState::Freezing),
+                    "Active WAL boundary advanced after freezing started"
                 );
                 validate_active_boundary_advance(previous, boundary)?;
                 state.lane_boundaries.insert(boundary.lane_id, boundary);
@@ -1804,6 +2502,7 @@ fn replay_pitr_records_inner(
                                 boundary.active.wal_format
                             }),
                         immutable_boundary,
+                        v9_frozen_boundary: None,
                         migration_successor_boundary: None,
                         lane_id: immutable_boundary.map_or(0, |boundary| boundary.active.lane_id),
                         sealed_resolved_commit_ts: None,
@@ -1867,6 +2566,7 @@ fn replay_pitr_records_inner(
                         logical_length,
                         wal_format: PitrWalFormat::LegacyV5V6,
                         immutable_boundary: None,
+                        v9_frozen_boundary: None,
                         migration_successor_boundary: Some(successor_active_boundary),
                         lane_id: 0,
                         sealed_resolved_commit_ts: None,
@@ -1928,6 +2628,7 @@ fn replay_pitr_records_inner(
                         logical_length: immutable_boundary.sealed_end,
                         wal_format: PitrWalFormat::V7,
                         immutable_boundary: Some(immutable_boundary),
+                        v9_frozen_boundary: None,
                         migration_successor_boundary: Some(successor_active_boundary),
                         lane_id: 0,
                         sealed_resolved_commit_ts: None,
@@ -2018,7 +2719,8 @@ fn replay_pitr_records_inner(
                         let successor_format_is_authorized =
                             match (obligation.wal_format, boundary.wal_format) {
                                 (PitrWalFormat::V7, PitrWalFormat::V7)
-                                | (PitrWalFormat::V8, PitrWalFormat::V8) => {
+                                | (PitrWalFormat::V8, PitrWalFormat::V8)
+                                | (PitrWalFormat::V8, PitrWalFormat::V9) => {
                                     obligation.migration_successor_boundary.is_none()
                                 }
                                 (PitrWalFormat::V7, PitrWalFormat::V8) => {
@@ -2056,18 +2758,31 @@ fn replay_pitr_records_inner(
                     (PitrWalFormat::V8, None) => {
                         anyhow::bail!("sealed v8 segment is missing its successor format boundary")
                     }
+                    (PitrWalFormat::V9, _) => {
+                        anyhow::bail!("v9 segment must be installed via V9GenerationInstalled")
+                    }
                     (PitrWalFormat::Unspecified, _) => {
                         anyhow::bail!("sealed obligation is missing its WAL format marker")
                     }
                 }
-                if let Some(boundary) = successor_active_boundary
-                    && boundary.wal_format == PitrWalFormat::V8
-                {
-                    validate_v8_empty_successor_prefix_binding(
-                        boundary,
-                        segment_anchor,
-                        "v8 successor",
-                    )?;
+                if let Some(boundary) = successor_active_boundary {
+                    match boundary.wal_format {
+                        PitrWalFormat::V8 => {
+                            validate_v8_empty_successor_prefix_binding(
+                                boundary,
+                                segment_anchor,
+                                "v8 successor",
+                            )?;
+                        }
+                        PitrWalFormat::V9 => {
+                            validate_v9_empty_successor_prefix_binding(
+                                boundary,
+                                segment_anchor,
+                                "v9 successor",
+                            )?;
+                        }
+                        _ => {}
+                    }
                 }
                 state.active_segment_id = Some(successor);
                 state.active_boundary = successor_active_boundary;
@@ -2095,16 +2810,80 @@ fn replay_pitr_records_inner(
                     last_commit_anchor,
                 )?;
             }
+            PitrManifestRecord::V9FreezeStarted { lanes, switch_plan } => {
+                apply_v9_freeze_started(&mut state, lanes, switch_plan)?;
+            }
+            PitrManifestRecord::V9GenerationInstalled {
+                lanes,
+                switch_plan,
+                last_recorded_at,
+                last_commit_anchor,
+            } => {
+                apply_v9_generation_installed(
+                    &mut state,
+                    lanes,
+                    switch_plan,
+                    last_recorded_at,
+                    last_commit_anchor,
+                )?;
+            }
+            PitrManifestRecord::V9SegmentArchiving { segment_id } => {
+                ensure!(
+                    state.mode == PitrMode::Enabled,
+                    "V9 segment archiving started while PITR is not enabled"
+                );
+                let obligation = state
+                    .obligations
+                    .get_mut(&segment_id)
+                    .ok_or_else(|| anyhow::anyhow!("archiving segment has no obligation"))?;
+                ensure!(
+                    obligation.wal_format == PitrWalFormat::V9
+                        && obligation.state == ObligationState::Frozen,
+                    "V9 segment archiving requires a Frozen V9 obligation"
+                );
+                obligation.state = ObligationState::Archiving;
+            }
+            PitrManifestRecord::V9SegmentArchiveFailed { segment_id } => {
+                ensure!(
+                    state.mode == PitrMode::Enabled,
+                    "V9 segment archive failure recorded while PITR is not enabled"
+                );
+                let obligation = state
+                    .obligations
+                    .get_mut(&segment_id)
+                    .ok_or_else(|| anyhow::anyhow!("failed archive segment has no obligation"))?;
+                ensure!(
+                    obligation.wal_format == PitrWalFormat::V9
+                        && obligation.state == ObligationState::Archiving,
+                    "V9 segment archive failure requires an Archiving V9 obligation"
+                );
+                obligation.state = ObligationState::Frozen;
+            }
             PitrManifestRecord::SegmentArchived { segment_id } => {
+                ensure_v9_archive_order(&state, segment_id)?;
                 if state.wal_lane_count >= 2 {
                     advance_multi_lane_archive_watermark(&mut state, segment_id)?;
                 }
-                transition_obligation(
-                    &mut state,
-                    segment_id,
-                    ObligationState::Sealed,
-                    ObligationState::Archived,
-                )?;
+                ensure!(
+                    matches!(
+                        state.mode,
+                        PitrMode::Enabled | PitrMode::ReconciliationRequired
+                    ),
+                    "obligation transition while PITR is inactive"
+                );
+                let obligation = state
+                    .obligations
+                    .get_mut(&segment_id)
+                    .ok_or_else(|| anyhow::anyhow!("segment has no obligation"))?;
+                let can_archive = match obligation.wal_format {
+                    PitrWalFormat::V9 => matches!(
+                        obligation.state,
+                        ObligationState::Frozen | ObligationState::Archiving
+                    ),
+                    _ => obligation.state == ObligationState::Sealed,
+                };
+                ensure!(can_archive, "segment obligation transitioned out of order");
+                obligation.state = ObligationState::Archived;
             }
             PitrManifestRecord::ArchivePublicationUnknown { segment_id } => {
                 ensure!(
@@ -2112,11 +2891,16 @@ fn replay_pitr_records_inner(
                     "publication uncertainty while PITR is inactive"
                 );
                 ensure!(
-                    state
-                        .obligations
-                        .get(&segment_id)
-                        .is_some_and(|value| value.state == ObligationState::Sealed),
-                    "uncertain segment is not sealed"
+                    state.obligations.get(&segment_id).is_some_and(|value| {
+                        match value.wal_format {
+                            PitrWalFormat::V9 => matches!(
+                                value.state,
+                                ObligationState::Frozen | ObligationState::Archiving
+                            ),
+                            _ => value.state == ObligationState::Sealed,
+                        }
+                    }),
+                    "uncertain segment is not sealed or frozen"
                 );
                 state.uncertain_segment_id = Some(segment_id);
                 state.mode = PitrMode::PublicationUncertain;
@@ -2131,6 +2915,7 @@ fn replay_pitr_records_inner(
                     "publication resolution does not match uncertainty"
                 );
                 if durable {
+                    ensure_v9_archive_order(&state, segment_id)?;
                     if state.wal_lane_count >= 2 {
                         advance_multi_lane_archive_watermark(&mut state, segment_id)?;
                     }
@@ -2138,11 +2923,20 @@ fn replay_pitr_records_inner(
                         .obligations
                         .get_mut(&segment_id)
                         .ok_or_else(|| anyhow::anyhow!("resolved segment has no obligation"))?;
-                    ensure!(
-                        obligation.state == ObligationState::Sealed,
-                        "resolved segment is not sealed"
-                    );
+                    let valid = match obligation.wal_format {
+                        PitrWalFormat::V9 => matches!(
+                            obligation.state,
+                            ObligationState::Frozen | ObligationState::Archiving
+                        ),
+                        _ => obligation.state == ObligationState::Sealed,
+                    };
+                    ensure!(valid, "resolved segment is not sealed or frozen");
                     obligation.state = ObligationState::Archived;
+                } else if let Some(obligation) = state.obligations.get_mut(&segment_id)
+                    && obligation.wal_format == PitrWalFormat::V9
+                    && obligation.state == ObligationState::Archiving
+                {
+                    obligation.state = ObligationState::Frozen;
                 }
                 state.uncertain_segment_id = None;
                 state.mode = PitrMode::Enabled;
@@ -2228,10 +3022,15 @@ fn replay_pitr_records_inner(
                 );
                 state.recovery_gap = Some(gap);
                 state.uncertain_segment_id = None;
+                state.v9_pending_switch_plan = None;
                 for obligation in state.obligations.values_mut() {
                     if matches!(
                         obligation.state,
-                        ObligationState::Sealing | ObligationState::Sealed
+                        ObligationState::Sealing
+                            | ObligationState::Sealed
+                            | ObligationState::Freezing
+                            | ObligationState::Frozen
+                            | ObligationState::Archiving
                     ) {
                         obligation.state = ObligationState::Abandoned;
                     }
@@ -2318,6 +3117,7 @@ pub(crate) fn decode_pitr_snapshot(bytes: &[u8]) -> Result<PitrState> {
                 | PREVIOUS_PITR_MANIFEST_FORMAT_VERSION
                 | PRE_V10_PITR_MANIFEST_FORMAT_VERSION
                 | PRE_V11_PITR_MANIFEST_FORMAT_VERSION
+                | PRE_V12_PITR_MANIFEST_FORMAT_VERSION
                 | PITR_MANIFEST_FORMAT_VERSION
         ),
         "unsupported PITR snapshot version"
@@ -2339,11 +3139,14 @@ pub(crate) fn decode_pitr_snapshot(bytes: &[u8]) -> Result<PitrState> {
     if format_version >= PRE_V11_PITR_MANIFEST_FORMAT_VERSION {
         require_active_boundary_formats(&payload_value)?;
     }
-    if format_version < PITR_MANIFEST_FORMAT_VERSION {
+    if format_version < PRE_V12_PITR_MANIFEST_FORMAT_VERSION {
         reject_pre_v11_multi_lane_keys(&payload_value)?;
     }
-    let mut state: PitrState = serde_json::from_value(payload_value)?;
     if format_version < PITR_MANIFEST_FORMAT_VERSION {
+        reject_pre_v12_v9_keys(&payload_value)?;
+    }
+    let mut state: PitrState = serde_json::from_value(payload_value)?;
+    if format_version < PRE_V12_PITR_MANIFEST_FORMAT_VERSION {
         ensure!(
             state.wal_lane_count == 1
                 && state.lane_boundaries.is_empty()
@@ -2354,6 +3157,34 @@ pub(crate) fn decode_pitr_snapshot(bytes: &[u8]) -> Result<PitrState> {
                     .values()
                     .all(|ob| ob.sealed_resolved_commit_ts.is_none()),
             "pre-v11 PITR snapshot cannot carry multi-lane state"
+        );
+    }
+    if format_version < PITR_MANIFEST_FORMAT_VERSION {
+        ensure!(
+            state.v9_pending_switch_plan.is_none()
+                && state.v9_installed_switch_plan.is_none()
+                && !matches!(
+                    state.predecessor_anchor,
+                    Some(PersistedChainAnchor::LogicalSegmentV9 { .. })
+                )
+                && state
+                    .active_boundary
+                    .is_none_or(|b| b.wal_format != PitrWalFormat::V9)
+                && state
+                    .lane_boundaries
+                    .values()
+                    .all(|b| b.wal_format != PitrWalFormat::V9)
+                && state.obligations.values().all(|ob| {
+                    ob.wal_format != PitrWalFormat::V9
+                        && ob.v9_frozen_boundary.is_none()
+                        && !matches!(
+                            ob.state,
+                            ObligationState::Freezing
+                                | ObligationState::Frozen
+                                | ObligationState::Archiving
+                        )
+                }),
+            "pre-v12 PITR snapshot cannot carry V9 state"
         );
     }
     if format_version == LEGACY_PITR_MANIFEST_FORMAT_VERSION {
@@ -2405,6 +3236,7 @@ pub(crate) fn decode_pitr_record(bytes: &[u8]) -> Result<PitrManifestRecord> {
                 | PREVIOUS_PITR_MANIFEST_FORMAT_VERSION
                 | PRE_V10_PITR_MANIFEST_FORMAT_VERSION
                 | PRE_V11_PITR_MANIFEST_FORMAT_VERSION
+                | PRE_V12_PITR_MANIFEST_FORMAT_VERSION
                 | PITR_MANIFEST_FORMAT_VERSION
         ),
         "unsupported PITR manifest record version"
@@ -2427,13 +3259,16 @@ pub(crate) fn decode_pitr_record(bytes: &[u8]) -> Result<PitrManifestRecord> {
     if format_version >= PRE_V11_PITR_MANIFEST_FORMAT_VERSION {
         require_active_boundary_formats(&payload_value)?;
     }
-    if format_version < PITR_MANIFEST_FORMAT_VERSION
+    if format_version < PRE_V12_PITR_MANIFEST_FORMAT_VERSION
         && let Some(snapshot_value) = payload_value.get("Snapshot")
     {
         reject_pre_v11_multi_lane_keys(snapshot_value)?;
     }
-    let mut record: PitrManifestRecord = serde_json::from_value(payload_value)?;
     if format_version < PITR_MANIFEST_FORMAT_VERSION {
+        reject_pre_v12_v9_keys(&payload_value)?;
+    }
+    let mut record: PitrManifestRecord = serde_json::from_value(payload_value)?;
+    if format_version < PRE_V12_PITR_MANIFEST_FORMAT_VERSION {
         ensure!(
             !matches!(
                 record,
@@ -2447,8 +3282,20 @@ pub(crate) fn decode_pitr_record(bytes: &[u8]) -> Result<PitrManifestRecord> {
             "pre-v11 PITR manifest record cannot carry multi-lane variants"
         );
     }
+    if format_version < PITR_MANIFEST_FORMAT_VERSION {
+        ensure!(
+            !matches!(
+                record,
+                PitrManifestRecord::V9FreezeStarted { .. }
+                    | PitrManifestRecord::V9GenerationInstalled { .. }
+                    | PitrManifestRecord::V9SegmentArchiving { .. }
+                    | PitrManifestRecord::V9SegmentArchiveFailed { .. }
+            ),
+            "pre-v12 PITR manifest record cannot carry V9 variants"
+        );
+    }
     if let PitrManifestRecord::Snapshot(state) = &mut record {
-        if format_version < PITR_MANIFEST_FORMAT_VERSION {
+        if format_version < PRE_V12_PITR_MANIFEST_FORMAT_VERSION {
             ensure!(
                 state.wal_lane_count == 1
                     && state.lane_boundaries.is_empty()
@@ -2459,6 +3306,17 @@ pub(crate) fn decode_pitr_record(bytes: &[u8]) -> Result<PitrManifestRecord> {
                         .values()
                         .all(|ob| ob.sealed_resolved_commit_ts.is_none()),
                 "pre-v11 PITR snapshot cannot carry multi-lane state"
+            );
+        }
+        if format_version < PITR_MANIFEST_FORMAT_VERSION {
+            ensure!(
+                state.v9_pending_switch_plan.is_none()
+                    && state.v9_installed_switch_plan.is_none()
+                    && state
+                        .obligations
+                        .values()
+                        .all(|ob| ob.v9_frozen_boundary.is_none()),
+                "pre-v12 PITR snapshot cannot carry V9 state"
             );
         }
         if format_version == LEGACY_PITR_MANIFEST_FORMAT_VERSION {
@@ -2489,6 +3347,48 @@ fn reject_pre_v11_multi_lane_keys(value: &serde_json::Value) -> Result<()> {
                 );
             }
         }
+    }
+
+    Ok(())
+}
+
+fn reject_pre_v12_v9_keys(value: &serde_json::Value) -> Result<()> {
+    match value {
+        serde_json::Value::Object(object) => {
+            for forbidden in [
+                "v9_pending_switch_plan",
+                "v9_installed_switch_plan",
+                "v9_frozen_boundary",
+                "LogicalSegmentV9",
+                "V9FreezeStarted",
+                "V9GenerationInstalled",
+                "V9SegmentArchiving",
+                "V9SegmentArchiveFailed",
+            ] {
+                ensure!(
+                    !object.contains_key(forbidden),
+                    "pre-v12 PITR manifest cannot contain V9 field {forbidden}"
+                );
+            }
+            if object.get("wal_format").and_then(|v| v.as_str()) == Some("V9") {
+                anyhow::bail!("pre-v12 PITR manifest cannot contain V9 wal_format");
+            }
+            if matches!(
+                object.get("state").and_then(|v| v.as_str()),
+                Some("Freezing" | "Frozen" | "Archiving")
+            ) {
+                anyhow::bail!("pre-v12 PITR manifest cannot contain V9 obligation state");
+            }
+            for child in object.values() {
+                reject_pre_v12_v9_keys(child)?;
+            }
+        }
+        serde_json::Value::Array(array) => {
+            for child in array {
+                reject_pre_v12_v9_keys(child)?;
+            }
+        }
+        _ => {}
     }
 
     Ok(())
@@ -2694,8 +3594,17 @@ fn disabled_lifecycle_state(state: &PitrState) -> PitrState {
     disabled.lane_archive_watermarks.clear();
     disabled.obligations.clear();
     disabled.uncertain_segment_id = None;
+    disabled.v9_pending_switch_plan = None;
+    disabled.v9_installed_switch_plan = None;
 
     disabled
+}
+
+fn obligation_frozen_active_boundary(obligation: &PitrObligation) -> Option<ActiveBoundary> {
+    obligation
+        .immutable_boundary
+        .map(|immutable| immutable.active)
+        .or_else(|| obligation.v9_frozen_boundary.map(|frozen| frozen.active))
 }
 
 fn apply_multi_lane_seal_started(
@@ -2767,6 +3676,7 @@ fn apply_multi_lane_seal_started(
                 logical_length: entry.immutable_boundary.sealed_end,
                 wal_format: PitrWalFormat::V8,
                 immutable_boundary: Some(entry.immutable_boundary),
+                v9_frozen_boundary: None,
                 migration_successor_boundary: None,
                 lane_id,
                 sealed_resolved_commit_ts: None,
@@ -2806,15 +3716,18 @@ fn apply_multi_lane_segment_sealed(
                 .lane_boundaries
                 .get(&obligation.lane_id)
                 .is_some_and(|boundary| boundary.segment_id == segment);
-        if obligation.state != ObligationState::Sealing
-            && !is_active_abandoned
-            && let Some(immutable) = obligation.immutable_boundary
-            && immutable.active.ticket_end != 0
+        if !matches!(
+            obligation.state,
+            ObligationState::Sealing | ObligationState::Freezing
+        ) && !is_active_abandoned
+            && let Some(active) = obligation_frozen_active_boundary(obligation)
+            && active.ticket_end != 0
         {
-            seen_commit_ts.insert(immutable.active.last_commit_ts);
+            seen_commit_ts.insert(active.last_commit_ts);
         }
     }
     let mut max_sealed_commit: Option<(u64, u64)> = None;
+    let mut successor_format: Option<PitrWalFormat> = None;
     for lane_id in 0..state.wal_lane_count {
         let entry = *lanes
             .get(&lane_id)
@@ -2859,7 +3772,7 @@ fn apply_multi_lane_segment_sealed(
         let successor = entry.successor_active_boundary;
         successor.validate()?;
         ensure!(
-            successor.wal_format == PitrWalFormat::V8
+            matches!(successor.wal_format, PitrWalFormat::V8 | PitrWalFormat::V9)
                 && successor.wal_header_flags
                     & crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE
                     != 0
@@ -2873,11 +3786,27 @@ fn apply_multi_lane_segment_sealed(
                 && successor.last_commit_ts == 0,
             "multi-lane sealed successor boundary is not the empty Active prefix"
         );
-        validate_v8_empty_successor_prefix_binding(
-            successor,
-            entry.segment_anchor,
-            "multi-lane successor",
-        )?;
+        if let Some(expected_fmt) = successor_format {
+            ensure!(
+                successor.wal_format == expected_fmt,
+                "multi-lane sealed successors must share a single WAL format"
+            );
+        } else {
+            successor_format = Some(successor.wal_format);
+        }
+        match successor.wal_format {
+            PitrWalFormat::V8 => validate_v8_empty_successor_prefix_binding(
+                successor,
+                entry.segment_anchor,
+                "multi-lane successor",
+            )?,
+            PitrWalFormat::V9 => validate_v9_empty_successor_prefix_binding(
+                successor,
+                entry.segment_anchor,
+                "multi-lane v9 successor",
+            )?,
+            _ => unreachable!(),
+        }
         if immutable.active.ticket_end != 0 {
             let commit_ts = immutable.active.last_commit_ts;
             ensure!(
@@ -2933,14 +3862,339 @@ fn apply_multi_lane_segment_sealed(
     Ok(())
 }
 
+fn apply_v9_freeze_started(
+    state: &mut PitrState,
+    lanes: BTreeMap<u8, V9FreezeStartEntry>,
+    switch_plan: V9SuccessorSwitchPlan,
+) -> Result<()> {
+    ensure!(
+        state.mode == PitrMode::Enabled,
+        "V9 freeze started while PITR is not enabled"
+    );
+    ensure!(
+        state.v9_pending_switch_plan.is_none(),
+        "V9 freeze started while another switch plan is pending"
+    );
+    ensure!(
+        state.obligations.values().all(|ob| !matches!(
+            ob.state,
+            ObligationState::Sealing | ObligationState::Freezing
+        )),
+        "V9 freeze started while another sealing or freezing obligation is active"
+    );
+    switch_plan.validate(state.wal_lane_count)?;
+    ensure!(
+        lanes.len() == usize::from(state.wal_lane_count),
+        "V9FreezeStarted lane count does not match wal_lane_count"
+    );
+
+    let mut max_successor_id = 0_u64;
+    for lane_id in 0..state.wal_lane_count {
+        let entry = *lanes
+            .get(&lane_id)
+            .ok_or_else(|| anyhow::anyhow!("V9FreezeStarted is missing lane {lane_id}"))?;
+        let plan_lane = switch_plan.lanes[&lane_id];
+        let active = if state.wal_lane_count > 1 {
+            *state.lane_boundaries.get(&lane_id).ok_or_else(|| {
+                anyhow::anyhow!("multi-lane PITR state is missing lane {lane_id} Active boundary")
+            })?
+        } else {
+            state.active_boundary.ok_or_else(|| {
+                anyhow::anyhow!("single-lane PITR state is missing Active boundary")
+            })?
+        };
+        let predecessor = if state.wal_lane_count > 1 {
+            *state
+                .lane_predecessor_anchors
+                .get(&lane_id)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "multi-lane PITR state is missing lane {lane_id} predecessor anchor"
+                    )
+                })?
+        } else {
+            state.predecessor_anchor.ok_or_else(|| {
+                anyhow::anyhow!("single-lane PITR state is missing predecessor anchor")
+            })?
+        };
+        ensure!(
+            active.wal_format == PitrWalFormat::V9 && entry.segment_id == active.segment_id,
+            "V9FreezeStarted does not name lane {lane_id} active V9 segment"
+        );
+        ensure!(
+            plan_lane.frozen_segment_id == entry.segment_id,
+            "V9 switch plan lane {lane_id} frozen segment mismatch"
+        );
+        ensure!(
+            plan_lane.successor_segment_id >= state.next_segment_id,
+            "V9 successor segment ID is not monotonic"
+        );
+        ensure!(
+            !state.obligations.contains_key(&entry.segment_id),
+            "duplicate V9 freezing obligation"
+        );
+        entry.frozen_boundary.validate()?;
+        ensure!(
+            entry.frozen_boundary.active == active
+                && active.lane_id == lane_id
+                && (state.wal_lane_count == 1 || active.lane_count == state.wal_lane_count),
+            "V9 freeze boundary disagrees with lane {lane_id} Active boundary"
+        );
+        entry.frozen_boundary.verify_digest(predecessor)?;
+        max_successor_id = max_successor_id.max(plan_lane.successor_segment_id);
+    }
+
+    state.next_segment_id = max_successor_id
+        .checked_add(1)
+        .ok_or_else(|| anyhow::anyhow!("successor segment ID exhausted"))?;
+    for lane_id in 0..state.wal_lane_count {
+        let entry = lanes[&lane_id];
+        let plan_lane = switch_plan.lanes[&lane_id];
+        state.obligations.insert(
+            entry.segment_id,
+            PitrObligation {
+                state: ObligationState::Freezing,
+                successor_segment_id: plan_lane.successor_segment_id,
+                logical_length: entry.frozen_boundary.sealed_end,
+                wal_format: PitrWalFormat::V9,
+                immutable_boundary: None,
+                v9_frozen_boundary: Some(entry.frozen_boundary),
+                migration_successor_boundary: None,
+                lane_id,
+                sealed_resolved_commit_ts: None,
+            },
+        );
+    }
+    state.v9_pending_switch_plan = Some(switch_plan);
+
+    Ok(())
+}
+
+fn apply_v9_generation_installed(
+    state: &mut PitrState,
+    lanes: BTreeMap<u8, V9GenerationInstalledEntry>,
+    switch_plan: V9SuccessorSwitchPlan,
+    last_recorded_at: Option<PersistedRecordedAt>,
+    last_commit_anchor: Option<PersistedCommitAnchor>,
+) -> Result<()> {
+    ensure!(
+        matches!(
+            state.mode,
+            PitrMode::Enabled | PitrMode::ReconciliationRequired
+        ),
+        "V9 generation installed while PITR is inactive"
+    );
+    ensure!(
+        state.v9_pending_switch_plan.as_ref() == Some(&switch_plan),
+        "V9GenerationInstalled switch plan does not match pending V9FreezeStarted plan"
+    );
+    switch_plan.validate(state.wal_lane_count)?;
+    ensure!(
+        lanes.len() == usize::from(state.wal_lane_count),
+        "V9GenerationInstalled lane count does not match wal_lane_count"
+    );
+
+    let mut seen_commit_ts = HashSet::with_capacity(lanes.len());
+    for (&segment, obligation) in &state.obligations {
+        let is_active_abandoned = obligation.state == ObligationState::Abandoned
+            && if state.wal_lane_count > 1 {
+                state
+                    .lane_boundaries
+                    .get(&obligation.lane_id)
+                    .is_some_and(|boundary| boundary.segment_id == segment)
+            } else {
+                state.active_segment_id == Some(segment)
+            };
+        if !matches!(
+            obligation.state,
+            ObligationState::Sealing | ObligationState::Freezing
+        ) && !is_active_abandoned
+            && let Some(active) = obligation_frozen_active_boundary(obligation)
+            && active.ticket_end != 0
+        {
+            seen_commit_ts.insert(active.last_commit_ts);
+        }
+    }
+
+    let mut max_frozen_commit: Option<(u64, u64)> = None;
+    for lane_id in 0..state.wal_lane_count {
+        let entry = *lanes
+            .get(&lane_id)
+            .ok_or_else(|| anyhow::anyhow!("V9GenerationInstalled is missing lane {lane_id}"))?;
+        let plan_lane = switch_plan.lanes[&lane_id];
+        let active = if state.wal_lane_count > 1 {
+            *state.lane_boundaries.get(&lane_id).ok_or_else(|| {
+                anyhow::anyhow!("multi-lane PITR state is missing lane {lane_id} Active boundary")
+            })?
+        } else {
+            state.active_boundary.ok_or_else(|| {
+                anyhow::anyhow!("single-lane PITR state is missing Active boundary")
+            })?
+        };
+        ensure!(
+            entry.segment_id == active.segment_id
+                && entry.segment_id == plan_lane.frozen_segment_id,
+            "V9GenerationInstalled does not match lane {lane_id} active segment"
+        );
+        let obligation = *state
+            .obligations
+            .get(&entry.segment_id)
+            .ok_or_else(|| anyhow::anyhow!("V9 frozen segment has no obligation"))?;
+        ensure!(
+            obligation.state == ObligationState::Freezing
+                && obligation.lane_id == lane_id
+                && obligation.wal_format == PitrWalFormat::V9
+                && obligation.successor_segment_id == plan_lane.successor_segment_id,
+            "V9 generation installed out of order or with incompatible obligation"
+        );
+        let frozen = obligation.v9_frozen_boundary.ok_or_else(|| {
+            anyhow::anyhow!("V9 freezing obligation is missing its frozen boundary")
+        })?;
+        ensure!(
+            frozen.active == active,
+            "V9 freezing obligation disagrees with lane {lane_id} Active boundary"
+        );
+        ensure!(
+            entry.segment_anchor
+                == PersistedChainAnchor::LogicalSegmentV9 {
+                    segment_id: entry.segment_id,
+                    logical_anchor_digest: frozen.logical_anchor_digest,
+                },
+            "V9 generation anchor does not match lane {lane_id} frozen logical digest"
+        );
+        let successor = entry.successor_active_boundary;
+        successor.validate()?;
+        let expected_lane_count = if state.wal_lane_count > 1 {
+            state.wal_lane_count
+        } else {
+            0
+        };
+        ensure!(
+            successor.wal_format == PitrWalFormat::V9
+                && successor.wal_header_flags == plan_lane.successor_header_flags
+                && successor.incarnation == plan_lane.successor_incarnation
+                && Some(successor.timeline_id) == state.timeline_id
+                && Some(successor.archive_epoch_id) == state.archive_epoch_id
+                && successor.segment_id == plan_lane.successor_segment_id
+                && successor.lane_id == lane_id
+                && successor.lane_count == expected_lane_count
+                && successor.ticket_end == 0
+                && successor.durable_end == 4096
+                && successor.last_commit_ts == 0,
+            "V9 successor boundary does not match planned empty Active prefix"
+        );
+        validate_v9_empty_successor_prefix_binding(
+            successor,
+            entry.segment_anchor,
+            "v9 successor",
+        )?;
+        if frozen.active.ticket_end != 0 {
+            let commit_ts = frozen.active.last_commit_ts;
+            ensure!(
+                seen_commit_ts.insert(commit_ts),
+                "V9 frozen segments share duplicate last_commit_ts"
+            );
+            if max_frozen_commit.is_none_or(|(_, max_ts)| commit_ts > max_ts) {
+                max_frozen_commit = Some((entry.segment_id, commit_ts));
+            }
+        }
+    }
+
+    match max_frozen_commit {
+        None => {
+            ensure!(
+                last_commit_anchor.is_none() && last_recorded_at.is_none(),
+                "empty V9 rotation cannot carry commit metadata"
+            );
+        }
+        Some((max_segment_id, max_commit_ts)) => {
+            ensure!(
+                last_commit_anchor.is_some_and(|anchor| {
+                    anchor.segment_id == max_segment_id && anchor.commit_ts == max_commit_ts
+                }),
+                "V9 commit anchor does not match the highest non-empty lane"
+            );
+            apply_high_water(state, max_segment_id, last_recorded_at, last_commit_anchor)?;
+        }
+    }
+
+    let barrier_resolved_commit_ts = (state.wal_lane_count > 1)
+        .then_some(state.last_commit_anchor.map(|anchor| anchor.commit_ts))
+        .flatten();
+    for lane_id in 0..state.wal_lane_count {
+        let entry = lanes[&lane_id];
+        if state.wal_lane_count > 1 {
+            state
+                .lane_boundaries
+                .insert(lane_id, entry.successor_active_boundary);
+            state
+                .lane_predecessor_anchors
+                .insert(lane_id, entry.segment_anchor);
+        }
+        let obligation = state
+            .obligations
+            .get_mut(&entry.segment_id)
+            .ok_or_else(|| anyhow::anyhow!("V9 frozen segment obligation disappeared"))?;
+        obligation.state = ObligationState::Frozen;
+        obligation.migration_successor_boundary = None;
+        obligation.sealed_resolved_commit_ts = barrier_resolved_commit_ts;
+    }
+    let lane0 = lanes[&0];
+    state.active_segment_id = Some(lane0.successor_active_boundary.segment_id);
+    state.active_boundary = Some(lane0.successor_active_boundary);
+    if state.wal_lane_count == 1 {
+        state.sync_single_lane_boundary();
+    }
+    state.predecessor_anchor = Some(lane0.segment_anchor);
+    state.v9_pending_switch_plan = None;
+    state.v9_installed_switch_plan = Some(switch_plan);
+
+    Ok(())
+}
+
+fn ensure_v9_archive_order(state: &PitrState, segment_id: u64) -> Result<()> {
+    let Some(obligation) = state.obligations.get(&segment_id) else {
+        return Ok(());
+    };
+    if obligation.wal_format != PitrWalFormat::V9 {
+        return Ok(());
+    }
+    let lane_id = obligation.lane_id;
+    let has_older_unarchived = state.obligations.iter().any(|(&other_id, other)| {
+        other.lane_id == lane_id
+            && other_id < segment_id
+            && matches!(
+                other.state,
+                ObligationState::Sealing
+                    | ObligationState::Sealed
+                    | ObligationState::Freezing
+                    | ObligationState::Frozen
+                    | ObligationState::Archiving
+            )
+    });
+    ensure!(
+        !has_older_unarchived,
+        "V9 segment {segment_id} on lane {lane_id} archived out of order"
+    );
+
+    Ok(())
+}
+
 fn advance_multi_lane_archive_watermark(state: &mut PitrState, segment_id: u64) -> Result<()> {
     let obligation = *state
         .obligations
         .get(&segment_id)
         .ok_or_else(|| anyhow::anyhow!("archived segment {segment_id} has no obligation"))?;
+    let ready = match obligation.wal_format {
+        PitrWalFormat::V9 => matches!(
+            obligation.state,
+            ObligationState::Frozen | ObligationState::Archiving
+        ),
+        _ => obligation.state == ObligationState::Sealed,
+    };
     ensure!(
-        obligation.state == ObligationState::Sealed,
-        "cannot advance archive watermark for non-Sealed segment {segment_id}"
+        ready,
+        "cannot advance archive watermark for unready segment {segment_id}"
     );
     let lane_id = obligation.lane_id;
     let has_older_unarchived = state.obligations.iter().any(|(&other_id, other)| {
@@ -2948,16 +4202,19 @@ fn advance_multi_lane_archive_watermark(state: &mut PitrState, segment_id: u64) 
             && other_id < segment_id
             && matches!(
                 other.state,
-                ObligationState::Sealing | ObligationState::Sealed
+                ObligationState::Sealing
+                    | ObligationState::Sealed
+                    | ObligationState::Freezing
+                    | ObligationState::Frozen
+                    | ObligationState::Archiving
             )
     });
     ensure!(
         !has_older_unarchived,
         "multi-lane segment {segment_id} on lane {lane_id} archived out of order"
     );
-    let actual_max = obligation
-        .immutable_boundary
-        .and_then(|imm| (imm.active.ticket_end != 0).then_some(imm.active.last_commit_ts));
+    let actual_max = obligation_frozen_active_boundary(&obligation)
+        .and_then(|active| (active.ticket_end != 0).then_some(active.last_commit_ts));
     let resolved = obligation.sealed_resolved_commit_ts.or(actual_max);
     if actual_max.is_some() || resolved.is_some() {
         let entry = state.lane_archive_watermarks.entry(lane_id).or_default();
@@ -3089,6 +4346,40 @@ fn validate_v8_empty_successor_prefix_binding(
         header.initial_prefix_digest()? == boundary.prefix_digest,
         "{subject} boundary prefix does not bind its sealed predecessor"
     );
+    Ok(())
+}
+
+fn validate_v9_empty_successor_prefix_binding(
+    boundary: ActiveBoundary,
+    predecessor: PersistedChainAnchor,
+    subject: &str,
+) -> Result<()> {
+    ensure!(
+        boundary.wal_format == PitrWalFormat::V9,
+        "{subject} boundary must use V9 WAL format"
+    );
+    ensure!(
+        matches!(
+            predecessor,
+            PersistedChainAnchor::Segment { .. } | PersistedChainAnchor::LogicalSegmentV9 { .. }
+        ),
+        "{subject} predecessor is not a sealed or frozen segment anchor"
+    );
+    let header = crate::wal::v9::WalV9Header {
+        timeline_id: crate::pitr::TimelineId(boundary.timeline_id),
+        archive_epoch_id: crate::pitr::ArchiveEpochId(boundary.archive_epoch_id),
+        segment_id: crate::pitr::SegmentId(boundary.segment_id),
+        predecessor: predecessor.to_archive_chain_anchor(),
+        incarnation: boundary.incarnation,
+        flags: boundary.wal_header_flags,
+        lane_id: boundary.lane_id,
+        lane_count: boundary.lane_count,
+    };
+    ensure!(
+        header.initial_prefix_digest()? == boundary.prefix_digest,
+        "{subject} boundary prefix does not bind its predecessor"
+    );
+
     Ok(())
 }
 
@@ -5186,6 +6477,7 @@ mod tests {
                     logical_length: durable.durable_end + 4096,
                     wal_format: PitrWalFormat::LegacyV5V6,
                     immutable_boundary: None,
+                    v9_frozen_boundary: None,
                     migration_successor_boundary: None,
                     lane_id: 0,
                     sealed_resolved_commit_ts: None,
@@ -5228,6 +6520,7 @@ mod tests {
                     logical_length: 8192,
                     wal_format: PitrWalFormat::V8,
                     immutable_boundary: None,
+                    v9_frozen_boundary: None,
                     migration_successor_boundary: None,
                     lane_id: 1,
                     sealed_resolved_commit_ts: None,
@@ -7527,6 +8820,7 @@ mod tests {
                 logical_length: 4096,
                 wal_format: PitrWalFormat::LegacyV5V6,
                 immutable_boundary: None,
+                v9_frozen_boundary: None,
                 migration_successor_boundary: None,
                 lane_id: 0,
                 sealed_resolved_commit_ts: None,
@@ -7546,5 +8840,843 @@ mod tests {
         );
         let state4 = enable_multi_lane_state(4);
         assert_eq!(state4.multi_lane_safe_archived_commit_ts(), None);
+    }
+
+    fn make_v9_empty_boundary(
+        lane_id: u8,
+        lane_count: u8,
+        segment_id: u64,
+        incarnation: [u8; 16],
+        predecessor: PersistedChainAnchor,
+        flags: u16,
+    ) -> ActiveBoundary {
+        let header = crate::wal::v9::WalV9Header {
+            timeline_id: crate::pitr::TimelineId([2; 16]),
+            archive_epoch_id: crate::pitr::ArchiveEpochId([3; 16]),
+            segment_id: crate::pitr::SegmentId(segment_id),
+            predecessor: predecessor.to_archive_chain_anchor(),
+            incarnation,
+            flags,
+            lane_id,
+            lane_count,
+        };
+        ActiveBoundary {
+            timeline_id: [2; 16],
+            archive_epoch_id: [3; 16],
+            segment_id,
+            incarnation,
+            wal_format: PitrWalFormat::V9,
+            wal_header_flags: flags,
+            lane_id,
+            lane_count,
+            ticket_end: 0,
+            durable_end: crate::wal::v9::WAL_V9_HEADER_LEN as u64,
+            last_commit_ts: 0,
+            prefix_digest: header.initial_prefix_digest().unwrap(),
+        }
+    }
+
+    fn make_v9_frozen_boundary(
+        active: ActiveBoundary,
+        predecessor: PersistedChainAnchor,
+        frontier_byte: u8,
+    ) -> LogicalFrozenBoundary {
+        let sealed_end = active.durable_end + crate::wal::v9::WAL_V9_FRAME_LEN as u64;
+        let terminal_frontier_digest = [frontier_byte; 32];
+        let anchor = crate::wal::v9::LogicalSegmentAnchor {
+            segment_id: active.segment_id,
+            incarnation: active.incarnation,
+            ticket_end: active.ticket_end,
+            durable_end: active.durable_end,
+            last_commit_ts: active.last_commit_ts,
+            prefix_digest: active.prefix_digest,
+            terminal_frontier_digest,
+        };
+        let header = crate::wal::v9::WalV9Header {
+            timeline_id: crate::pitr::TimelineId(active.timeline_id),
+            archive_epoch_id: crate::pitr::ArchiveEpochId(active.archive_epoch_id),
+            segment_id: crate::pitr::SegmentId(active.segment_id),
+            predecessor: predecessor.to_archive_chain_anchor(),
+            incarnation: active.incarnation,
+            flags: active.wal_header_flags,
+            lane_id: active.lane_id,
+            lane_count: active.lane_count,
+        };
+        let logical_anchor_digest = header.logical_anchor_digest(&anchor).unwrap();
+        LogicalFrozenBoundary {
+            active,
+            sealed_end,
+            terminal_frontier_digest,
+            logical_anchor_digest,
+        }
+    }
+
+    fn build_v9_rotation(
+        state: &PitrState,
+        advances: &[(u8, u64, u64)],
+        successor_memtable_id: usize,
+        recorded_secs: i64,
+        inc_seed: u8,
+    ) -> (PitrManifestRecord, PitrManifestRecord) {
+        let lane_count = state.wal_lane_count;
+        let is_multi = lane_count >= 2;
+        let flags = if is_multi {
+            crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE
+                | crate::wal::v8::codec::WAL_V8_HEADER_FLAG_PACKED_DATA
+        } else {
+            crate::wal::v8::codec::WAL_V8_HEADER_FLAG_PACKED_DATA
+        };
+        let mut freeze_lanes = BTreeMap::new();
+        let mut plan_lanes = BTreeMap::new();
+        let mut install_lanes = BTreeMap::new();
+        let mut max_commit: Option<(u64, u64)> = None;
+        for lane_id in 0..lane_count {
+            let mut active = if is_multi {
+                state.lane_boundaries[&lane_id]
+            } else {
+                state.active_boundary.unwrap()
+            };
+            let predecessor = if is_multi {
+                state.lane_predecessor_anchors[&lane_id]
+            } else {
+                state.predecessor_anchor.unwrap()
+            };
+            if let Some(&(_, ticket_end, last_commit_ts)) =
+                advances.iter().find(|&&(id, _, _)| id == lane_id)
+                && ticket_end > 0
+            {
+                active.ticket_end = ticket_end;
+                active.durable_end = 3 * 4096;
+                active.last_commit_ts = last_commit_ts;
+                active.prefix_digest = [0x40 + lane_id + inc_seed; 32];
+            }
+            if active.ticket_end != 0
+                && max_commit.is_none_or(|(_, max_ts)| active.last_commit_ts > max_ts)
+            {
+                max_commit = Some((active.segment_id, active.last_commit_ts));
+            }
+            let frozen = make_v9_frozen_boundary(active, predecessor, 0x70 + lane_id + inc_seed);
+            let succ_seg = state.next_segment_id + u64::from(lane_id);
+            let succ_inc = [inc_seed.wrapping_add(lane_id).max(1); 16];
+            let seg_anchor = PersistedChainAnchor::LogicalSegmentV9 {
+                segment_id: active.segment_id,
+                logical_anchor_digest: frozen.logical_anchor_digest,
+            };
+            let succ_lane_count = if is_multi { lane_count } else { 0 };
+            let succ_boundary = make_v9_empty_boundary(
+                lane_id,
+                succ_lane_count,
+                succ_seg,
+                succ_inc,
+                seg_anchor,
+                flags,
+            );
+            freeze_lanes.insert(
+                lane_id,
+                V9FreezeStartEntry {
+                    segment_id: active.segment_id,
+                    frozen_boundary: frozen,
+                },
+            );
+            plan_lanes.insert(
+                lane_id,
+                V9LaneSuccessorPlan {
+                    lane_id,
+                    frozen_segment_id: active.segment_id,
+                    successor_segment_id: succ_seg,
+                    successor_incarnation: succ_inc,
+                    successor_header_flags: flags,
+                },
+            );
+            install_lanes.insert(
+                lane_id,
+                V9GenerationInstalledEntry {
+                    segment_id: active.segment_id,
+                    segment_anchor: seg_anchor,
+                    successor_active_boundary: succ_boundary,
+                },
+            );
+        }
+        let switch_plan = V9SuccessorSwitchPlan {
+            successor_memtable_id,
+            successor_base_segment_id: plan_lanes[&0].successor_segment_id,
+            lanes: plan_lanes,
+        };
+        let (last_recorded_at, last_commit_anchor) = match max_commit {
+            None => (None, None),
+            Some((segment_id, commit_ts)) => {
+                let recorded_at = PersistedRecordedAt {
+                    secs: recorded_secs,
+                    nanos: 123,
+                };
+                (
+                    Some(recorded_at),
+                    Some(PersistedCommitAnchor {
+                        segment_id,
+                        commit_ts,
+                        recorded_at,
+                        entry_digest: [0x99; 32],
+                    }),
+                )
+            }
+        };
+        (
+            PitrManifestRecord::V9FreezeStarted {
+                lanes: freeze_lanes,
+                switch_plan: switch_plan.clone(),
+            },
+            PitrManifestRecord::V9GenerationInstalled {
+                lanes: install_lanes,
+                switch_plan,
+                last_recorded_at,
+                last_commit_anchor,
+            },
+        )
+    }
+
+    #[test]
+    fn v11_multi_lane_snapshot_and_record_upgrade_under_v12() {
+        let enabled = enable_multi_lane_state(2);
+        let payload = serde_json::to_vec(&enabled).unwrap();
+        let decoded = decode_pitr_snapshot(&snapshot_fixture(
+            PRE_V12_PITR_MANIFEST_FORMAT_VERSION,
+            &payload,
+        ))
+        .unwrap();
+        assert_eq!(decoded, enabled);
+
+        let lanes = multi_lane_empty_boundaries(2);
+        let rec = PitrManifestRecord::EnableCompleteMultiLane {
+            lane_boundaries: lanes,
+        };
+        let rec_payload = serde_json::to_vec(&rec).unwrap();
+        let decoded_rec = decode_pitr_record(&record_fixture(
+            PRE_V12_PITR_MANIFEST_FORMAT_VERSION,
+            &rec_payload,
+        ))
+        .unwrap();
+        assert_eq!(decoded_rec, rec);
+    }
+
+    #[test]
+    fn pre_v12_rejects_v9_fields_formats_states_and_records() {
+        let genesis = PersistedChainAnchor::Genesis {
+            archive_epoch_id: [3; 16],
+        };
+        let l0 = make_v9_empty_boundary(
+            0,
+            2,
+            0,
+            [0x11; 16],
+            genesis,
+            crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE
+                | crate::wal::v8::codec::WAL_V8_HEADER_FLAG_PACKED_DATA,
+        );
+        let l1 = make_v9_empty_boundary(
+            1,
+            2,
+            1,
+            [0x12; 16],
+            genesis,
+            crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE
+                | crate::wal::v8::codec::WAL_V8_HEADER_FLAG_PACKED_DATA,
+        );
+        let enabled = replay_pitr_records([
+            PitrManifestRecord::EnableIntentMultiLane {
+                repository_id: [1; 16],
+                timeline_id: [2; 16],
+                archive_epoch_id: [3; 16],
+                config: config(),
+                wal_lane_count: 2,
+            },
+            PitrManifestRecord::EnableCompleteMultiLane {
+                lane_boundaries: BTreeMap::from([(0, l0), (1, l1)]),
+            },
+        ])
+        .unwrap();
+        let (freeze, install) = build_v9_rotation(&enabled, &[(0, 1, 10), (1, 1, 12)], 7, 100, 5);
+
+        let sl_boundary = make_v9_empty_boundary(
+            0,
+            0,
+            0,
+            [0x21; 16],
+            genesis,
+            crate::wal::v8::codec::WAL_V8_HEADER_FLAG_PACKED_DATA,
+        );
+        let sl_enabled = replay_pitr_records([
+            PitrManifestRecord::EnableIntent {
+                repository_id: [1; 16],
+                timeline_id: [2; 16],
+                archive_epoch_id: [3; 16],
+                config: config(),
+            },
+            PitrManifestRecord::EnableComplete {
+                active_segment_id: 0,
+            },
+            PitrManifestRecord::ActiveBoundaryAdvanced {
+                boundary: sl_boundary,
+            },
+        ])
+        .unwrap();
+        let mut sl_v10_json = serde_json::to_value(&sl_enabled).unwrap();
+        sl_v10_json
+            .as_object_mut()
+            .unwrap()
+            .remove("lane_boundaries");
+        let sl_v10_payload = serde_json::to_vec(&sl_v10_json).unwrap();
+        let sl_snap_payload = serde_json::to_vec(&sl_enabled).unwrap();
+        for (pre_v12, payload) in [
+            (PRE_V11_PITR_MANIFEST_FORMAT_VERSION, &sl_v10_payload),
+            (PRE_V12_PITR_MANIFEST_FORMAT_VERSION, &sl_snap_payload),
+        ] {
+            assert!(
+                decode_pitr_snapshot(&snapshot_fixture(pre_v12, payload))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("pre-v12")
+            );
+            for rec in [
+                freeze.clone(),
+                install.clone(),
+                PitrManifestRecord::V9SegmentArchiving { segment_id: 0 },
+                PitrManifestRecord::V9SegmentArchiveFailed { segment_id: 0 },
+            ] {
+                let rec_payload = serde_json::to_vec(&rec).unwrap();
+                assert!(decode_pitr_record(&record_fixture(pre_v12, &rec_payload)).is_err());
+            }
+        }
+        let ml_snap_payload = serde_json::to_vec(&enabled).unwrap();
+        assert!(
+            decode_pitr_snapshot(&snapshot_fixture(
+                PRE_V12_PITR_MANIFEST_FORMAT_VERSION,
+                &ml_snap_payload,
+            ))
+            .unwrap_err()
+            .to_string()
+            .contains("pre-v12")
+        );
+        assert!(
+            decode_pitr_snapshot(&snapshot_fixture(
+                PRE_V11_PITR_MANIFEST_FORMAT_VERSION,
+                &ml_snap_payload,
+            ))
+            .unwrap_err()
+            .to_string()
+            .contains("pre-v11")
+        );
+    }
+
+    #[test]
+    fn v9_single_lane_and_multi_lane_lifecycle_round_trip() {
+        // Multi-lane 2L V9 full lifecycle + tamper checks.
+        let genesis = PersistedChainAnchor::Genesis {
+            archive_epoch_id: [3; 16],
+        };
+        let ml_flags = crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE
+            | crate::wal::v8::codec::WAL_V8_HEADER_FLAG_PACKED_DATA;
+        let l0 = make_v9_empty_boundary(0, 2, 0, [0x11; 16], genesis, ml_flags);
+        let l1 = make_v9_empty_boundary(1, 2, 1, [0x12; 16], genesis, ml_flags);
+        let enabled = replay_pitr_records([
+            PitrManifestRecord::EnableIntentMultiLane {
+                repository_id: [1; 16],
+                timeline_id: [2; 16],
+                archive_epoch_id: [3; 16],
+                config: config(),
+                wal_lane_count: 2,
+            },
+            PitrManifestRecord::EnableCompleteMultiLane {
+                lane_boundaries: BTreeMap::from([(0, l0), (1, l1)]),
+            },
+        ])
+        .unwrap();
+        let mut l0_adv = l0;
+        l0_adv.ticket_end = 1;
+        l0_adv.durable_end = 3 * 4096;
+        l0_adv.last_commit_ts = 10;
+        l0_adv.prefix_digest = [0x45; 32];
+        let mut l1_adv = l1;
+        l1_adv.ticket_end = 1;
+        l1_adv.durable_end = 3 * 4096;
+        l1_adv.last_commit_ts = 12;
+        l1_adv.prefix_digest = [0x46; 32];
+        let advanced = replay_pitr_records([
+            PitrManifestRecord::Snapshot(Box::new(enabled)),
+            PitrManifestRecord::LaneActiveBoundaryAdvanced { boundary: l0_adv },
+            PitrManifestRecord::LaneActiveBoundaryAdvanced { boundary: l1_adv },
+        ])
+        .unwrap();
+
+        let (freeze, install) = build_v9_rotation(&advanced, &[], 5, 100, 5);
+        let freezing = replay_pitr_records([
+            PitrManifestRecord::Snapshot(Box::new(advanced.clone())),
+            freeze.clone(),
+        ])
+        .unwrap();
+        assert_eq!(freezing.obligations[&0].state, ObligationState::Freezing);
+        assert_eq!(freezing.obligations[&1].state, ObligationState::Freezing);
+        assert!(freezing.v9_pending_switch_plan.is_some());
+        let encoded_freezing = encode_pitr_snapshot(&freezing).unwrap();
+        assert_eq!(decode_pitr_snapshot(&encoded_freezing).unwrap(), freezing);
+
+        // Cannot resume writes (advance active boundary) into a Freezing lane.
+        let mut post_freeze_adv = l0_adv;
+        post_freeze_adv.ticket_end = 2;
+        post_freeze_adv.durable_end = 4 * 4096;
+        post_freeze_adv.last_commit_ts = 13;
+        assert!(
+            replay_pitr_records([
+                PitrManifestRecord::Snapshot(Box::new(freezing.clone())),
+                PitrManifestRecord::LaneActiveBoundaryAdvanced {
+                    boundary: post_freeze_adv,
+                },
+            ])
+            .is_err()
+        );
+
+        // Tampered digest, successor incarnation, and prefix digest rejected.
+        let mut bad_digest = freeze.clone();
+        if let PitrManifestRecord::V9FreezeStarted { lanes, .. } = &mut bad_digest {
+            lanes
+                .get_mut(&0)
+                .unwrap()
+                .frozen_boundary
+                .logical_anchor_digest[0] ^= 1;
+        }
+        assert!(
+            replay_pitr_records([PitrManifestRecord::Snapshot(Box::new(advanced)), bad_digest,])
+                .is_err()
+        );
+        let mut bad_inc = install.clone();
+        if let PitrManifestRecord::V9GenerationInstalled { lanes, .. } = &mut bad_inc {
+            lanes
+                .get_mut(&0)
+                .unwrap()
+                .successor_active_boundary
+                .incarnation[0] ^= 1;
+        }
+        assert!(
+            replay_pitr_records([
+                PitrManifestRecord::Snapshot(Box::new(freezing.clone())),
+                bad_inc,
+            ])
+            .is_err()
+        );
+        let mut bad_prefix = install.clone();
+        if let PitrManifestRecord::V9GenerationInstalled { lanes, .. } = &mut bad_prefix {
+            lanes
+                .get_mut(&0)
+                .unwrap()
+                .successor_active_boundary
+                .prefix_digest[0] ^= 1;
+        }
+        assert!(
+            replay_pitr_records([
+                PitrManifestRecord::Snapshot(Box::new(freezing.clone())),
+                bad_prefix,
+            ])
+            .is_err()
+        );
+
+        // Full lifecycle through Archiving -> ArchiveFailed -> Archiving -> Archived -> Reclaimable
+        // -> Reclaimed.
+        let frozen =
+            replay_pitr_records([PitrManifestRecord::Snapshot(Box::new(freezing)), install])
+                .unwrap();
+        assert_eq!(frozen.obligations[&0].state, ObligationState::Frozen);
+        assert!(frozen.v9_pending_switch_plan.is_none());
+        assert!(frozen.v9_installed_switch_plan.is_some());
+        assert_eq!(
+            decode_pitr_snapshot(&encode_pitr_snapshot(&frozen).unwrap()).unwrap(),
+            frozen
+        );
+
+        let archiving = replay_pitr_records([
+            PitrManifestRecord::Snapshot(Box::new(frozen)),
+            PitrManifestRecord::V9SegmentArchiving { segment_id: 0 },
+        ])
+        .unwrap();
+        assert_eq!(archiving.obligations[&0].state, ObligationState::Archiving);
+        assert_eq!(
+            decode_pitr_snapshot(&encode_pitr_snapshot(&archiving).unwrap()).unwrap(),
+            archiving
+        );
+
+        let uncertain = replay_pitr_records([
+            PitrManifestRecord::Snapshot(Box::new(archiving.clone())),
+            PitrManifestRecord::ArchivePublicationUnknown { segment_id: 0 },
+        ])
+        .unwrap();
+        assert_eq!(uncertain.mode, PitrMode::PublicationUncertain);
+        assert_eq!(
+            decode_pitr_snapshot(&encode_pitr_snapshot(&uncertain).unwrap()).unwrap(),
+            uncertain
+        );
+
+        let reclaimed = replay_pitr_records([
+            PitrManifestRecord::Snapshot(Box::new(archiving)),
+            PitrManifestRecord::V9SegmentArchiveFailed { segment_id: 0 },
+            PitrManifestRecord::V9SegmentArchiving { segment_id: 0 },
+            PitrManifestRecord::SegmentArchived { segment_id: 0 },
+            PitrManifestRecord::SegmentArchived { segment_id: 1 },
+            PitrManifestRecord::SegmentReclaimable { segment_id: 0 },
+            PitrManifestRecord::SegmentReclaimable { segment_id: 1 },
+            PitrManifestRecord::MultiLaneSegmentsReclaimed {
+                segment_ids: vec![0, 1],
+            },
+        ])
+        .unwrap();
+        assert!(reclaimed.obligations.is_empty());
+        assert_eq!(reclaimed.multi_lane_safe_archived_commit_ts(), Some(12));
+
+        // Single-lane V9 lifecycle.
+        let sl_flags = crate::wal::v8::codec::WAL_V8_HEADER_FLAG_PACKED_DATA;
+        let sl_boundary = make_v9_empty_boundary(0, 0, 0, [0x21; 16], genesis, sl_flags);
+        let sl_enabled = replay_pitr_records([
+            PitrManifestRecord::EnableIntent {
+                repository_id: [1; 16],
+                timeline_id: [2; 16],
+                archive_epoch_id: [3; 16],
+                config: config(),
+            },
+            PitrManifestRecord::EnableComplete {
+                active_segment_id: 0,
+            },
+            PitrManifestRecord::ActiveBoundaryAdvanced {
+                boundary: sl_boundary,
+            },
+        ])
+        .unwrap();
+        let (sl_freeze, sl_install) = build_v9_rotation(&sl_enabled, &[], 2, 10, 9);
+        let sl_frozen = replay_pitr_records([
+            PitrManifestRecord::Snapshot(Box::new(sl_enabled)),
+            sl_freeze,
+            sl_install,
+        ])
+        .unwrap();
+        assert_eq!(sl_frozen.obligations[&0].state, ObligationState::Frozen);
+        assert_eq!(
+            decode_pitr_snapshot(&encode_pitr_snapshot(&sl_frozen).unwrap()).unwrap(),
+            sl_frozen
+        );
+    }
+
+    #[test]
+    fn v8_to_v9_mixed_handoff_and_no_downgrade() {
+        // Multi-lane V8 -> V9 handoff via MultiLaneSegmentSealed.
+        let v8_state = enable_multi_lane_state(2);
+        let ml_flags = crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE
+            | crate::wal::v8::codec::WAL_V8_HEADER_FLAG_PACKED_DATA;
+        let (mut rot_recs, _, _) =
+            build_multi_lane_rotation(&v8_state, &[(0, 1, 10), (1, 1, 12)], 20, 1);
+        let sealed_idx = rot_recs.len() - 1;
+        if let PitrManifestRecord::MultiLaneSegmentSealed { lanes, .. } = &mut rot_recs[sealed_idx]
+        {
+            for (&lane_id, entry) in lanes.iter_mut() {
+                entry.successor_active_boundary = make_v9_empty_boundary(
+                    lane_id,
+                    2,
+                    entry.successor_active_boundary.segment_id,
+                    entry.successor_active_boundary.incarnation,
+                    entry.segment_anchor,
+                    ml_flags,
+                );
+            }
+        }
+        let mut handoff_stream = vec![PitrManifestRecord::Snapshot(Box::new(v8_state))];
+        handoff_stream.extend(rot_recs);
+        let v9_active = replay_pitr_records(handoff_stream).unwrap();
+        assert_eq!(v9_active.lane_boundaries[&0].wal_format, PitrWalFormat::V9);
+        assert_eq!(v9_active.lane_boundaries[&1].wal_format, PitrWalFormat::V9);
+
+        // Next rotation on V9 succeeds via V9FreezeStarted/V9GenerationInstalled.
+        let (freeze, install) = build_v9_rotation(&v9_active, &[], 9, 25, 11);
+        let v9_gen2 = replay_pitr_records([
+            PitrManifestRecord::Snapshot(Box::new(v9_active.clone())),
+            freeze,
+            install,
+        ])
+        .unwrap();
+        assert_eq!(v9_gen2.lane_boundaries[&0].wal_format, PitrWalFormat::V9);
+        assert!(matches!(
+            v9_gen2.lane_predecessor_anchors[&0],
+            PersistedChainAnchor::LogicalSegmentV9 { .. }
+        ));
+
+        // Attempting to downgrade a V9 lane back to V8 fails closed.
+        let mut downgraded = v9_gen2;
+        downgraded.lane_boundaries.get_mut(&0).unwrap().wal_format = PitrWalFormat::V8;
+        downgraded.active_boundary.as_mut().unwrap().wal_format = PitrWalFormat::V8;
+        assert!(encode_pitr_snapshot(&downgraded).is_err());
+
+        // Attempting to seal a V9 segment via legacy MultiLaneSealStarted fails closed.
+        let mut v9_seal_lanes = BTreeMap::new();
+        for lane_id in 0..2_u8 {
+            let active = v9_active.lane_boundaries[&lane_id];
+            v9_seal_lanes.insert(
+                lane_id,
+                MultiLaneSealStartEntry {
+                    segment_id: active.segment_id,
+                    successor_segment_id: v9_active.next_segment_id + u64::from(lane_id),
+                    immutable_boundary: ImmutableBoundary {
+                        active,
+                        sealed_end: active.durable_end + 4096,
+                        terminal_frontier_digest: [0x11; 32],
+                        wal_digest: [0x22; 32],
+                    },
+                },
+            );
+        }
+        assert!(
+            replay_pitr_records([
+                PitrManifestRecord::Snapshot(Box::new(v9_active)),
+                PitrManifestRecord::MultiLaneSealStarted {
+                    lanes: v9_seal_lanes,
+                },
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn v9_installed_switch_plan_cross_validation_and_single_lane_archive_order() {
+        let genesis = PersistedChainAnchor::Genesis {
+            archive_epoch_id: [3; 16],
+        };
+        let ml_flags = crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE
+            | crate::wal::v8::codec::WAL_V8_HEADER_FLAG_PACKED_DATA;
+        let l0 = make_v9_empty_boundary(0, 2, 0, [0x11; 16], genesis, ml_flags);
+        let l1 = make_v9_empty_boundary(1, 2, 1, [0x12; 16], genesis, ml_flags);
+        let enabled = replay_pitr_records([
+            PitrManifestRecord::EnableIntentMultiLane {
+                repository_id: [1; 16],
+                timeline_id: [2; 16],
+                archive_epoch_id: [3; 16],
+                config: config(),
+                wal_lane_count: 2,
+            },
+            PitrManifestRecord::EnableCompleteMultiLane {
+                lane_boundaries: BTreeMap::from([(0, l0), (1, l1)]),
+            },
+        ])
+        .unwrap();
+        let mut l0_adv = l0;
+        l0_adv.ticket_end = 1;
+        l0_adv.durable_end = 3 * 4096;
+        l0_adv.last_commit_ts = 10;
+        l0_adv.prefix_digest = [0x45; 32];
+        let mut l1_adv = l1;
+        l1_adv.ticket_end = 1;
+        l1_adv.durable_end = 3 * 4096;
+        l1_adv.last_commit_ts = 12;
+        l1_adv.prefix_digest = [0x46; 32];
+        let advanced = replay_pitr_records([
+            PitrManifestRecord::Snapshot(Box::new(enabled)),
+            PitrManifestRecord::LaneActiveBoundaryAdvanced { boundary: l0_adv },
+            PitrManifestRecord::LaneActiveBoundaryAdvanced { boundary: l1_adv },
+        ])
+        .unwrap();
+        let (freeze, install) = build_v9_rotation(&advanced, &[], 5, 100, 5);
+        let installed = replay_pitr_records([
+            PitrManifestRecord::Snapshot(Box::new(advanced)),
+            freeze,
+            install,
+        ])
+        .unwrap();
+
+        // Wrong successor_segment_id + successor_base_segment_id.
+        let mut wrong_seg = installed.clone();
+        let plan = wrong_seg.v9_installed_switch_plan.as_mut().unwrap();
+        plan.successor_base_segment_id = 99;
+        plan.lanes.get_mut(&0).unwrap().successor_segment_id = 99;
+        assert!(encode_pitr_snapshot(&wrong_seg).is_err());
+        let raw = serde_json::to_vec(&wrong_seg).unwrap();
+        assert!(
+            decode_pitr_snapshot(&snapshot_fixture(PITR_MANIFEST_FORMAT_VERSION, &raw)).is_err()
+        );
+
+        // Wrong successor_incarnation.
+        let mut wrong_inc = installed.clone();
+        wrong_inc
+            .v9_installed_switch_plan
+            .as_mut()
+            .unwrap()
+            .lanes
+            .get_mut(&1)
+            .unwrap()
+            .successor_incarnation[0] ^= 1;
+        assert!(encode_pitr_snapshot(&wrong_inc).is_err());
+        let raw = serde_json::to_vec(&wrong_inc).unwrap();
+        assert!(
+            decode_pitr_snapshot(&snapshot_fixture(PITR_MANIFEST_FORMAT_VERSION, &raw)).is_err()
+        );
+
+        // Wrong successor_header_flags.
+        let mut wrong_flags = installed.clone();
+        wrong_flags
+            .v9_installed_switch_plan
+            .as_mut()
+            .unwrap()
+            .lanes
+            .get_mut(&0)
+            .unwrap()
+            .successor_header_flags ^= crate::wal::v8::codec::WAL_V8_HEADER_FLAG_PACKED_DATA;
+        assert!(encode_pitr_snapshot(&wrong_flags).is_err());
+        let raw = serde_json::to_vec(&wrong_flags).unwrap();
+        assert!(
+            decode_pitr_snapshot(&snapshot_fixture(PITR_MANIFEST_FORMAT_VERSION, &raw)).is_err()
+        );
+
+        // Wrong frozen_segment_id.
+        let mut wrong_frozen = installed.clone();
+        wrong_frozen
+            .v9_installed_switch_plan
+            .as_mut()
+            .unwrap()
+            .lanes
+            .get_mut(&1)
+            .unwrap()
+            .frozen_segment_id = 0;
+        assert!(encode_pitr_snapshot(&wrong_frozen).is_err());
+        let raw = serde_json::to_vec(&wrong_frozen).unwrap();
+        assert!(
+            decode_pitr_snapshot(&snapshot_fixture(PITR_MANIFEST_FORMAT_VERSION, &raw)).is_err()
+        );
+
+        // Disagreement with retained predecessor obligation.
+        let mut wrong_ob = installed;
+        wrong_ob
+            .obligations
+            .get_mut(&0)
+            .unwrap()
+            .successor_segment_id = 9;
+        assert!(encode_pitr_snapshot(&wrong_ob).is_err());
+        let raw = serde_json::to_vec(&wrong_ob).unwrap();
+        assert!(
+            decode_pitr_snapshot(&snapshot_fixture(PITR_MANIFEST_FORMAT_VERSION, &raw)).is_err()
+        );
+
+        // Single-lane V9 with two backlogged Frozen segments (seg 0 and seg 1).
+        let sl_flags = crate::wal::v8::codec::WAL_V8_HEADER_FLAG_PACKED_DATA;
+        let sl_b0 = make_v9_empty_boundary(0, 0, 0, [0x21; 16], genesis, sl_flags);
+        let sl_enabled = replay_pitr_records([
+            PitrManifestRecord::EnableIntent {
+                repository_id: [1; 16],
+                timeline_id: [2; 16],
+                archive_epoch_id: [3; 16],
+                config: config(),
+            },
+            PitrManifestRecord::EnableComplete {
+                active_segment_id: 0,
+            },
+            PitrManifestRecord::ActiveBoundaryAdvanced { boundary: sl_b0 },
+        ])
+        .unwrap();
+        let mut sl_b0_adv = sl_b0;
+        sl_b0_adv.ticket_end = 1;
+        sl_b0_adv.durable_end = 3 * 4096;
+        sl_b0_adv.last_commit_ts = 10;
+        sl_b0_adv.prefix_digest = [0x51; 32];
+        let sl_adv0 = replay_pitr_records([
+            PitrManifestRecord::Snapshot(Box::new(sl_enabled)),
+            PitrManifestRecord::ActiveBoundaryAdvanced {
+                boundary: sl_b0_adv,
+            },
+        ])
+        .unwrap();
+        let (f0, i0) = build_v9_rotation(&sl_adv0, &[], 2, 10, 9);
+        let sl_gen1 =
+            replay_pitr_records([PitrManifestRecord::Snapshot(Box::new(sl_adv0)), f0, i0]).unwrap();
+        let mut sl_b1_adv = sl_gen1.active_boundary.unwrap();
+        sl_b1_adv.ticket_end = 1;
+        sl_b1_adv.durable_end = 3 * 4096;
+        sl_b1_adv.last_commit_ts = 20;
+        sl_b1_adv.prefix_digest = [0x52; 32];
+        let sl_adv1 = replay_pitr_records([
+            PitrManifestRecord::Snapshot(Box::new(sl_gen1)),
+            PitrManifestRecord::ActiveBoundaryAdvanced {
+                boundary: sl_b1_adv,
+            },
+        ])
+        .unwrap();
+        let (f1, i1) = build_v9_rotation(&sl_adv1, &[], 3, 20, 11);
+        let sl_backlog =
+            replay_pitr_records([PitrManifestRecord::Snapshot(Box::new(sl_adv1)), f1, i1]).unwrap();
+        assert_eq!(sl_backlog.obligations[&0].state, ObligationState::Frozen);
+        assert_eq!(sl_backlog.obligations[&1].state, ObligationState::Frozen);
+
+        // Archiving seg 1 before seg 0 fails closed.
+        let ooo_err = replay_pitr_records([
+            PitrManifestRecord::Snapshot(Box::new(sl_backlog.clone())),
+            PitrManifestRecord::SegmentArchived { segment_id: 1 },
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(ooo_err.contains("archived out of order"), "{ooo_err}");
+
+        // Resolving seg 1 as durable via ArchivePublicationResolved before seg 0 fails closed.
+        let ooo_resolve_err = replay_pitr_records([
+            PitrManifestRecord::Snapshot(Box::new(sl_backlog.clone())),
+            PitrManifestRecord::ArchivePublicationUnknown { segment_id: 1 },
+            PitrManifestRecord::ArchivePublicationResolved {
+                segment_id: 1,
+                durable: true,
+            },
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(
+            ooo_resolve_err.contains("archived out of order"),
+            "{ooo_resolve_err}"
+        );
+
+        // Archiving seg 0 first, then seg 1 via SegmentArchived succeeds.
+        let in_order = replay_pitr_records([
+            PitrManifestRecord::Snapshot(Box::new(sl_backlog.clone())),
+            PitrManifestRecord::SegmentArchived { segment_id: 0 },
+            PitrManifestRecord::SegmentArchived { segment_id: 1 },
+        ])
+        .unwrap();
+        assert_eq!(in_order.obligations[&0].state, ObligationState::Archived);
+        assert_eq!(in_order.obligations[&1].state, ObligationState::Archived);
+
+        // Archiving seg 0 first, then seg 1 via ArchivePublicationResolved { durable: true }
+        // succeeds.
+        let in_order_resolved = replay_pitr_records([
+            PitrManifestRecord::Snapshot(Box::new(sl_backlog)),
+            PitrManifestRecord::SegmentArchived { segment_id: 0 },
+            PitrManifestRecord::ArchivePublicationUnknown { segment_id: 1 },
+            PitrManifestRecord::ArchivePublicationResolved {
+                segment_id: 1,
+                durable: true,
+            },
+        ])
+        .unwrap();
+        assert_eq!(
+            in_order_resolved.obligations[&0].state,
+            ObligationState::Archived
+        );
+        assert_eq!(
+            in_order_resolved.obligations[&1].state,
+            ObligationState::Archived
+        );
+
+        // Non-empty LogicalFrozenBoundary with padded sealed_end != durable_end + 4096
+        // must fail both validate() and verify_digest().
+        let mut padded_active = sl_b0;
+        padded_active.ticket_end = 1;
+        padded_active.durable_end = 3 * 4096;
+        padded_active.last_commit_ts = 10;
+        padded_active.prefix_digest = [0x51; 32];
+        let mut padded_frozen = make_v9_frozen_boundary(padded_active, genesis, 0x77);
+        padded_frozen.sealed_end += 4096;
+        assert!(
+            padded_frozen
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("must equal durable_end + frame size")
+        );
+        assert!(padded_frozen.verify_digest(genesis).is_err());
     }
 }

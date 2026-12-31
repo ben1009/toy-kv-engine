@@ -615,6 +615,9 @@ fn public_pitr_base_interval(
             wal_digest,
             seal_digest,
         }),
+        crate::pitr::manifest::PersistedChainAnchor::LogicalSegmentV9 { .. } => {
+            anyhow::bail!("V9 logical chain anchor is not yet supported by legacy backup paths")
+        }
     };
     let base_recorded_at = crate::pitr::RecordedAt {
         secs: base.base_recorded_at.secs,
@@ -2514,6 +2517,13 @@ impl BackupRepository {
                             wal_digest,
                             seal_digest,
                         }),
+                        crate::pitr::manifest::PersistedChainAnchor::LogicalSegmentV9 {
+                            ..
+                        } => {
+                            anyhow::bail!(
+                                "V9 logical chain anchor is not yet supported by legacy backup paths"
+                            )
+                        }
                     };
                     let mut chain = Vec::new();
                     while let Some(&metadata) = segments.iter().find(|metadata| {
@@ -3339,6 +3349,9 @@ impl BackupRepository {
                 wal_digest,
                 seal_digest,
             }),
+            crate::pitr::manifest::PersistedChainAnchor::LogicalSegmentV9 { .. } => {
+                anyhow::bail!("V9 logical chain anchor is not yet supported by legacy restore")
+            }
         };
         let recorded_at = crate::pitr::RecordedAt {
             secs: base.base_recorded_at.secs,
