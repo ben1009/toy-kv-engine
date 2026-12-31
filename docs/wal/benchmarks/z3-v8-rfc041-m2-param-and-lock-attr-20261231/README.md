@@ -3,7 +3,7 @@
 This 28-run same-host Z3 Dual-SSD experiment answers two open questions from
 [PR #985](https://github.com/ben1009/toy-kv-engine/pull/985):
 
-1. **Throughput gap (`~409k → ~233k TPS`)**: Measured with **25 uninstrumented Release runs**
+1. **Throughput gap (`399,113 → ~240k TPS`)**: Measured with **25 uninstrumented Release runs**
    (`--no-default-features`, Phases 1–2) sweeping segment, SST, memtable, spool, and compaction
    parameters plus a `#973` parity control arm (`E`).
 2. **~1 s tail latency stall**: Measured separately with **3 `release + bench` diagnostic runs**
@@ -18,21 +18,32 @@ This 28-run same-host Z3 Dual-SSD experiment answers two open questions from
   drop relative to Arm `D` (`1 GiB / 2 GiB / 8 / 20 GiB`) and **−31.4%** relative to Arm `E`
   (`#973` parity: `none`, `ssd0`, 2 s). Scaling from `A → D` increases TPS by **+23.86%** (4/4
   rounds), lowers CPU/op by **−13.18%**, lowers device bytes/op by **−17.47%**, and cuts mean max
-  latency by **−80.03%** (`886.8 → 176.2 ms`).
-- **Incremental sealing CPU overhead (new finding)**: Even in Arm `E` (`compaction=none`, `0`
-  rotations in 2 s), the 8 background incremental sealing threads (`v8-inc-*`) consume **6.02 µs/op**
-  (**~210.8% CPU**), explaining a large share of the remaining gap between `#973` (`~409k TPS`,
-  before multi-lane incremental sealing existed) and `E` (`350,190 TPS`).
-- **~1 s (and 3.5 s) tail-latency root cause confirmed**: The stall is **not**
-  `sync_archive_under_barrier` (`0` segments, `0.00 ms` across all 3 `F_diag` runs) and **not**
-  `pitr_archive_lock_wait` (`0.00 ms`). It is **100% caused by `compaction_publish` holding
-  `state_lock` for `449–1,109.71 ms`** while calling `hash_immutable_file_metadata(...)`
-  ([`kv-engine/src/compact.rs:2199`](../../../../kv-engine/src/compact.rs)) to read and SHA-256
-  hash newly compacted SST files under the exclusive lock. That hold stalls
+  latency by **−80.03%** (`886.8 → 176.2 ms`). However, `D` drops from `297,417 TPS` (20 s) to
+  `275,241 TPS` (45 s `D_ext`), so background maintenance cost remains non-trivial and default
+  capacities should not be raised yet.
+- **Observational throughput breakdown & incremental sealing CPU**: Comparing the historical
+  `#973` H4-OFF `4L2W` baseline (`399,113 TPS`, `26.43 µs/op`, `6.1 ms` max) against this matrix
+  gives an **observational** (not yet single-variable causal) three-step gap:
+  `399,113 → 350,190` (`−48,923`, `E`), `350,190 → 297,417` (`−52,773`, `D`), and
+  `297,417 → 240,153` (`−57,264`, `A`). In Arm `E` (`compaction=none`, `0` rotations in 2 s),
+  process CPU/op rises by **`+8.09 µs/op`** (`26.43 → 34.52 µs/op`), and the 8 background
+  incremental sealing threads (`v8-inc-*`) consume an estimated **`6.02 µs/op` (~210.8% CPU)** —
+  equivalent to **~74%** of that CPU/op delta. A same-version incremental-sealing ON/OFF A/B test
+  is still required before attributing the full `−49k TPS` gap to incremental sealing.
+- **~1 s tail-latency stall — `compaction_publish` confirmed; hashing is primary suspect**:
+  In `F_diag`, the stall is **not** `sync_archive_under_barrier` (`0` segments, `0.00 ms` across
+  all 3 runs) and **not** `pitr_archive_lock_wait` (`0.00 ms`). It is proven that
+  **`compaction_publish` holds `state_lock` exclusively for `449–1,109.71 ms`**, stalling
   `bg_archive_commit` / `rotate_multi_lane` / `maintenance_background` (which already hold
-  `pitr_barrier_lock`), cascading into `719–844 ms` foreground `rotate_multi_lane` waits and
-  `783–940 ms` `flush_phase3_publish` waits. Larger compacted SSTs explain the **3,549.1 ms** spike
-  observed in `C_ext` (45 s).
+  `pitr_barrier_lock`) and cascading into `719–844 ms` foreground `rotate_multi_lane` waits and
+  `783–940 ms` `flush_phase3_publish` waits. The **primary suspect** inside `compaction_publish`
+  is `hash_immutable_file_metadata(...)`
+  ([`kv-engine/src/compact.rs:2199`](../../../../kv-engine/src/compact.rs)), which reads and
+  SHA-256 hashes newly compacted SST files while holding `state_lock`. Because individual sub-steps
+  inside `compaction_publish` (hashing, `sync_dir()`, manifest persistence) were not separately
+  timed, this attribution should be confirmed via A/B after moving hashing outside `state_lock`.
+  Likewise, `C_ext` (uninstrumented Release) has no lock-attribution trace, so linking its
+  **3,549.1 ms** peak spike to `compaction_publish` remains a hypothesis to verify in that A/B.
 
 ## 1. Environment, Build, and Verification
 
@@ -166,7 +177,10 @@ Both SSDs stayed comfortably below saturation across all arms (`61%–76%` utili
 `seal_total_full_ms` hits `1,017.33 ms` in `r2` (`rot=88`) because `compaction_publish` held
 `state_lock` while `rotate_multi_lane` was waiting on `manifest_persist_active_boundary` inside
 the rotation scope. By contrast, flush already hashes SSTs outside `state_lock`, so
-`flush_phase3_publish` max hold is only **6.40 ms**.
+`flush_phase3_publish` max hold is only **6.40 ms**. However, sub-stages inside
+`compaction_publish` (`hash_immutable_file_metadata`, `sync_dir()`, manifest persistence) were not
+independently timed in this run; moving hashing outside `state_lock` and re-running the A/B will
+confirm whether hashing explains the bulk of the `449–1,109.71 ms` hold.
 
 ## 4. Methodology & Operational Notes
 
@@ -184,10 +198,15 @@ the rotation scope. By contrast, flush already hashes SSTs outside `state_lock`,
 
 ## 5. Next Steps
 
-1. **Move SST metadata hashing outside `state_lock` in `compact.rs`**: Precompute
+1. **PR 1 — Move compaction SST metadata hashing outside `state_lock`**: Precompute
    `hash_immutable_file_metadata(...)` before acquiring `state_lock` in both
    `publish_compaction_task` (`compact.rs:2199`) and `publish_force_full_compaction_result`,
-   matching the flush path. Re-run `C_ext` and `F_diag` to verify elimination of the 1–3.5 s global
-   stalls.
-2. **Investigate `v8-inc-*` background incremental sealing CPU (`~6.02 µs/op` / ~210% CPU)**:
-   Profile why 8 incremental sealing threads consume ~2.1 cores even in Arm `E` (2 s, 0 rotations).
+   matching the flush path.
+2. **PR 2 — Z3 A/B re-test (`A`, `C_ext`, `D_ext`, `F_diag`)**: Confirm whether moving hashing
+   eliminates the `449–1,109.71 ms` `compaction_publish` holds in `F_diag` and the `3,549.1 ms`
+   peak spike in `C_ext` (and add sub-stage timers only if long holds remain).
+3. **PR 3 — Same-version incremental-sealing ON/OFF A/B and CPU profile**: Quantify the actual
+   TPS impact of the 8 `v8-inc-*` threads (`~6.02 µs/op` / ~210.8% CPU in Arm `E`) and optimize
+   unnecessary scanning/polling overhead.
+4. **PR 4 — Full-pipeline sustained acceptance**: Validate sustained multi-rotation throughput and
+   tail latency toward the `350k TPS` target before considering any default-capacity change.
