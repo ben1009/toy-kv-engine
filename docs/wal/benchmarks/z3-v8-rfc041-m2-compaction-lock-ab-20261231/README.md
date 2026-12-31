@@ -93,8 +93,16 @@ All metrics below are means across 3 counterbalanced rounds (`r1`–`r3`), with 
 | `D_ext` | `r2` | 276,879.2 → 275,135.2 (−0.63%) | 185.37 → 179.78 (−3.01%) | 7.74 → 7.65 (−1.11%) | 43.38 → 44.03 (+1.50%) |
 | `D_ext` | `r3` | 273,158.8 → 276,833.5 (+1.35%) | 178.80 → 183.29 (+2.51%) | 7.80 → 7.75 (−0.64%) | 44.07 → 43.61 (−1.05%) |
 
-`D_ext` (`2 GiB` SST target) runs without compaction (`sst_count = 6.0` in all 6 runs), serving
-as a clean negative control confirming zero overhead from PR #989 when compaction does not fire.
+`D_ext` (`2 GiB` SST target) had essentially flat throughput (`+0.08%`) and max latency (`−1.87%`),
+ending with `sst_count = 6.0` in all 6 runs. Because uninstrumented Release runs do not record
+compaction counts and Leveled L0 compaction triggers at 4 files, final `sst_count` alone does not
+prove zero compactions occurred during the run, so this arm does not establish a compaction-free
+negative control.
+
+Note on `C_ext` P99.9: although max latency dropped `−94.72%` (`3,272.92 → 173.58 ms`), `C_ext`
+P99.9 rose slightly in all 3 rounds (`r1`: `74.35 → 76.92 ms`, `r2`: `74.98 → 78.37 ms`, `r3`:
+`72.95 → 73.72 ms`; paired mean `+3.02%`). This is not sufficient by itself to call a regression
+alongside the `+6.93%` TPS gain and max-latency drop, but should be monitored in follow-up runs.
 
 ## 3. Diagnostic Lock-Holder Attribution (`F_diag`, Phase 3, 6 Runs)
 
