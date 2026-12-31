@@ -8102,8 +8102,8 @@ impl KvEngine {
                         self.load_pitr_source_segment(&state, segment_id)?;
                     #[cfg(feature = "bench")]
                     let _sync_archive_t0 = std::time::Instant::now();
-                    let archive_outcome =
-                        self.archive_pitr_segment_from_paths(metadata, wal_path, seal_path)?;
+                    let archive_res =
+                        self.archive_pitr_segment_from_paths(metadata, wal_path, seal_path);
                     #[cfg(feature = "bench")]
                     self.inner
                         .rotation_flush_stall
@@ -8111,6 +8111,7 @@ impl KvEngine {
                             _sync_archive_t0,
                             _sync_archive_t0.elapsed(),
                         );
+                    let archive_outcome = archive_res?;
                     match archive_outcome {
                         crate::pitr::archiver::ArchiveTransactionOutcome::Committed { .. }
                         | crate::pitr::archiver::ArchiveTransactionOutcome::AlreadyCommitted {
@@ -10049,13 +10050,13 @@ impl KvEngine {
             .inner
             .rotation_flush_stall
             .start_phase(crate::rotation_flush_stall::StallPhaseId::PitrArchiveTotal);
-        let archive = self.archive_pitr_segment_from_paths_cancellable(
+        let archive_res = self.archive_pitr_segment_from_paths_cancellable(
             metadata,
             wal_path,
             seal_path,
             cancellation,
             None,
-        )?;
+        );
         #[cfg(feature = "bench")]
         {
             drop(_archive_guard);
@@ -10067,6 +10068,7 @@ impl KvEngine {
                 .rotation_flush_stall
                 .record_sync_archive_under_barrier(_archive_t0, _archive_elapsed);
         }
+        let archive = archive_res?;
         match archive {
             crate::pitr::archiver::ArchiveTransactionOutcome::Committed { .. }
             | crate::pitr::archiver::ArchiveTransactionOutcome::AlreadyCommitted { .. } => {}
@@ -10255,6 +10257,13 @@ impl KvEngine {
                 .active_segment_id
                 .ok_or_else(|| anyhow!("PITR state has no active segment"))?;
             let successor_segment_id = state.next_segment_id;
+            #[cfg(feature = "bench")]
+            let barrier_wait_ns = self
+                .inner
+                .rotation_flush_stall
+                .current_pitr_barrier_wait_ns();
+            #[cfg(not(feature = "bench"))]
+            let barrier_wait_ns = 0_u64;
             if state.wal_lane_count >= 2 {
                 let mut admitted_reopened = false;
                 let Some(prepared) = self.seal_rotate_v8_multi_lane_locked(
@@ -10263,7 +10272,7 @@ impl KvEngine {
                     true,
                     resume_admission_on_success,
                     &mut admitted_reopened,
-                    0,
+                    barrier_wait_ns,
                 )?
                 else {
                     anyhow::bail!("multi-lane PITR recovery point rotation did not run");
@@ -10284,13 +10293,13 @@ impl KvEngine {
                         .inner
                         .rotation_flush_stall
                         .start_phase(crate::rotation_flush_stall::StallPhaseId::PitrArchiveTotal);
-                    let archive = self.archive_pitr_segment_from_paths_cancellable(
+                    let archive_res = self.archive_pitr_segment_from_paths_cancellable(
                         item.metadata,
                         &item.wal_path,
                         &item.seal_path,
                         cancellation,
                         item.verified_live_v8,
-                    )?;
+                    );
                     #[cfg(feature = "bench")]
                     {
                         drop(_archive_guard);
@@ -10302,6 +10311,7 @@ impl KvEngine {
                             .rotation_flush_stall
                             .record_sync_archive_under_barrier(_archive_t0, _archive_elapsed);
                     }
+                    let archive = archive_res?;
                     match archive {
                         crate::pitr::archiver::ArchiveTransactionOutcome::Committed { .. }
                         | crate::pitr::archiver::ArchiveTransactionOutcome::AlreadyCommitted {
@@ -10385,8 +10395,11 @@ impl KvEngine {
                 );
             }
             if self.inner.state.load().memtable.uses_v8_wal() {
-                let prepared =
-                    self.seal_rotate_v8_active_wal(active_segment_id, successor_segment_id, 0)?;
+                let prepared = self.seal_rotate_v8_active_wal(
+                    active_segment_id,
+                    successor_segment_id,
+                    barrier_wait_ns,
+                )?;
                 state = self.pitr_manifest_state.lock().clone();
                 return self.archive_recovery_point_boundary(
                     &state,
@@ -10602,17 +10615,18 @@ impl KvEngine {
             check_pitr_cancellation(cancellation)?;
             #[cfg(feature = "bench")]
             let _archive_t0 = std::time::Instant::now();
-            let archive = self.archive_pitr_segment_from_paths_cancellable(
+            let archive_res = self.archive_pitr_segment_from_paths_cancellable(
                 metadata,
                 &wal_path,
                 &seal_path,
                 cancellation,
                 None,
-            )?;
+            );
             #[cfg(feature = "bench")]
             self.inner
                 .rotation_flush_stall
                 .record_sync_archive_under_barrier(_archive_t0, _archive_t0.elapsed());
+            let archive = archive_res?;
             match archive {
                 crate::pitr::archiver::ArchiveTransactionOutcome::Committed { .. }
                 | crate::pitr::archiver::ArchiveTransactionOutcome::AlreadyCommitted { .. } => {}

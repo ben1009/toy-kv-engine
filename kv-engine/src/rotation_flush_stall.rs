@@ -187,6 +187,9 @@ impl LockHolderId {
 }
 
 /// Aggregated wait, hold, and synchronous-archive metrics for one `(lock, holder)` pair.
+///
+/// `sync_archive_count` and `sync_archive_max_ns` use per-segment granularity
+/// (each call to `record_sync_archive_under_barrier` counts as one segment).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LockHolderStatSnapshot {
     pub lock: &'static str,
@@ -251,10 +254,10 @@ impl LockHolderAccum {
     }
 
     #[inline]
-    fn add_sync_archive(&mut self, ns: u64, segments: u64) {
+    fn add_sync_archive(&mut self, total_ns: u64, max_ns: u64, segments: u64) {
         self.sync_archive_count = self.sync_archive_count.saturating_add(segments);
-        self.sync_archive_total_ns = self.sync_archive_total_ns.saturating_add(ns);
-        self.sync_archive_max_ns = self.sync_archive_max_ns.max(ns);
+        self.sync_archive_total_ns = self.sync_archive_total_ns.saturating_add(total_ns);
+        self.sync_archive_max_ns = self.sync_archive_max_ns.max(max_ns);
     }
 
     #[inline]
@@ -274,7 +277,38 @@ struct ActiveLockHold {
     blocking_holder: Option<LockHolderId>,
     other_lock_holder: Option<LockHolderId>,
     sync_archive_ns: u64,
+    sync_archive_max_ns: u64,
     sync_archive_segments: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingLockWait {
+    token: u64,
+    lock: TrackedLockId,
+    holder: LockHolderId,
+    wait_started: Instant,
+}
+
+struct PendingWaitGuard<'a> {
+    profile: &'a RotationFlushStallProfile,
+    token: u64,
+    armed: bool,
+}
+
+impl Drop for PendingWaitGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if self.armed {
+            let mut state = self.profile.state.lock();
+            if let Some(idx) = state
+                .pending_waits
+                .iter()
+                .position(|p| p.token == self.token)
+            {
+                state.pending_waits.swap_remove(idx);
+            }
+        }
+    }
 }
 
 /// RAII guard attributing a lock acquisition's hold duration on drop.
@@ -463,6 +497,7 @@ struct StallProfileState {
     rotation_events: Vec<RotationEventSnapshot>,
     lock_stats: [[LockHolderAccum; NUM_LOCK_HOLDERS]; 2],
     active_locks: Vec<ActiveLockHold>,
+    pending_waits: Vec<PendingLockWait>,
     current_holder: [Option<(u64, LockHolderId)>; 2],
     lock_events: Vec<LockEventSnapshot>,
 }
@@ -479,6 +514,7 @@ impl Default for StallProfileState {
             rotation_events: Vec::new(),
             lock_stats: [[LockHolderAccum::default(); NUM_LOCK_HOLDERS]; 2],
             active_locks: Vec::new(),
+            pending_waits: Vec::new(),
             current_holder: [None; 2],
             lock_events: Vec::new(),
         }
@@ -760,6 +796,29 @@ impl RotationFlushStallProfile {
         self.lock_tracked_inner(mutex, lock_id, holder, rotation_id, Some(on_contended))
     }
 
+    /// Returns the measured wait time (in nanoseconds) of the current holder of
+    /// `pitr_barrier_lock`, or `0` if none is active.
+    #[inline]
+    pub fn current_pitr_barrier_wait_ns(&self) -> u64 {
+        let state = self.state.lock();
+        let Some((token, _)) = state.current_holder[TrackedLockId::PitrBarrier as usize] else {
+            return 0;
+        };
+        state
+            .active_locks
+            .iter()
+            .find(|h| h.token == token)
+            .map_or(0, |active| {
+                u64::try_from(
+                    active
+                        .acquired
+                        .saturating_duration_since(active.wait_started)
+                        .as_nanos(),
+                )
+                .unwrap_or(u64::MAX)
+            })
+    }
+
     #[inline]
     fn lock_tracked_inner<'a, T>(
         &'a self,
@@ -787,6 +846,7 @@ impl RotationFlushStallProfile {
                 blocking_holder: None,
                 other_lock_holder,
                 sync_archive_ns: 0,
+                sync_archive_max_ns: 0,
                 sync_archive_segments: 0,
             });
             return (
@@ -800,12 +860,24 @@ impl RotationFlushStallProfile {
         }
 
         let wait_started = Instant::now();
-        let (blocking_holder, other_lock_holder) = {
-            let state = self.state.lock();
-            (
-                state.current_holder[lock_id as usize].map(|(_, h)| h),
-                state.current_holder[lock_id.other() as usize].map(|(_, h)| h),
-            )
+        let (wait_token, blocking_holder, other_lock_holder) = {
+            let mut state = self.state.lock();
+            let wait_token = state.next_token;
+            state.next_token = state.next_token.wrapping_add(1);
+            let blocking_holder = state.current_holder[lock_id as usize].map(|(_, h)| h);
+            let other_lock_holder = state.current_holder[lock_id.other() as usize].map(|(_, h)| h);
+            state.pending_waits.push(PendingLockWait {
+                token: wait_token,
+                lock: lock_id,
+                holder,
+                wait_started,
+            });
+            (wait_token, blocking_holder, other_lock_holder)
+        };
+        let mut pending_guard = PendingWaitGuard {
+            profile: self,
+            token: wait_token,
+            armed: true,
         };
         #[cfg(test)]
         if let Some(hook) = on_contended {
@@ -816,6 +888,14 @@ impl RotationFlushStallProfile {
         let wait_ns = u64::try_from(acquired.saturating_duration_since(wait_started).as_nanos())
             .unwrap_or(u64::MAX);
         let mut state = self.state.lock();
+        if let Some(idx) = state
+            .pending_waits
+            .iter()
+            .position(|p| p.token == wait_token)
+        {
+            state.pending_waits.swap_remove(idx);
+        }
+        pending_guard.armed = false;
         let token = state.next_token;
         state.next_token = state.next_token.wrapping_add(1);
         state.current_holder[lock_id as usize] = Some((token, holder));
@@ -829,6 +909,7 @@ impl RotationFlushStallProfile {
             blocking_holder,
             other_lock_holder,
             sync_archive_ns: 0,
+            sync_archive_max_ns: 0,
             sync_archive_segments: 0,
         });
         (
@@ -897,6 +978,7 @@ impl RotationFlushStallProfile {
         if active.sync_archive_segments > 0 {
             acc.add_sync_archive(
                 active.sync_archive_ns,
+                active.sync_archive_max_ns,
                 u64::from(active.sync_archive_segments),
             );
         }
@@ -948,16 +1030,18 @@ impl RotationFlushStallProfile {
             && let Some(active) = state.active_locks.iter_mut().find(|h| h.token == token)
         {
             active.sync_archive_ns = active.sync_archive_ns.saturating_add(ns);
+            active.sync_archive_max_ns = active.sync_archive_max_ns.max(ns);
             active.sync_archive_segments = active.sync_archive_segments.saturating_add(1);
         } else {
             state.lock_stats[TrackedLockId::PitrBarrier as usize][LockHolderId::Other as usize]
-                .add_sync_archive(ns, 1);
+                .add_sync_archive(ns, ns, 1);
         }
     }
 
     /// Reset accumulated stats and open a fresh measurement window starting at `window_start`.
-    /// Preserves `active_spans` (including any in-progress admission stop) and
-    /// `active_locks` so spans straddling warmup -> measure are clipped instead of dropped.
+    /// Preserves `active_spans` (including any in-progress admission stop),
+    /// `active_locks`, and `pending_waits` so spans straddling warmup -> measure are clipped
+    /// instead of dropped.
     pub fn reset_at(&self, window_start: Instant) {
         let mut state = self.state.lock();
         state.stats = [StallPhaseSnapshot::default(); NUM_STALL_PHASES];
@@ -966,6 +1050,7 @@ impl RotationFlushStallProfile {
         state.lock_events.clear();
         for active in &mut state.active_locks {
             active.sync_archive_ns = 0;
+            active.sync_archive_max_ns = 0;
             active.sync_archive_segments = 0;
         }
         state.window_start = Some(window_start);
@@ -1031,8 +1116,19 @@ impl RotationFlushStallProfile {
             if active.sync_archive_segments > 0 {
                 acc.add_sync_archive(
                     active.sync_archive_ns,
+                    active.sync_archive_max_ns,
                     u64::from(active.sync_archive_segments),
                 );
+            }
+        }
+        for pending in &state.pending_waits {
+            if let Some(w) = clip_interval(
+                pending.wait_started,
+                effective_end,
+                state.window_start,
+                state.window_end,
+            ) {
+                lock_stats[pending.lock as usize][pending.holder as usize].add_wait(w);
             }
         }
         let mut lock_holder_stats = Vec::new();
@@ -1502,5 +1598,92 @@ mod tests {
             .find(|e| e.holder == "flush_phase1_select")
             .expect("missing profile_b event");
         assert_eq!(ev_b.rotation_id, None);
+    }
+
+    #[test]
+    fn pending_lock_wait_is_visible_in_snapshot_before_release() {
+        let profile = std::sync::Arc::new(RotationFlushStallProfile::default());
+        let pitr_barrier = std::sync::Arc::new(Mutex::new(()));
+        profile.reset();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (contended_tx, contended_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let p_holder = std::sync::Arc::clone(&profile);
+        let b_holder = std::sync::Arc::clone(&pitr_barrier);
+        let holder = std::thread::spawn(move || {
+            let (_trace, _guard) = p_holder.lock_tracked(
+                &b_holder,
+                TrackedLockId::PitrBarrier,
+                LockHolderId::ReconcileSourceSpoolWait,
+                None,
+            );
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+
+        entered_rx.recv().unwrap();
+        let p_waiter = std::sync::Arc::clone(&profile);
+        let b_waiter = std::sync::Arc::clone(&pitr_barrier);
+        let waiter = std::thread::spawn(move || {
+            let (_trace, _guard) = p_waiter.lock_tracked_with_contended_hook(
+                &b_waiter,
+                TrackedLockId::PitrBarrier,
+                LockHolderId::RotateMultiLane,
+                Some(9),
+                &|| {
+                    contended_tx.send(()).unwrap();
+                },
+            );
+        });
+
+        contended_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        let mid_snap = profile.snapshot();
+        let pending = mid_snap
+            .lock_holder_stats
+            .iter()
+            .find(|s| s.lock == "pitr_barrier_lock" && s.holder == "rotate_multi_lane")
+            .expect("pending waiter should be visible before release");
+        assert_eq!(pending.wait_count, 1);
+        assert!(pending.wait_total_ns > 0);
+        assert_eq!(pending.hold_count, 0);
+
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        waiter.join().unwrap();
+    }
+
+    #[test]
+    fn sync_archive_max_uses_per_segment_granularity_across_multiple_archives() {
+        let profile = RotationFlushStallProfile::default();
+        let pitr_barrier = Mutex::new(());
+        profile.reset();
+
+        {
+            let (_trace, _guard) = profile.lock_tracked(
+                &pitr_barrier,
+                TrackedLockId::PitrBarrier,
+                LockHolderId::ReconcileSourceSpoolWait,
+                None,
+            );
+            let t0 = Instant::now();
+            profile.record_sync_archive_under_barrier(t0, Duration::from_millis(2));
+            profile.record_sync_archive_under_barrier(t0, Duration::from_millis(5));
+        }
+
+        let snap = profile.snapshot();
+        let stat = snap
+            .lock_holder_stats
+            .iter()
+            .find(|s| s.lock == "pitr_barrier_lock" && s.holder == "reconcile_source_spool_wait")
+            .expect("reconcile holder stat");
+        assert_eq!(stat.sync_archive_count, 2);
+        assert_eq!(
+            stat.sync_archive_max_ns,
+            snap.pitr_sync_archive_under_barrier.max_ns
+        );
+        assert!(stat.sync_archive_max_ns < stat.sync_archive_total_ns);
     }
 }
