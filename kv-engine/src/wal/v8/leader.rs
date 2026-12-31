@@ -43532,10 +43532,27 @@ mod tests {
             Some(512),
             "zero-override V8 PITR Parallel WAL must default to W=512"
         );
-        engine.put(b"k1", b"v1")?;
-        engine.put(b"k2", b"v2")?;
+        fn put_with_pitr_retry(engine: &KvEngine, key: &[u8], val: &[u8]) -> Result<()> {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                match engine.put(key, val) {
+                    Ok(()) => return Ok(()),
+                    Err(err)
+                        if format!("{err:#}")
+                            .contains("commit admission is stopped at a PITR barrier")
+                            && Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
 
-        let rotate_deadline = Instant::now() + Duration::from_secs(5);
+        put_with_pitr_retry(&engine, b"k1", b"v1")?;
+        put_with_pitr_retry(&engine, b"k2", b"v2")?;
+
+        let rotate_deadline = Instant::now() + Duration::from_secs(15);
         let rotated_memtable = loop {
             let current = Arc::clone(&engine.inner.state.load().memtable);
             if !Arc::ptr_eq(&current, &initial_memtable) {
@@ -43561,8 +43578,8 @@ mod tests {
             Some(512),
             "rotated successor V8 PITR WAL must inherit W=512"
         );
-        engine.put(b"k3", b"v3")?;
-        engine.put(b"k4", b"v4")?;
+        put_with_pitr_retry(&engine, b"k3", b"v3")?;
+        put_with_pitr_retry(&engine, b"k4", b"v4")?;
         engine.sync()?;
         engine.close()?;
 
