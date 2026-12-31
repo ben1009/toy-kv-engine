@@ -63,7 +63,70 @@ flowchart TD
 
 V9 **removes all independent `v8-inc-seal` and `v8-inc-aux` threads** (8 threads eliminated under 4-lane configurations) and removes active-phase WAL re-reads from the write path.
 
-## 2. V9 Segment Anchor & Wire Format (`WAL_FORMAT_VERSION_V9 = 9`)
+## 2. Write-Path Isolation, Scope Boundary & Hard Constraints
+
+The core Parallel WAL write pipeline has already been tuned to ~400k TPS. V9 Lightweight Seal is
+deliberately chosen over **in-memory frame handoff** (which would add cross-thread queues or
+extend write-buffer lifetimes on the hot path) so that the normal write path remains **100% reused**.
+
+**Scope boundary**: This refactoring is strictly confined to three layers — **Segment lifecycle**,
+**Archival**, and **Recovery protocols**. It does **not** alter the core Parallel WAL write pipeline.
+
+### Normal Write-Path Stage Reuse
+
+| Stage | Current V8 | Proposed V9 |
+| --- | --- | --- |
+| Admission | Existing implementation | **Unchanged** |
+| Ticket allocation | Existing implementation | **Unchanged** |
+| BLAKE3 | Existing implementation | **Unchanged** |
+| Page Packing | Existing implementation | **Unchanged** |
+| `io_uring` | Existing implementation | **Unchanged** |
+| Group Commit | Existing implementation | **Unchanged** |
+| `FRONTIER` | Existing implementation | **Reuse existing information** |
+| Retirement | Existing implementation | **Unchanged** |
+| MVCC Publish | Existing implementation | **Unchanged** |
+| Background Incremental Seal | Continuous scan | **Removed** |
+
+### Changes Confined to Rotation and Archive
+
+```mermaid
+flowchart TD
+    A["Normal WAL Write"] --> B{"Segment Full?"}
+    B -->|"No"| A
+    B -->|"Yes"| C["Read Final Frontier"]
+    C --> D["Compute Lightweight Anchor"]
+    D --> E["Persist Manifest"]
+    E --> F["Switch to New WAL"]
+    F --> A
+    E --> G["Async Archive"]
+    G --> H["Verify & Build Index"]
+```
+
+The lightweight anchor is computed **once per segment**, directly reusing the existing
+`prefix_digest`. No per-ticket work, no new queue, no new shared lock, and no extended write-buffer
+lifetime is introduced on the normal write path.
+
+### Non-Negotiable Hard Constraints
+
+- **Zero new hashing** on the normal write path.
+- **Zero new per-ticket memory allocations**.
+- **Zero new cross-thread data handoff** on the normal write path.
+- **Zero new synchronization locks** on the normal write path.
+- **No modifications** to the existing Group Commit and Durability protocol.
+- **Rotation never scans** the full WAL.
+- **Archive never holds** foreground global locks (`state_lock`, `pitr_barrier_lock`, etc.) during long-running I/O.
+
+### Three Critical Attention Areas
+
+1. **Physical integrity**: V9's logical anchor does **not** silently replace V8's freeze-time
+   physical `SHA-256` protection. If exact V8 physical-byte commitment at freeze time is required,
+   its additional cost must be evaluated separately rather than substituting a logical digest.
+2. **Archive backlog**: Background Archive processing throughput must keep pace with foreground
+   writes; otherwise archive lag will eventually trigger Spool backpressure.
+3. **Old/new format compatibility**: Retain full V8 reading and crash-recovery capability while
+   evolving V9 as an independent protocol.
+
+## 3. V9 Segment Anchor & Wire Format (`WAL_FORMAT_VERSION_V9 = 9`)
 
 ### Replacing Physical Predecessor Anchors with Logical Anchors
 
@@ -155,7 +218,7 @@ Register `WAL_FORMAT_VERSION_V9 = 9` in `kv-engine/src/wal/format.rs`. V9 reuses
 - **No downgrade**: once a lane enters V9 within an archive epoch, it does not downgrade to V8 in that epoch.
 - **Domain separation**: `WalV9Header::logical_header_seed()` hashes the full canonical 4 KiB header (including version `9`, flags, lane identity, predecessor kind, and `SegmentAnchorV9`), keeping V9 prefix chains disjoint from V8 chains.
 
-## 3. Multi-Lane Lightweight Rotation Protocol (4L2W Walkthrough)
+## 4. Multi-Lane Lightweight Rotation Protocol (4L2W Walkthrough)
 
 Using a `4L2W` configuration (4 logical lanes sharing 2 `io_uring` workers) as the canonical example, coordinated generation rotation executes in **9 steps**:
 
@@ -180,7 +243,7 @@ Using a `4L2W` configuration (4 logical lanes sharing 2 `io_uring` workers) as t
 
 **RFC 041 M3 composability**: independent per-lane rotation becomes simpler under V9 because swapping a lane slot no longer needs to stop, drain, join, and respawn a per-lane incremental seal thread pool.
 
-## 4. Streaming Background Archive & Physical-Integrity Timing Semantics
+## 5. Streaming Background Archive & Physical-Integrity Timing Semantics
 
 Because Background Archive already has to read every frozen WAL file to publish it into the repository, V9 consolidates verification, physical digesting, and index construction into **one streaming pass** (reading from the Linux page cache, which achieved `~99.7%` hit rate / `1.4–1.7 MiB/s` physical reads in PR #991):
 
@@ -230,13 +293,18 @@ Deferring physical `SHA-256` (`wal_digest`) computation from freeze/rotation tim
 | Silent mutation of payload bytes between freeze and archive | Caught immediately against pre-computed `wal_digest` | Caught during streaming Archive verification via frame CRCs + BLAKE3 `prefix_digest` == `LogicalSegmentAnchor.prefix_digest` (fails closed before catalog commit & blocks reclamation) |
 | Non-semantic mutation of unused/padding bytes between freeze and archive | Caught at archive time by pre-computed `wal_digest` | Caught only if covered by frame CRCs / canonical checks, or if a physical commitment is maintained during writes |
 
-**Explicit option for strict freeze-time physical byte commitment**: Deployments requiring detection of *any* exact physical byte change immediately after freeze (even before Archive runs) may opt into maintaining an incremental physical integrity commitment during the write path (for example, hashing encoded write buffers in memory before submission) and binding it into the frozen manifest record. This RFC does not force that cost onto the default V9 write path.
+**Explicit boundary for strict freeze-time physical byte commitment**: A logical digest **cannot**
+silently substitute for V8's freeze-time physical `SHA-256` commitment. Any deployment requiring
+immediate detection of exact physical-byte mutations before Archive runs must either remain on V8
+or explicitly evaluate the separate CPU/I/O cost of an out-of-scope physical commitment mechanism
+(which is **not** added to V9's default write path, preserving Hard Constraint #1: zero new hashing
+on the normal write path).
 
 ### Archive Throughput Sizing
 
 In PR #983, single-threaded full decode + BLAKE3 + SHA-256 ran at **~114 MiB/s**, whereas `4L2W` foreground throughput in PR #991 writes **`~472–513 MiB/s`** of WAL data. Therefore, the V9 streaming archiver must support bounded multi-threaded / per-lane parallel verification (reading sequentially from page cache while verifying frames/chunks across a bounded pool) so Archive keeps pace with foreground writes without saturating the local spool quota.
 
-## 5. PITR Index Design (v1 Full Index; Future Sparse Index)
+## 6. PITR Index Design (v1 Full Index; Future Sparse Index)
 
 Current V8 writes one 40-byte index entry per ticket. At **400,000 TPS**:
 
@@ -262,7 +330,7 @@ On restore, a sparse index binary-searches to the bounding entry and performs a 
 
 **v1 Rollout Decision**: V9 **v1 retains the full per-ticket index** (built during Archive streaming) so restore semantics remain unchanged during the initial V9 migration. Sparse Index will be evaluated and validated in a separate follow-up change.
 
-## 6. Crash Recovery, Lifecycle State Machine & Invariants
+## 7. Crash Recovery, Lifecycle State Machine & Invariants
 
 ### Segment Lifecycle State Machine
 
@@ -310,7 +378,7 @@ Extend `PitrManifestRecord` (`PITR_MANIFEST_FORMAT_VERSION = 12`, keeping v10 an
 5. **Spool-quota-bounded decoupling**: even when Archive is paused, rotation and foreground writes proceed normally as long as local unarchived WAL bytes remain within the configured spool quota; backpressure engages only at the spool limit.
 6. **Recovery-point barrier semantics**: explicit `create_recovery_point` still waits for all required frozen segments to complete archival before publishing the recovery point.
 
-## 7. Performance Targets
+## 8. Performance Targets
 
 | Metric (`z3-highmem-16-highlssd`, `4L2W`, `C=1024`, `1 KiB`) | Current V8 (`inc_on`) | V9 Design Target |
 | --- | ---: | ---: |
@@ -322,17 +390,18 @@ Extend `PitrManifestRecord` (`PITR_MANIFEST_FORMAT_VERSION = 12`, keeping v10 an
 
 Throughput and pause figures above are **acceptance targets**, not deterministic guarantees. Background Archive still bears the necessary streaming CRC, BLAKE3, `SHA-256`, and indexing CPU cost; actual end-to-end gains must be verified by same-host Z3 A/B measurements in PR 7.
 
-## 8. Alternatives & Legacy Fallback
+## 9. Alternatives & Legacy Fallback
 
 | Option | Active Seal Threads | Active Seal NVMe Read | Rotation Pause | Wire / Manifest Change | Role |
 | --- | ---: | ---: | ---: | --- | --- |
-| **V9 Lightweight Seal (This RFC)** | **0** | **0** | **O(1) target `≤10 ms`** | V9 header + Manifest v12 | **Primary path** |
+| **V9 Lightweight Seal (This RFC)** | **0** | **0** | **O(1) target `≤10 ms`** | V9 header + Manifest v12 | **Primary path** (preserves all 7 hard constraints) |
+| In-memory frame handoff | Reduced/present | Reduced | Still finalizes `.seal` | Internal queues/buffers | Rejected — violates Hard Constraints #2/#3 (adds per-ticket cross-thread handoff and extends write-buffer lifetimes on the 400k TPS hot path) |
 | V8 foreground metadata reuse + in-memory `SHA-256` | Still present | Reduced | Still finalizes `.seal` | Internal only | Fallback for legacy V8 epochs |
 | V8 scanner micro-opts (readahead / buffer retention / `crc32fast`) | Still 8 | Mitigated | Still `~15–17 ms` | Internal only | Secondary fallback (`release_reader()` buffer benefit unmeasured) |
 
 Existing V5/V6/V7 and V8 (`flags <= 0x0003`) epochs remain readable and recoverable until migrated or retired.
 
-## 9. Phased Implementation Roadmap (8 PRs)
+## 10. Phased Implementation Roadmap (8 PRs)
 
 | PR | Scope | Goal |
 | --- | --- | --- |
