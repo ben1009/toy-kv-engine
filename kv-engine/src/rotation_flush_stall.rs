@@ -35,10 +35,18 @@ impl StallPhaseSnapshot {
 pub struct RotationEventSnapshot {
     pub segment_id: u64,
     pub successor_segment_id: u64,
+    pub lane_count: u8,
     pub started_offset_ns: u64,
     pub admission_stopped_ns: u64,
     pub seal_wait_state_lock_ns: u64,
     pub seal_prepare_ns: u64,
+    pub seal_read_and_hash_ns: u64,
+    pub seal_stage_sidecar_ns: u64,
+    pub seal_truncate_sync_wal_ns: u64,
+    pub seal_publish_sidecar_ns: u64,
+    pub seal_persist_manifest_ns: u64,
+    pub seal_create_successor_wal_ns: u64,
+    pub seal_start_successor_workers_ns: u64,
     pub install_successor_ns: u64,
     pub seal_total_ns: u64,
     pub archive_ns: u64,
@@ -117,11 +125,18 @@ pub enum StallPhaseId {
     FlushSyncSst = 28,
     FlushBuildTrailer = 29,
     FlushBackfillCache = 30,
+    V8SealReadAndHash = 31,
+    V8SealStageSidecar = 32,
+    V8SealTruncateSyncWal = 33,
+    V8SealPublishSidecar = 34,
+    V8SealCreateSuccessorWal = 35,
+    V8SealStartSuccessorWorkers = 36,
+    V8SealPersistNewMemtable = 37,
 }
 
-const NUM_STALL_PHASES: usize = 31;
+const NUM_STALL_PHASES: usize = 38;
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct StallProfileState {
     window_start: Option<Instant>,
     window_end: Option<Instant>,
@@ -130,6 +145,20 @@ struct StallProfileState {
     admission_stopped_token: Option<u64>,
     stats: [StallPhaseSnapshot; NUM_STALL_PHASES],
     rotation_events: Vec<RotationEventSnapshot>,
+}
+
+impl Default for StallProfileState {
+    fn default() -> Self {
+        Self {
+            window_start: None,
+            window_end: None,
+            next_token: 0,
+            active_spans: Vec::new(),
+            admission_stopped_token: None,
+            stats: [StallPhaseSnapshot::default(); NUM_STALL_PHASES],
+            rotation_events: Vec::new(),
+        }
+    }
 }
 
 /// Point-in-time snapshot of all rotation/flush/PITR stall phases.
@@ -145,10 +174,17 @@ pub struct RotationFlushStallSnapshot {
     pub v8_seal_wait_state_lock: StallPhaseSnapshot,
     pub v8_seal_wait_active_memtable_lock: StallPhaseSnapshot,
     pub v8_seal_prepare: StallPhaseSnapshot,
+    pub v8_seal_read_and_hash: StallPhaseSnapshot,
+    pub v8_seal_stage_sidecar: StallPhaseSnapshot,
     pub v8_seal_persist_started: StallPhaseSnapshot,
     pub v8_seal_install_sidecar: StallPhaseSnapshot,
+    pub v8_seal_truncate_sync_wal: StallPhaseSnapshot,
+    pub v8_seal_publish_sidecar: StallPhaseSnapshot,
     pub v8_seal_persist_sealed: StallPhaseSnapshot,
     pub v8_seal_install_successor: StallPhaseSnapshot,
+    pub v8_seal_create_successor_wal: StallPhaseSnapshot,
+    pub v8_seal_start_successor_workers: StallPhaseSnapshot,
+    pub v8_seal_persist_new_memtable: StallPhaseSnapshot,
     pub v8_seal_total: StallPhaseSnapshot,
     pub pitr_archive_total: StallPhaseSnapshot,
     pub flush_wait_state_lock: StallPhaseSnapshot,
@@ -297,12 +333,10 @@ impl RotationFlushStallProfile {
             return;
         };
         let ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
-        if let Some(ev) = state
-            .rotation_events
-            .iter_mut()
-            .rev()
-            .find(|e| e.segment_id == segment_id)
-        {
+        if let Some(ev) = state.rotation_events.iter_mut().rev().find(|e| {
+            let lanes = u64::from(e.lane_count.max(1));
+            segment_id >= e.segment_id && segment_id < e.segment_id.saturating_add(lanes)
+        }) {
             ev.archive_ns = ev.archive_ns.saturating_add(ns);
         }
     }
@@ -317,12 +351,10 @@ impl RotationFlushStallProfile {
         backpressure_wait_ns: u64,
     ) {
         let mut state = self.state.lock();
-        if let Some(ev) = state
-            .rotation_events
-            .iter_mut()
-            .rev()
-            .find(|e| e.segment_id == segment_id)
-        {
+        if let Some(ev) = state.rotation_events.iter_mut().rev().find(|e| {
+            let lanes = u64::from(e.lane_count.max(1));
+            segment_id >= e.segment_id && segment_id < e.segment_id.saturating_add(lanes)
+        }) {
             ev.archive_async_enqueued = enqueued;
             ev.archive_queue_depth_at_enqueue = queue_depth;
             ev.archive_backpressure_wait_ns = backpressure_wait_ns;
@@ -390,10 +422,18 @@ impl RotationFlushStallProfile {
             v8_seal_wait_active_memtable_lock: stats
                 [StallPhaseId::V8SealWaitActiveMemtableLock as usize],
             v8_seal_prepare: stats[StallPhaseId::V8SealPrepare as usize],
+            v8_seal_read_and_hash: stats[StallPhaseId::V8SealReadAndHash as usize],
+            v8_seal_stage_sidecar: stats[StallPhaseId::V8SealStageSidecar as usize],
             v8_seal_persist_started: stats[StallPhaseId::V8SealPersistStarted as usize],
             v8_seal_install_sidecar: stats[StallPhaseId::V8SealInstallSidecar as usize],
+            v8_seal_truncate_sync_wal: stats[StallPhaseId::V8SealTruncateSyncWal as usize],
+            v8_seal_publish_sidecar: stats[StallPhaseId::V8SealPublishSidecar as usize],
             v8_seal_persist_sealed: stats[StallPhaseId::V8SealPersistSealed as usize],
             v8_seal_install_successor: stats[StallPhaseId::V8SealInstallSuccessor as usize],
+            v8_seal_create_successor_wal: stats[StallPhaseId::V8SealCreateSuccessorWal as usize],
+            v8_seal_start_successor_workers: stats
+                [StallPhaseId::V8SealStartSuccessorWorkers as usize],
+            v8_seal_persist_new_memtable: stats[StallPhaseId::V8SealPersistNewMemtable as usize],
             v8_seal_total: stats[StallPhaseId::V8SealTotal as usize],
             pitr_archive_total: stats[StallPhaseId::PitrArchiveTotal as usize],
             flush_wait_state_lock: stats[StallPhaseId::FlushWaitStateLock as usize],
@@ -483,5 +523,98 @@ mod tests {
         assert_eq!(snap.v8_seal_prepare.total_ns, 0);
         assert_eq!(snap.flush_total.count, 0);
         assert_eq!(snap.flush_total.total_ns, 0);
+    }
+
+    #[test]
+    fn multi_lane_rotation_archive_accumulates_across_generation_lanes() {
+        let profile = RotationFlushStallProfile::default();
+        profile.reset();
+        let started = Instant::now();
+
+        profile.record_rotation_event(
+            RotationEventSnapshot {
+                segment_id: 0,
+                successor_segment_id: 4,
+                lane_count: 4,
+                ..RotationEventSnapshot::default()
+            },
+            started,
+        );
+        profile.record_rotation_event(
+            RotationEventSnapshot {
+                segment_id: 4,
+                successor_segment_id: 8,
+                lane_count: 4,
+                ..RotationEventSnapshot::default()
+            },
+            started,
+        );
+        profile.record_rotation_event(
+            RotationEventSnapshot {
+                segment_id: 10,
+                successor_segment_id: 11,
+                lane_count: 1,
+                ..RotationEventSnapshot::default()
+            },
+            started,
+        );
+
+        let t0 = Instant::now();
+        std::thread::sleep(Duration::from_millis(1));
+        for seg_id in 4..8 {
+            profile.record_rotation_archive(seg_id, t0);
+        }
+        profile.annotate_last_rotation_archive_enqueue(4, true, 4, 123);
+        profile.record_rotation_archive(10, t0);
+        profile.record_rotation_archive(11, t0);
+
+        let snap = profile.snapshot();
+        assert_eq!(snap.rotation_events.len(), 3);
+        assert_eq!(snap.rotation_events[0].archive_ns, 0);
+        assert!(!snap.rotation_events[0].archive_async_enqueued);
+        assert!(snap.rotation_events[1].archive_ns > 0);
+        assert!(snap.rotation_events[1].archive_async_enqueued);
+        assert_eq!(snap.rotation_events[1].archive_queue_depth_at_enqueue, 4);
+        assert_eq!(snap.rotation_events[1].archive_backpressure_wait_ns, 123);
+        assert!(snap.rotation_events[2].archive_ns > 0);
+        assert!(!snap.rotation_events[2].archive_async_enqueued);
+    }
+
+    #[test]
+    fn new_v8_seal_subphases_record_and_clip_to_window() {
+        let profile = RotationFlushStallProfile::default();
+        let phases = [
+            StallPhaseId::V8SealReadAndHash,
+            StallPhaseId::V8SealStageSidecar,
+            StallPhaseId::V8SealTruncateSyncWal,
+            StallPhaseId::V8SealPublishSidecar,
+            StallPhaseId::V8SealCreateSuccessorWal,
+            StallPhaseId::V8SealStartSuccessorWorkers,
+            StallPhaseId::V8SealPersistNewMemtable,
+        ];
+        let guards: Vec<_> = phases.iter().map(|&p| profile.start_phase(p)).collect();
+        std::thread::sleep(Duration::from_millis(10));
+        profile.reset();
+        std::thread::sleep(Duration::from_millis(15));
+        profile.freeze_window();
+        drop(guards);
+
+        let snap = profile.snapshot();
+        for (name, stat) in [
+            ("read_and_hash", snap.v8_seal_read_and_hash),
+            ("stage_sidecar", snap.v8_seal_stage_sidecar),
+            ("truncate_sync_wal", snap.v8_seal_truncate_sync_wal),
+            ("publish_sidecar", snap.v8_seal_publish_sidecar),
+            ("create_successor_wal", snap.v8_seal_create_successor_wal),
+            (
+                "start_successor_workers",
+                snap.v8_seal_start_successor_workers,
+            ),
+            ("persist_new_memtable", snap.v8_seal_persist_new_memtable),
+        ] {
+            assert_eq!(stat.count, 1, "{name} should be counted once");
+            assert!(stat.total_ns > 0, "{name} total_ns should be > 0");
+            assert!(stat.max_ns > 0, "{name} max_ns should be > 0");
+        }
     }
 }
