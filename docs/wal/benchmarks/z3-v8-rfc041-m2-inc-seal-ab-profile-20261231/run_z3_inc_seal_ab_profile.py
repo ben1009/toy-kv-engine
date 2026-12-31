@@ -9,7 +9,7 @@ Toggles incremental sealing purely via TOYKV_PITR_V8_INCREMENTAL_SEAL=1 (inc_on)
 
 Plan (22 runs total, 4L2W, W/lane=256, P=4, tokio=10, C=1024, 1 KiB, H4 off):
 - Phase 1 (8 Release runs, 0s+2s):   E (#973 parity: 1g/2g/m8/20g/none, ssd0, sample=10), 4 pairs
-- Phase 2 (6 Release runs, 3s+20s):  E_20s (zero-rotation: 4g/2g/m8/20g/none, ssd1, sample=16), 3 pairs
+- Phase 2 (6 Release runs, 3s+20s):  E_20s (1g/2g/m8/20g/none, ssd1, sample=16; includes rotations), 3 pairs
 - Phase 3 (6 Release runs, 3s+45s):  D_ext (full pipeline: 1g/2g/m8/20g/lev, ssd1, sample=16), 3 pairs
 - Phase 4 (2 profile runs, 3s+20s):  p4_prof_E_20s_inc_on, p4_prof_D_20s_inc_on (perf -F 999 -g --call-graph fp)
 """
@@ -686,7 +686,7 @@ def build_plan() -> list[dict]:
                     spec=spec,
                 )
             )
-    # Phase 2: 6 Release runs (E_20s, zero-rotation steady hot path, 3s+20s)
+    # Phase 2: 6 Release runs (E_20s, 1 GiB/lane segments, includes rotations, 3s+20s)
     for rnd, order in PHASE23_ORDERS:
         for mode in order:
             spec = ARMS["E_20s"]
@@ -898,12 +898,25 @@ def collect_perf_reports(perf_data: Path, out_dir: Path, tag: str) -> dict:
             capture=True,
             check=False,
         )
-        txt = proc.stdout if proc.stdout else proc.stderr
+        if proc.returncode != 0:
+            err_txt = (proc.stderr or proc.stdout or "").strip()
+            if err_txt:
+                (out_dir / f"{filename}.err").write_text(err_txt + "\n")
+            raise RuntimeError(
+                f"perf report failed for {tag}/{grp} (rc={proc.returncode}): {err_txt[:500]}"
+            )
+        txt = proc.stdout or ""
+        parsed = parse_perf_report(txt)
+        if parsed["samples_reported"] <= 0 or parsed["pct_sum"] <= 0.0 or not parsed["top_symbols"]:
+            raise RuntimeError(
+                f"perf report produced empty/invalid summary for {tag}/{grp}: "
+                f"samples={parsed['samples_reported']} pct_sum={parsed['pct_sum']} "
+                f"top_symbols={len(parsed['top_symbols'])}"
+            )
         # Keep top 220 lines for clean git archival (full perf.data retained in local tgz)
         trimmed = "\n".join(txt.splitlines()[:220]) + "\n"
         (RESULTS_DIR / filename).write_text(trimmed)
         (out_dir / filename).write_text(txt)
-        parsed = parse_perf_report(txt)
         summary["groups"][grp] = parsed
 
     proc_all = run_cmd(
@@ -919,9 +932,15 @@ def collect_perf_reports(perf_data: Path, out_dir: Path, tag: str) -> dict:
         capture=True,
         check=False,
     )
-    all_txt = proc_all.stdout if proc_all.stdout else proc_all.stderr
-    (out_dir / f"perf_report_{tag}_all.txt").write_text("\n".join(all_txt.splitlines()[:300]) + "\n")
-    summary["all_samples"] = parse_perf_report(all_txt)["samples_reported"]
+    if proc_all.returncode == 0 and proc_all.stdout:
+        all_txt = proc_all.stdout
+        (out_dir / f"perf_report_{tag}_all.txt").write_text(
+            "\n".join(all_txt.splitlines()[:300]) + "\n"
+        )
+        summary["all_samples"] = parse_perf_report(all_txt)["samples_reported"]
+    else:
+        summary["all_samples"] = None
+        summary["all_report_error"] = f"rc={proc_all.returncode}"
     return summary
 
 

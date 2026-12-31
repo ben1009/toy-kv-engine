@@ -15,19 +15,21 @@ rotation-latency impact of V8 background incremental sealing (`TOYKV_PITR_V8_INC
 
 ## Headline Findings
 
-1. **Incremental sealing explains the entire `~399k → ~350k TPS` gap on `#973` parity (`E`, 0 rotations)**:
-   Turning `TOYKV_PITR_V8_INCREMENTAL_SEAL=0` increases TPS from **`351,081.0 → 392,015.2`**
-   (**+11.67%**, 4/4 wins, peaking at `399,560.3 TPS`), cuts process CPU/op by **−21.88%**
-   (`34.34 → 26.83 µs/op`), cuts P99 by **−7.37%** (`5.10 → 4.72 ms`), and drops NVMe read traffic
-   from **`922.31 MiB/s` (`2,754.8 B/op`) to `0.00 MiB/s` (`0.0 B/op`)**.
+1. **Incremental sealing explains ~85.2% of the `399,113 → 351,081.0 TPS` gap vs the `#973` `4L2W` baseline (`E`, 0 rotations)**:
+   Turning `TOYKV_PITR_V8_INCREMENTAL_SEAL=0` increases `E` TPS from **`351,081.0 → 392,015.2`**
+   (**+11.67%**, 4/4 wins, peaking at `399,560.3 TPS`), recovering **`+40,934.2`** of the
+   `48,032.0 TPS` difference relative to the `#973` `4L2W` baseline (`~85.2%`). It also cuts process
+   CPU/op by **−21.88%** (`34.34 → 26.83 µs/op`), cuts P99 by **−7.37%** (`5.10 → 4.72 ms`), and
+   drops NVMe read traffic from **`922.31 MiB/s` (`2,754.8 B/op`) to `0.00 MiB/s` (`0.0 B/op`)**.
 2. **Disabling incremental sealing is NOT viable for multi-rotation workloads**:
    In `E_20s` (`1 GiB`/lane, `none`, `20 s`) and `D_ext` (`1 GiB`/lane, `leveled`, `45 s`),
    `inc_off` hits synchronous rotation ReadAndHash stalls of **30.9–33.5 s**, collapsing TPS by
    **−87.69%** (`296,074 → 36,434 TPS`) in `E_20s` and **−77.73%** (`272,179 → 60,617 TPS`) in
    `D_ext`. Therefore, we must **optimize** `v8-inc-seal` and `v8-inc-aux` rather than disable them.
-3. **Separate `perf` CPU profile (`211K` samples, `0` lost samples) pinpoints the exact 14% CPU budget**:
-   Across both `E_20s` and `D_20s`, `v8-inc-seal` + `v8-inc-aux` consume **`13.90–14.06%`** of total
-   process CPU (`6.16–6.30 µs/op` in Release):
+3. **Separate `perf` CPU profile (`211K` samples, `0` lost samples) pinpoints the incremental sealing CPU breakdown**:
+   In the Phase 4 `perf` profile runs (`E_20s` and `D_20s`), `v8-inc-seal` + `v8-inc-aux` account
+   for **`13.90–14.06%`** of **total process CPU**. Across the uninstrumented Release arms, the
+   same two thread groups consume `6.16–6.30 µs/op` (**`10.7–13.5%`** of 16-vCPU host capacity):
    - **`blake3`** (`_blake3_hash_many_avx512` + `_blake3_compress_in_place_avx512`): **3.73–3.81%**
      of process CPU (`30.1–30.3%` of `inc_seal`, `13.8–15.2%` of `inc_aux`) — recomputing
      `entry_digest_one_shot` that foreground writers already computed.
@@ -36,12 +38,16 @@ rotation-latency impact of V8 background incremental sealing (`TOYKV_PITR_V8_INC
    - **`frame_decode_crc32`** (`decode_frame_structural_ref` + `update_fast_16` +
      `pclmulqdq::calculate`): **2.20–2.24%** of process CPU (`18.4–18.7%` of `inc_seal`,
      `5.7%` of `inc_aux`).
-   - **`kernel_init_pages` + NVMe read amplification**: `inc_seal` issues `471.9–606.0 MiB/s`
-     `rchar` reads that cause **`745.0–916.5 MiB/s`** of physical NVMe reads (**1.51–1.58×** read
-     amplification), while `release_reader()` drops/reallocates zeroed buffers on idle polls
-     (`kernel_init_pages` = **0.55–0.56%** of entire process CPU). By comparison, the background
-     archiver (`other` group) reads `465–470 MiB/s` `rchar` with only `1.4–1.7 MiB/s` physical
-     `read_bytes` (`~0.3%` miss rate) via the Linux page cache.
+   - **`kernel_init_pages` (page-cache readahead) + NVMe read amplification**: `inc_seal` issues
+     `471.9–606.0 MiB/s` `rchar` reads that cause **`745.0–916.5 MiB/s`** of physical NVMe reads
+     (**1.51–1.58×** read amplification). In `perf_report_{E,D}_20s_inc_seal.txt`, the measured
+     `kernel_init_pages` samples (**0.55–0.56%** of total process CPU; `0.53–0.54%` via
+     `filemap_alloc_folio_noprof` → `page_cache_ra_order`) are **Linux page-cache readahead folio
+     allocations** triggered by those reads. Separately, `release_reader()` also drops and
+     reallocates its user-space read buffer on idle polls, and any CPU benefit from retaining that
+     user-space buffer is **unmeasured** by these `kernel_init_pages` samples. By comparison, the
+     background archiver (`other` group) reads `465–470 MiB/s` `rchar` with only `1.4–1.7 MiB/s`
+     physical `read_bytes` (`~0.3%` miss rate) via the Linux page cache.
 
 ## 1. Environment, Builds, and Verification
 
@@ -179,19 +185,55 @@ Percentages are shares of **entire process CPU** (with share of the thread group
 - **Mid-window sampling normalization**: Per-thread CPU, `/proc/<pid>/task/<tid>/io`, and
   `/proc/diskstats` metrics divide mid-window rates by full-run `ops_per_sec` and are estimates
   (especially for `E`, which uses `0 s` warmup and `2 s` measure to match `#973`).
+- **Post-experiment runner hardening**: All archived raw and summary data files (`runs.csv`,
+  `thread_telemetry.csv`, `perf_summary.json`, `plan.json`, `summary.json`, `remote-exit.json`,
+  `fio_summary.json`, `builds.json`, `host-metadata.json`, `perf_report_*.txt`) are preserved
+  unmodified from the completed Z3 run. Follow-up fixes to `run_z3_inc_seal_ab_profile.py` and
+  `resume_inc_seal_remaining_14.py` — updating the Phase 2 `E_20s` docstring/comment to `1 GiB`
+  with rotations, failing closed on failed or zero-sample per-group `perf report` output,
+  validating 5-group thread telemetry completeness on resume, and restoring completed
+  `perf_summary` entries from `run-metadata.json` — were applied **after** the experiment
+  completed without re-running Z3.
 - **Cleanup**: All 5 Terraform-managed resources (VM, boot disk, `/32` SSH firewall, isolated VPC,
   and subnet) were destroyed and confirmed absent (`[]`) across all 6 `gcloud` resource checks.
 
-## 5. Prioritized Optimization Plan (Mapped to the 5 Focus Areas)
+## 5. Optimization Plan & Cost Envelope
+
+### Primary Direction — Lightweight Sealing & Logical Anchor / Archive Decoupling
+
+Prioritize evaluating an architectural refactor (tracked in follow-up RFC 042) that decouples
+rotation-time **logical sealing** from background **physical archival**:
+
+- **Rotation-time logical seal (O(1))**: Derive a domain-separated RFC 026 logical anchor from
+  the already-durable terminal `FRONTIER` and worker-maintained scalar bounds, removing active-phase
+  `v8-inc-seal`/`v8-inc-aux` threads, active WAL re-reads, and local `.seal` staging from the
+  write/rotation critical path.
+- **Background archival**: Compute physical `wal_digest` (`SHA-256`) and archive verification/index
+  metadata in a streaming pass over the sealed WAL from the Linux page cache (where the background
+  archiver already observed `~0.3%` miss rate / `1.4–1.7 MiB/s` physical reads in this run).
+
+### Fallback / Alternative — Incremental Scanner Optimizations
+
+Retain the targeted scanner optimizations below as fallbacks/alternatives for eager-sealing or
+legacy compatibility paths:
 
 | Priority | Focus Area | Evidence in This Run | Proposed Change |
 | --- | --- | --- | --- |
-| **P0** | Foreground digest / metadata reuse (`blake3` + `decode`) | **`3.73–3.81%`** proc CPU in `blake3` (`entry_digest_one_shot`) + **`2.20–2.24%`** in `decode_frame_structural_ref` + CRC32 | Forward verified per-ticket `(commit_ts, recorded_at, record_len, batch_digest)` metadata (or packed-frame digests) from the WAL worker's in-memory commit path to the incremental seal builder so active-segment sealing avoids re-decoding & re-BLAKE3ing durable frames (keeping strict on-disk verification for crash recovery / sealed archive objects). |
-| **P1** | WAL re-reads & `release_reader()` buffer churn | **`745–916.5 MiB/s`** physical NVMe reads (**1.51–1.58×** vs `rchar`) + **`0.55–0.56%`** proc CPU in `kernel_init_pages` | (a) Retain the small steady-state read buffer across idle polls instead of dropping/reallocating `vec![0_u8; desired_buf_len]` in `release_reader()`; (b) investigate why `inc_seal` generates `1.51–1.58×` physical NVMe read amplification while the background archiver hits `~99.7%` page cache (likely `O_DIRECT` / readahead mismatch or reading unaligned/unflushed prefixes). |
-| **P2** | `sha256` physical WAL digest | **`3.69–3.72%`** proc CPU (`sha2::sha256::x86::digest_blocks`) | Compute physical SHA-256 incrementally over the already-resident encoded write buffers in the WAL worker (or verify whether hardware `SHA-NI` is enabled — `sha2::sha256::x86::digest_blocks` is already used; feeding it from memory avoids re-reading from NVMe). |
-| **P3** | `crc32fast` SIMD path | `update_fast_16` (`0.59%`) exceeds `pclmulqdq::calculate` (`0.38%`) | Check why `crc32fast` spends more time in `baseline::update_fast_16` than `pclmulqdq::calculate` (likely short unaligned slices or feature dispatch). |
-| **P4** | Background polling / wakeup | `futex_poll_sched` is only `0.28–0.32%` proc CPU, `vol_cs` `~12–15k/s` on `inc_seal` and `~9–12k/s` on `inc_aux` | Secondary to P0–P2; batch wakeups when accumulating larger chunks (e.g., `256 KiB`–`1 MiB`) rather than every `1 ms` idle poll or tiny tail advance. |
+| **F0** | Foreground digest / metadata reuse (`blake3` + `decode`) | **`3.73–3.81%`** proc CPU in `blake3` (`entry_digest_one_shot`) + **`2.20–2.24%`** in `decode_frame_structural_ref` + CRC32 | Forward verified per-ticket `(commit_ts, recorded_at, record_len, batch_digest)` metadata (or packed-frame digests) from the WAL worker's in-memory commit path to the incremental seal builder so active-segment sealing avoids re-decoding & re-BLAKE3ing durable frames (keeping strict on-disk verification for crash recovery / sealed archive objects). |
+| **F1** | WAL re-reads & page-cache readahead (`kernel_init_pages`) | **`745–916.5 MiB/s`** physical NVMe reads (**1.51–1.58×** vs `rchar`) + **`0.55–0.56%`** proc CPU in `kernel_init_pages` (`0.53–0.54%` via `filemap_alloc_folio_noprof` → `page_cache_ra_order`) | (a) Investigate why `inc_seal` generates `1.51–1.58×` physical NVMe read amplification and page-cache readahead folio allocations while the background archiver hits `~99.7%` page cache; (b) separately consider retaining the user-space read buffer across idle polls in `release_reader()` (user-buffer allocation cost is **unmeasured** by these `kernel_init_pages` samples). |
+| **F2** | `sha256` physical WAL digest | **`3.69–3.72%`** proc CPU (`sha2::sha256::x86::digest_blocks`) | Compute physical SHA-256 incrementally over the already-resident encoded write buffers in the WAL worker (or verify whether hardware `SHA-NI` is enabled — `sha2::sha256::x86::digest_blocks` is already used; feeding it from memory avoids re-reading from NVMe). |
+| **F3** | `crc32fast` SIMD path | `update_fast_16` (`0.59%`) exceeds `pclmulqdq::calculate` (`0.38%`) | Check why `crc32fast` spends more time in `baseline::update_fast_16` than `pclmulqdq::calculate` (likely short unaligned slices or feature dispatch). |
+| **F4** | Background polling / wakeup | `futex_poll_sched` is only `0.28–0.32%` proc CPU, `vol_cs` `~12–15k/s` on `inc_seal` and `~9–12k/s` on `inc_aux` | Secondary to F0–F2; batch wakeups when accumulating larger chunks (e.g., `256 KiB`–`1 MiB`) rather than every `1 ms` idle poll or tiny tail advance. |
 
-With P0 + P1 + P2 addressed, most of the **~6.2 µs/op (`~14%` of 16-core CPU, `+41–49k TPS` on `E`)**
-and **`~745–922 MiB/s`** redundant NVMe read traffic can be recovered while keeping multi-rotation
-incremental sealing active.
+### Observed Cost Envelope (Not a Deterministic Forecast)
+
+- **`v8-inc-seal` + `v8-inc-aux` CPU**: `13.90–14.06%` of total process CPU in the Phase 4 `perf`
+  profile runs; `6.16–6.30 µs/op` (`10.7–13.5%` of 16-vCPU host capacity) across the Release arms.
+- **NVMe read traffic (`inc_on`)**: `745.0–916.5 MiB/s` attributed to `inc_seal` (`751.35–922.31
+  MiB/s` aggregate device reads across `D_ext`, `E_20s`, and `E`).
+- **Observed `inc_off` vs `inc_on` delta on rotation-free `E`**: `+40,934.2 TPS` (`+11.67%`, 4/4
+  wins), `−21.88%` process CPU/op.
+
+Actual CPU, I/O, and throughput changes depend on the chosen architecture (for example, where
+physical `SHA-256` and integrity verification execute) and must be verified with follow-up same-host
+A/B measurements.
