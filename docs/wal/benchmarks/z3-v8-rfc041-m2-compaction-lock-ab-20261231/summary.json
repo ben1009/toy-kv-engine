@@ -1,0 +1,15 @@
+{
+  "complete": true,
+  "export_complete": true,
+  "machine_type": "z3-highmem-16-highlssd",
+  "zone": "us-east1-b",
+  "fio_gate_passed": true,
+  "planned_runs": 24,
+  "completed_runs": 24,
+  "rotation_events_total": 206,
+  "lock_holder_stats_total": 66,
+  "lock_events_total": 1035,
+  "base_sha": "84656fa8d225d43a4adb8e3f53dfe16b8989b54a",
+  "cand_sha": "fc75f9958a4082092f9e5ea65c25c5f51c779add",
+  "error": null
+}
