@@ -1,0 +1,15 @@
+{
+  "complete": true,
+  "export_complete": true,
+  "machine_type": "z3-highmem-16-highlssd",
+  "zone": "us-east1-b",
+  "fio_gate_passed": true,
+  "planned_runs": 22,
+  "completed_runs": 22,
+  "perf_tags": [
+    "D_20s",
+    "E_20s"
+  ],
+  "main_sha": "62c449a1ea34ded19c4cca9ea5470214084ca307",
+  "error": null
+}

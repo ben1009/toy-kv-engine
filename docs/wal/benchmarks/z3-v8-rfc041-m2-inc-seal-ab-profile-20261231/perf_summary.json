@@ -1,0 +1,682 @@
+{
+  "E_20s": {
+    "tag": "E_20s",
+    "groups": {
+      "inc_seal": {
+        "event": "task-clock:ppp",
+        "samples_reported": 211000,
+        "pct_sum": 11.08,
+        "buckets": {
+          "wal_read_vfs_io": 0.41,
+          "frame_decode_crc32": 2.04,
+          "sha256": 1.94,
+          "blake3": 3.34,
+          "entry_header_validate": 0.05,
+          "alloc_drop": 0.07,
+          "futex_poll_sched": 0.18,
+          "other": 3.05
+        },
+        "top_symbols": [
+          {
+            "pct": 2.1,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "_blake3_hash_many_avx512                                                                                                                                                                                                                                                                                                                                                                                                                               -      -",
+            "category": "blake3"
+          },
+          {
+            "pct": 1.93,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "sha2::sha256::x86::digest_blocks                                                                                                                                                                                                                                                                                                                                                                                                                       -      -",
+            "category": "sha256"
+          },
+          {
+            "pct": 0.98,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "kv_engine::wal::v8::codec::decode_frame_structural_ref                                                                                                                                                                                                                                                                                                                                                                                                 -      -",
+            "category": "frame_decode_crc32"
+          },
+          {
+            "pct": 0.98,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "_blake3_compress_in_place_avx512                                                                                                                                                                                                                                                                                                                                                                                                                       -      -",
+            "category": "blake3"
+          },
+          {
+            "pct": 0.59,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "crc32fast::baseline::update_fast_16                                                                                                                                                                                                                                                                                                                                                                                                                    -      -",
+            "category": "frame_decode_crc32"
+          },
+          {
+            "pct": 0.56,
+            "dso": "[kernel.kallsyms]",
+            "symbol": "kernel_init_pages                                                                                                                                                                                                                                                                                                                                                                                                                                      -      -",
+            "category": "other"
+          },
+          {
+            "pct": 0.42,
+            "dso": "[kernel.kallsyms]",
+            "symbol": "_raw_spin_unlock_irqrestore                                                                                                                                                                                                                                                                                                                                                                                                                            -      -",
+            "category": "other"
+          },
+          {
+            "pct": 0.38,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "crc32fast::specialized::pclmulqdq::calculate                                                                                                                                                                                                                                                                                                                                                                                                           -      -",
+            "category": "frame_decode_crc32"
+          },
+          {
+            "pct": 0.34,
+            "dso": "[kernel.kallsyms]",
+            "symbol": "finish_task_switch.isra.0                                                                                                                                                                                                                                                                                                                                                                                                                              -      -",
+            "category": "other"
+          },
+          {
+            "pct": 0.27,
+            "dso": "[kernel.kallsyms]",
+            "symbol": "_copy_to_iter                                                                                                                                                                                                                                                                                                                                                                                                                                          -      -",
+            "category": "other"
+          },
+          {
+            "pct": 0.15,
+            "dso": "[kernel.kallsyms]",
+            "symbol": "_raw_spin_unlock_irq                                                                                                                                                                                                                                                                                                                                                                                                                                   -      -",
+            "category": "other"
+          },
+          {
+            "pct": 0.09,
+            "dso": "[kernel.kallsyms]",
+            "symbol": "charge_memcg                                                                                                                                                                                                                                                                                                                                                                                                                                           -      -",
+            "category": "other"
+          },
+          {
+            "pct": 0.09,
+            "dso": "libc.so.6",
+            "symbol": "0x00000000001a1692                                                                                                                                                                                                                                                                                                                                                                                                                                     -      -",
+            "category": "other"
+          },
+          {
+            "pct": 0.09,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "<kv_engine::pitr::seal::V8IncrementalSealState>::advance_range_inner::<kv_engine::pitr::seal::OffsetSliceReader>                                                                                                                                                                                                                                                                                                                                       -      -",
+            "category": "other"
+          },
+          {
+            "pct": 0.09,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "blake3::hash                                                                                                                                                                                                                                                                                                                                                                                                                                           -      -",
+            "category": "blake3"
+          },
+          {
+            "pct": 0.08,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "<blake3::ChunkState>::update                                                                                                                                                                                                                                                                                                                                                                                                                           -      -",
+            "category": "blake3"
+          },
+          {
+            "pct": 0.07,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "<kv_engine::pitr::seal::V8IncrementalSealState>::advance_packed_frames_parallel                                                                                                                                                                                                                                                                                                                                                                        -      -",
+            "category": "other"
+          },
+          {
+            "pct": 0.07,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "<kv_engine::pitr::seal::V8IncrementalSealState>::advance_packed_frames_parallel::{closure#2}                                                                                                                                                                                                                                                                                                                                                           -      -",
+            "category": "other"
+          },
+          {
+            "pct": 0.07,
+            "dso": "libc.so.6",
+            "symbol": "0x00000000001a1bba                                                                                                                                                                                                                                                                                                                                                                                                                                     -      -",
+            "category": "other"
+          },
+          {
+            "pct": 0.06,
+            "dso": "[kernel.kallsyms]",
+            "symbol": "irqentry_exit                                                                                                                                                                                                                                                                                                                                                                                                                                          -      -",
+            "category": "other"
+          },
+          {
+            "pct": 0.06,
+            "dso": "[kernel.kallsyms]",
+            "symbol": "try_charge_memcg                                                                                                                                                                                                                                                                                                                                                                                                                                       -      -",
+            "category": "other"
+          },
+          {
+            "pct": 0.06,
+            "dso": "[kernel.kallsyms]",
+            "symbol": "get_mem_cgroup_from_mm                                                                                                                                                                                                                                                                                                                                                                                                                                 -      -",
+            "category": "other"
+          },
+          {
+            "pct": 0.05,
+            "dso": "[kernel.kallsyms]",
+            "symbol": "__rmqueue_pcplist                                                                                                                                                                                                                                                                                                                                                                                                                                      -      -",
+            "category": "other"
+          },
+          {
+            "pct": 0.04,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "blake3::compress_subtree_wide::<blake3::join::SerialJoin>                                                                                                                                                                                                                                                                                                                                                                                              -      -",
+            "category": "blake3"
+          },
+          {
+            "pct": 0.04,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "std::sys::backtrace::__rust_begin_short_backtrace::<<kv_engine::pitr::seal::V8IncrementalSealWorker>::spawn_inner::{closure#1}, ()>                                                                                                                                                                                                                                                                                                                    -      -",
+            "category": "other"
+          }
+        ]
+      },
+      "inc_aux": {
+        "event": "task-clock:ppp",
+        "samples_reported": 211000,
+        "pct_sum": 2.82,
+        "buckets": {
+          "wal_read_vfs_io": 0.0,
+          "frame_decode_crc32": 0.16,
+          "sha256": 1.75,
+          "blake3": 0.39,
+          "entry_header_validate": 0.0,
+          "alloc_drop": 0.01,
+          "futex_poll_sched": 0.1,
+          "other": 0.41
+        },
+        "top_symbols": [
+          {
+            "pct": 1.75,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "sha2::sha256::x86::digest_blocks                                                                                                  -      -",
+            "category": "sha256"
+          },
+          {
+            "pct": 0.27,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "_blake3_hash_many_avx512                                                                                                          -      -",
+            "category": "blake3"
+          },
+          {
+            "pct": 0.22,
+            "dso": "[kernel.kallsyms]",
+            "symbol": "finish_task_switch.isra.0                                                                                                         -      -",
+            "category": "other"
+          },
+          {
+            "pct": 0.11,
+            "dso": "[kernel.kallsyms]",
+            "symbol": "_raw_spin_unlock_irqrestore                                                                                                       -      -",
+            "category": "other"
+          },
+          {
+            "pct": 0.1,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "_blake3_compress_in_place_avx512                                                                                                  -      -",
+            "category": "blake3"
+          },
+          {
+            "pct": 0.06,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "kv_engine::wal::v8::codec::decode_frame_structural_ref                                                                            -      -",
+            "category": "frame_decode_crc32"
+          },
+          {
+            "pct": 0.05,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "crc32fast::baseline::update_fast_16                                                                                               -      -",
+            "category": "frame_decode_crc32"
+          },
+          {
+            "pct": 0.04,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "crc32fast::specialized::pclmulqdq::calculate                                                                                      -      -",
+            "category": "frame_decode_crc32"
+          },
+          {
+            "pct": 0.04,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "std::sys::backtrace::__rust_begin_short_backtrace::<<kv_engine::pitr::seal::V8AuxSealHelper>::spawn::{closure#0}, ()>             -      -",
+            "category": "other"
+          },
+          {
+            "pct": 0.04,
+            "dso": "libc.so.6",
+            "symbol": "syscall                                                                                                                           -      -",
+            "category": "futex_poll_sched"
+          },
+          {
+            "pct": 0.02,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "<parking_lot::condvar::Condvar>::wait_until_internal                                                                              -      -",
+            "category": "futex_poll_sched"
+          },
+          {
+            "pct": 0.02,
+            "dso": "[kernel.kallsyms]",
+            "symbol": "irqentry_exit                                                                                                                     -      -",
+            "category": "other"
+          },
+          {
+            "pct": 0.01,
+            "dso": "[kernel.kallsyms]",
+            "symbol": "do_syscall_64                                                                                                                     -      -",
+            "category": "futex_poll_sched"
+          },
+          {
+            "pct": 0.01,
+            "dso": "[kernel.kallsyms]",
+            "symbol": "__schedule                                                                                                                        -      -",
+            "category": "futex_poll_sched"
+          },
+          {
+            "pct": 0.01,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "kv_engine::pitr::seal::verify_packed_frame_independent                                                                            -      -",
+            "category": "frame_decode_crc32"
+          },
+          {
+            "pct": 0.01,
+            "dso": "[kernel.kallsyms]",
+            "symbol": "futex_wake                                                                                                                        -      -",
+            "category": "futex_poll_sched"
+          },
+          {
+            "pct": 0.01,
+            "dso": "libc.so.6",
+            "symbol": "malloc                                                                                                                            -      -",
+            "category": "alloc_drop"
+          },
+          {
+            "pct": 0.01,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "blake3::hash                                                                                                                      -      -",
+            "category": "blake3"
+          },
+          {
+            "pct": 0.01,
+            "dso": "[kernel.kallsyms]",
+            "symbol": "handle_softirqs                                                                                                                   -      -",
+            "category": "other"
+          },
+          {
+            "pct": 0.01,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "<parking_lot::condvar::Condvar>::notify_all_slow                                                                                  -      -",
+            "category": "futex_poll_sched"
+          },
+          {
+            "pct": 0.01,
+            "dso": "libc.so.6",
+            "symbol": "0x00000000001a1313                                                                                                                -      -",
+            "category": "other"
+          },
+          {
+            "pct": 0.01,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "<blake3::ChunkState>::update                                                                                                      -      -",
+            "category": "blake3"
+          },
+          {
+            "pct": 0.0,
+            "dso": "[kernel.kallsyms]",
+            "symbol": "schedule                                                                                                                          -      -",
+            "category": "futex_poll_sched"
+          },
+          {
+            "pct": 0.0,
+            "dso": "[kernel.kallsyms]",
+            "symbol": "futex_wait                                                                                                                        -      -",
+            "category": "futex_poll_sched"
+          },
+          {
+            "pct": 0.0,
+            "dso": "[kernel.kallsyms]",
+            "symbol": "__futex_hash                                                                                                                      -      -",
+            "category": "futex_poll_sched"
+          }
+        ]
+      }
+    },
+    "all_samples": 0
+  },
+  "D_20s": {
+    "tag": "D_20s",
+    "groups": {
+      "inc_seal": {
+        "event": "task-clock:ppp",
+        "samples_reported": 211000,
+        "pct_sum": 11.09,
+        "buckets": {
+          "wal_read_vfs_io": 0.34,
+          "frame_decode_crc32": 2.07,
+          "sha256": 1.86,
+          "blake3": 3.36,
+          "entry_header_validate": 0.05,
+          "alloc_drop": 0.08,
+          "futex_poll_sched": 0.2,
+          "other": 3.13
+        },
+        "top_symbols": [
+          {
+            "pct": 2.12,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "_blake3_hash_many_avx512                                                                                                                                                                                                                                                                                                                                                                                                                                        -      -",
+            "category": "blake3"
+          },
+          {
+            "pct": 1.85,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "sha2::sha256::x86::digest_blocks                                                                                                                                                                                                                                                                                                                                                                                                                                -      -",
+            "category": "sha256"
+          },
+          {
+            "pct": 0.99,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "kv_engine::wal::v8::codec::decode_frame_structural_ref                                                                                                                                                                                                                                                                                                                                                                                                          -      -",
+            "category": "frame_decode_crc32"
+          },
+          {
+            "pct": 0.99,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "_blake3_compress_in_place_avx512                                                                                                                                                                                                                                                                                                                                                                                                                                -      -",
+            "category": "blake3"
+          },
+          {
+            "pct": 0.59,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "crc32fast::baseline::update_fast_16                                                                                                                                                                                                                                                                                                                                                                                                                             -      -",
+            "category": "frame_decode_crc32"
+          },
+          {
+            "pct": 0.55,
+            "dso": "[kernel.kallsyms]",
+            "symbol": "kernel_init_pages                                                                                                                                                                                                                                                                                                                                                                                                                                               -      -",
+            "category": "other"
+          },
+          {
+            "pct": 0.42,
+            "dso": "[kernel.kallsyms]",
+            "symbol": "_raw_spin_unlock_irqrestore                                                                                                                                                                                                                                                                                                                                                                                                                                     -      -",
+            "category": "other"
+          },
+          {
+            "pct": 0.39,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "crc32fast::specialized::pclmulqdq::calculate                                                                                                                                                                                                                                                                                                                                                                                                                    -      -",
+            "category": "frame_decode_crc32"
+          },
+          {
+            "pct": 0.35,
+            "dso": "[kernel.kallsyms]",
+            "symbol": "finish_task_switch.isra.0                                                                                                                                                                                                                                                                                                                                                                                                                                       -      -",
+            "category": "other"
+          },
+          {
+            "pct": 0.3,
+            "dso": "[kernel.kallsyms]",
+            "symbol": "_copy_to_iter                                                                                                                                                                                                                                                                                                                                                                                                                                                   -      -",
+            "category": "other"
+          },
+          {
+            "pct": 0.16,
+            "dso": "[kernel.kallsyms]",
+            "symbol": "_raw_spin_unlock_irq                                                                                                                                                                                                                                                                                                                                                                                                                                            -      -",
+            "category": "other"
+          },
+          {
+            "pct": 0.11,
+            "dso": "libc.so.6",
+            "symbol": "0x00000000001a1692                                                                                                                                                                                                                                                                                                                                                                                                                                              -      -",
+            "category": "other"
+          },
+          {
+            "pct": 0.1,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "<kv_engine::pitr::seal::V8IncrementalSealState>::advance_range_inner::<kv_engine::pitr::seal::OffsetSliceReader>                                                                                                                                                                                                                                                                                                                                                -      -",
+            "category": "other"
+          },
+          {
+            "pct": 0.09,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "<blake3::ChunkState>::update                                                                                                                                                                                                                                                                                                                                                                                                                                    -      -",
+            "category": "blake3"
+          },
+          {
+            "pct": 0.08,
+            "dso": "[kernel.kallsyms]",
+            "symbol": "charge_memcg                                                                                                                                                                                                                                                                                                                                                                                                                                                    -      -",
+            "category": "other"
+          },
+          {
+            "pct": 0.08,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "blake3::hash                                                                                                                                                                                                                                                                                                                                                                                                                                                    -      -",
+            "category": "blake3"
+          },
+          {
+            "pct": 0.07,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "<kv_engine::pitr::seal::V8IncrementalSealState>::advance_packed_frames_parallel::{closure#2}                                                                                                                                                                                                                                                                                                                                                                    -      -",
+            "category": "other"
+          },
+          {
+            "pct": 0.07,
+            "dso": "[kernel.kallsyms]",
+            "symbol": "irqentry_exit                                                                                                                                                                                                                                                                                                                                                                                                                                                   -      -",
+            "category": "other"
+          },
+          {
+            "pct": 0.06,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "<kv_engine::pitr::seal::V8IncrementalSealState>::advance_packed_frames_parallel                                                                                                                                                                                                                                                                                                                                                                                 -      -",
+            "category": "other"
+          },
+          {
+            "pct": 0.06,
+            "dso": "[kernel.kallsyms]",
+            "symbol": "try_charge_memcg                                                                                                                                                                                                                                                                                                                                                                                                                                                -      -",
+            "category": "other"
+          },
+          {
+            "pct": 0.06,
+            "dso": "libc.so.6",
+            "symbol": "0x00000000001a1bba                                                                                                                                                                                                                                                                                                                                                                                                                                              -      -",
+            "category": "other"
+          },
+          {
+            "pct": 0.05,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "std::sys::backtrace::__rust_begin_short_backtrace::<<kv_engine::pitr::seal::V8IncrementalSealWorker>::spawn_inner::{closure#1}, ()>                                                                                                                                                                                                                                                                                                                             -      -",
+            "category": "other"
+          },
+          {
+            "pct": 0.05,
+            "dso": "[kernel.kallsyms]",
+            "symbol": "get_mem_cgroup_from_mm                                                                                                                                                                                                                                                                                                                                                                                                                                          -      -",
+            "category": "other"
+          },
+          {
+            "pct": 0.05,
+            "dso": "[kernel.kallsyms]",
+            "symbol": "do_user_addr_fault                                                                                                                                                                                                                                                                                                                                                                                                                                              -      -",
+            "category": "other"
+          },
+          {
+            "pct": 0.05,
+            "dso": "[kernel.kallsyms]",
+            "symbol": "__rmqueue_pcplist                                                                                                                                                                                                                                                                                                                                                                                                                                               -      -",
+            "category": "other"
+          }
+        ]
+      },
+      "inc_aux": {
+        "event": "task-clock:ppp",
+        "samples_reported": 211000,
+        "pct_sum": 2.97,
+        "buckets": {
+          "wal_read_vfs_io": 0.0,
+          "frame_decode_crc32": 0.17,
+          "sha256": 1.86,
+          "blake3": 0.45,
+          "entry_header_validate": 0.0,
+          "alloc_drop": 0.0,
+          "futex_poll_sched": 0.12,
+          "other": 0.37
+        },
+        "top_symbols": [
+          {
+            "pct": 1.86,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "sha2::sha256::x86::digest_blocks                                                                                                  -      -",
+            "category": "sha256"
+          },
+          {
+            "pct": 0.32,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "_blake3_hash_many_avx512                                                                                                          -      -",
+            "category": "blake3"
+          },
+          {
+            "pct": 0.2,
+            "dso": "[kernel.kallsyms]",
+            "symbol": "finish_task_switch.isra.0                                                                                                         -      -",
+            "category": "other"
+          },
+          {
+            "pct": 0.11,
+            "dso": "[kernel.kallsyms]",
+            "symbol": "_raw_spin_unlock_irqrestore                                                                                                       -      -",
+            "category": "other"
+          },
+          {
+            "pct": 0.1,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "_blake3_compress_in_place_avx512                                                                                                  -      -",
+            "category": "blake3"
+          },
+          {
+            "pct": 0.07,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "kv_engine::wal::v8::codec::decode_frame_structural_ref                                                                            -      -",
+            "category": "frame_decode_crc32"
+          },
+          {
+            "pct": 0.05,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "crc32fast::baseline::update_fast_16                                                                                               -      -",
+            "category": "frame_decode_crc32"
+          },
+          {
+            "pct": 0.04,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "crc32fast::specialized::pclmulqdq::calculate                                                                                      -      -",
+            "category": "frame_decode_crc32"
+          },
+          {
+            "pct": 0.04,
+            "dso": "libc.so.6",
+            "symbol": "syscall                                                                                                                           -      -",
+            "category": "futex_poll_sched"
+          },
+          {
+            "pct": 0.03,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "std::sys::backtrace::__rust_begin_short_backtrace::<<kv_engine::pitr::seal::V8AuxSealHelper>::spawn::{closure#0}, ()>             -      -",
+            "category": "other"
+          },
+          {
+            "pct": 0.03,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "<parking_lot::condvar::Condvar>::wait_until_internal                                                                              -      -",
+            "category": "futex_poll_sched"
+          },
+          {
+            "pct": 0.02,
+            "dso": "[kernel.kallsyms]",
+            "symbol": "irqentry_exit                                                                                                                     -      -",
+            "category": "other"
+          },
+          {
+            "pct": 0.01,
+            "dso": "[kernel.kallsyms]",
+            "symbol": "do_syscall_64                                                                                                                     -      -",
+            "category": "futex_poll_sched"
+          },
+          {
+            "pct": 0.01,
+            "dso": "[kernel.kallsyms]",
+            "symbol": "__schedule                                                                                                                        -      -",
+            "category": "futex_poll_sched"
+          },
+          {
+            "pct": 0.01,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "<blake3::ChunkState>::update                                                                                                      -      -",
+            "category": "blake3"
+          },
+          {
+            "pct": 0.01,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "blake3::compress_subtree_wide::<blake3::join::SerialJoin>                                                                         -      -",
+            "category": "blake3"
+          },
+          {
+            "pct": 0.01,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "parking_lot_core::parking_lot::lock_bucket_pair                                                                                   -      -",
+            "category": "futex_poll_sched"
+          },
+          {
+            "pct": 0.01,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "<parking_lot::condvar::Condvar>::notify_all_slow                                                                                  -      -",
+            "category": "futex_poll_sched"
+          },
+          {
+            "pct": 0.01,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "blake3::hash                                                                                                                      -      -",
+            "category": "blake3"
+          },
+          {
+            "pct": 0.01,
+            "dso": "[kernel.kallsyms]",
+            "symbol": "futex_wake                                                                                                                        -      -",
+            "category": "futex_poll_sched"
+          },
+          {
+            "pct": 0.01,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "kv_engine::pitr::seal::verify_packed_frame_independent                                                                            -      -",
+            "category": "frame_decode_crc32"
+          },
+          {
+            "pct": 0.01,
+            "dso": "[kernel.kallsyms]",
+            "symbol": "handle_softirqs                                                                                                                   -      -",
+            "category": "other"
+          },
+          {
+            "pct": 0.0,
+            "dso": "libc.so.6",
+            "symbol": "malloc                                                                                                                            -      -",
+            "category": "alloc_drop"
+          },
+          {
+            "pct": 0.0,
+            "dso": "write-perf-profile-62c449a1",
+            "symbol": "<blake3::platform::Platform>::hash_many::<1024>                                                                                   -      -",
+            "category": "blake3"
+          },
+          {
+            "pct": 0.0,
+            "dso": "[kernel.kallsyms]",
+            "symbol": "futex_wait_setup                                                                                                                  -      -",
+            "category": "futex_poll_sched"
+          }
+        ]
+      }
+    },
+    "all_samples": 0
+  }
+}

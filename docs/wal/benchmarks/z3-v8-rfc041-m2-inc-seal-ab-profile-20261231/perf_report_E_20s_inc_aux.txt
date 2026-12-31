@@ -1,0 +1,147 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 211K of event 'task-clock:ppp'
+# Event count (approx.): 211814814603
+#
+# Overhead  Shared Object                Symbol                                                                                                                                IPC   [IPC Coverage]
+# ........  ...........................  ....................................................................................................................................  ....................
+#
+     1.75%  write-perf-profile-62c449a1  [.] sha2::sha256::x86::digest_blocks                                                                                                  -      -            
+            |          
+             --0.56%--core::core_arch::x86::sse2::_mm_add_epi32 (inlined)
+
+     0.27%  write-perf-profile-62c449a1  [.] _blake3_hash_many_avx512                                                                                                          -      -            
+     0.22%  [kernel.kallsyms]            [k] finish_task_switch.isra.0                                                                                                         -      -            
+     0.11%  [kernel.kallsyms]            [k] _raw_spin_unlock_irqrestore                                                                                                       -      -            
+     0.10%  write-perf-profile-62c449a1  [.] _blake3_compress_in_place_avx512                                                                                                  -      -            
+     0.06%  write-perf-profile-62c449a1  [.] kv_engine::wal::v8::codec::decode_frame_structural_ref                                                                            -      -            
+     0.05%  write-perf-profile-62c449a1  [.] crc32fast::baseline::update_fast_16                                                                                               -      -            
+     0.04%  write-perf-profile-62c449a1  [.] crc32fast::specialized::pclmulqdq::calculate                                                                                      -      -            
+     0.04%  write-perf-profile-62c449a1  [.] std::sys::backtrace::__rust_begin_short_backtrace::<<kv_engine::pitr::seal::V8AuxSealHelper>::spawn::{closure#0}, ()>             -      -            
+     0.04%  libc.so.6                    [.] syscall                                                                                                                           -      -            
+     0.02%  write-perf-profile-62c449a1  [.] <parking_lot::condvar::Condvar>::wait_until_internal                                                                              -      -            
+     0.02%  [kernel.kallsyms]            [k] irqentry_exit                                                                                                                     -      -            
+     0.01%  [kernel.kallsyms]            [k] do_syscall_64                                                                                                                     -      -            
+     0.01%  [kernel.kallsyms]            [k] __schedule                                                                                                                        -      -            
+     0.01%  write-perf-profile-62c449a1  [.] kv_engine::pitr::seal::verify_packed_frame_independent                                                                            -      -            
+     0.01%  [kernel.kallsyms]            [k] futex_wake                                                                                                                        -      -            
+     0.01%  libc.so.6                    [.] malloc                                                                                                                            -      -            
+     0.01%  write-perf-profile-62c449a1  [.] blake3::hash                                                                                                                      -      -            
+     0.01%  [kernel.kallsyms]            [k] handle_softirqs                                                                                                                   -      -            
+     0.01%  write-perf-profile-62c449a1  [.] <parking_lot::condvar::Condvar>::notify_all_slow                                                                                  -      -            
+     0.01%  libc.so.6                    [.] 0x00000000001a1313                                                                                                                -      -            
+     0.01%  write-perf-profile-62c449a1  [.] <blake3::ChunkState>::update                                                                                                      -      -            
+     0.00%  [kernel.kallsyms]            [k] schedule                                                                                                                          -      -            
+     0.00%  [kernel.kallsyms]            [k] futex_wait                                                                                                                        -      -            
+     0.00%  [kernel.kallsyms]            [k] __futex_hash                                                                                                                      -      -            
+     0.00%  write-perf-profile-62c449a1  [.] <kv_engine::wal::v8::codec::WalV8PackedDataHeader>::decode_body                                                                   -      -            
+     0.00%  write-perf-profile-62c449a1  [.] parking_lot_core::parking_lot::lock_bucket_pair                                                                                   -      -            
+     0.00%  libc.so.6                    [.] realloc                                                                                                                           -      -            
+     0.00%  write-perf-profile-62c449a1  [.] <blake3::platform::Platform>::hash_many::<1024>                                                                                   -      -            
+     0.00%  [kernel.kallsyms]            [k] __futex_wait                                                                                                                      -      -            
+     0.00%  [kernel.kallsyms]            [k] __raw_callee_save___pv_queued_spin_unlock                                                                                         -      -            
+     0.00%  [kernel.kallsyms]            [k] do_futex                                                                                                                          -      -            
+     0.00%  [kernel.kallsyms]            [k] futex_unqueue                                                                                                                     -      -            
+     0.00%  libc.so.6                    [.] 0x00000000000ab5d5                                                                                                                -      -            
+     0.00%  write-perf-profile-62c449a1  [.] <crc32fast::Hasher>::new                                                                                                          -      -            
+     0.00%  write-perf-profile-62c449a1  [.] blake3::compress_subtree_wide::<blake3::join::SerialJoin>                                                                         -      -            
+     0.00%  write-perf-profile-62c449a1  [.] kv_engine::wal::v8::digest::entry_digest_one_shot                                                                                 -      -            
+     0.00%  [kernel.kallsyms]            [k] __x64_sys_futex                                                                                                                   -      -            
+     0.00%  [kernel.kallsyms]            [k] futex_do_wait                                                                                                                     -      -            
+     0.00%  [kernel.kallsyms]            [k] futex_wait_setup                                                                                                                  -      -            
+     0.00%  [kernel.kallsyms]            [k] wake_up_q                                                                                                                         -      -            
+     0.00%  [kernel.kallsyms]            [k] x64_sys_call                                                                                                                      -      -            
+     0.00%  libc.so.6                    [.] 0x00000000000ab776                                                                                                                -      -            
+     0.00%  write-perf-profile-62c449a1  [.] <kv_engine::wal::v8::codec::WalV8LogicalBatchHeader>::decode                                                                      -      -            
+     0.00%  write-perf-profile-62c449a1  [.] crc32fast::hash                                                                                                                   -      -            
+     0.00%  write-perf-profile-62c449a1  [.] kv_engine::pitr::validate_wal_entry_stream                                                                                        -      -            
+     0.00%  write-perf-profile-62c449a1  [.] sha2::sha256::compress256                                                                                                         -      -            
+     0.00%  [kernel.kallsyms]            [k] _raw_spin_lock                                                                                                                    -      -            
+     0.00%  [kernel.kallsyms]            [k] futex_q_lock                                                                                                                      -      -            
+     0.00%  [kernel.kallsyms]            [k] futex_wake_mark                                                                                                                   -      -            
+     0.00%  libc.so.6                    [.] clock_gettime                                                                                                                     -      -            
+     0.00%  [kernel.kallsyms]            [k] futex_ref_get                                                                                                                     -      -            
+     0.00%  [kernel.kallsyms]            [k] sched_balance_update_blocked_averages                                                                                             -      -            
+     0.00%  [vdso]                       [.] 0x000000000000099a                                                                                                                -      -            
+     0.00%  libc.so.6                    [.] __lll_lock_wake_private                                                                                                           -      -            
+     0.00%  libc.so.6                    [.] __sched_yield                                                                                                                     -      -            
+     0.00%  libc.so.6                    [.] 0x00000000001a1300                                                                                                                -      -            
+     0.00%  write-perf-profile-62c449a1  [.] blake3::compress_subtree_to_parent_node::<blake3::join::SerialJoin>                                                               -      -            
+     0.00%  [kernel.kallsyms]            [k] do_sched_yield                                                                                                                    -      -            
+     0.00%  [kernel.kallsyms]            [k] futex_private_hash_put                                                                                                            -      -            
+     0.00%  [kernel.kallsyms]            [k] get_futex_key                                                                                                                     -      -            
+     0.00%  [kernel.kallsyms]            [k] plist_add                                                                                                                         -      -            
+     0.00%  [kernel.kallsyms]            [k] wake_q_add_safe                                                                                                                   -      -            
+     0.00%  libc.so.6                    [.] 0x00000000000ab5ae                                                                                                                -      -            
+     0.00%  libc.so.6                    [.] 0x00000000000ab765                                                                                                                -      -            
+     0.00%  libc.so.6                    [.] 0x00000000001a130d                                                                                                                -      -            
+     0.00%  libc.so.6                    [.] 0x00000000001a1350                                                                                                                -      -            
+     0.00%  libc.so.6                    [.] 0x00000000001a141d                                                                                                                -      -            
+     0.00%  libc.so.6                    [.] 0x00000000001a14ed                                                                                                                -      -            
+     0.00%  libc.so.6                    [.] 0x00000000001a1b4a                                                                                                                -      -            
+     0.00%  write-perf-profile-62c449a1  [.] <alloc::raw_vec::RawVecInner<_>>::reserve::do_reserve_and_handle::<alloc::alloc::Global>                                          -      -            
+     0.00%  write-perf-profile-62c449a1  [.] <kv_engine::pitr::WalV5Limits>::validate                                                                                          -      -            
+     0.00%  write-perf-profile-62c449a1  [.] <kv_engine::wal::v8::codec::WalV8FrameKind>::validate_position                                                                    -      -            
+     0.00%  write-perf-profile-62c449a1  [.] <kv_engine::wal::v8::codec::WalV8PackedDataView>::record                                                                          -      -            
+     0.00%  write-perf-profile-62c449a1  [.] <parking_lot::raw_mutex::RawMutex>::lock_slow                                                                                     -      -            
+     0.00%  write-perf-profile-62c449a1  [.] <parking_lot::raw_mutex::RawMutex>::unlock_slow                                                                                   -      -            
+     0.00%  write-perf-profile-62c449a1  [.] <std::time::Instant as core::ops::arith::Add<core::time::Duration>>::add                                                          -      -            
+     0.00%  write-perf-profile-62c449a1  [.] kv_engine::pitr::read_len_prefixed_slice                                                                                          -      -            
+     0.00%  [kernel.kallsyms]            [k] __futex_unqueue                                                                                                                   -      -            
+     0.00%  [kernel.kallsyms]            [k] __pv_queued_spin_lock_slowpath                                                                                                    -      -            
+     0.00%  [kernel.kallsyms]            [k] __raw_spin_lock_irqsave                                                                                                           -      -            
+     0.00%  [kernel.kallsyms]            [k] mutex_lock                                                                                                                        -      -            
+     0.00%  [kernel.kallsyms]            [k] smp_call_function_many_cond                                                                                                       -      -            
+     0.00%  [kernel.kallsyms]            [k] try_to_wake_up                                                                                                                    -      -            
+     0.00%  libc.so.6                    [.] __lll_lock_wait_private                                                                                                           -      -            
+     0.00%  libc.so.6                    [.] 0x00000000000a98e9                                                                                                                -      -            
+     0.00%  libc.so.6                    [.] 0x00000000000aa91a                                                                                                                -      -            
+     0.00%  libc.so.6                    [.] 0x00000000000aafe2                                                                                                                -      -            
+     0.00%  libc.so.6                    [.] 0x00000000000ab0d2                                                                                                                -      -            
+     0.00%  libc.so.6                    [.] 0x00000000000ab165                                                                                                                -      -            
+     0.00%  libc.so.6                    [.] 0x00000000000ab57a                                                                                                                -      -            
+     0.00%  libc.so.6                    [.] 0x00000000000ab68a                                                                                                                -      -            
+     0.00%  libc.so.6                    [.] 0x00000000000ab7d4                                                                                                                -      -            
+     0.00%  libc.so.6                    [.] 0x00000000000aba9d                                                                                                                -      -            
+     0.00%  libc.so.6                    [.] 0x00000000000ababd                                                                                                                -      -            
+     0.00%  libc.so.6                    [.] 0x00000000000abaf3                                                                                                                -      -            
+     0.00%  libc.so.6                    [.] 0x00000000000abb10                                                                                                                -      -            
+     0.00%  libc.so.6                    [.] 0x00000000000abb14                                                                                                                -      -            
+     0.00%  libc.so.6                    [.] 0x00000000000ac307                                                                                                                -      -            
+     0.00%  libc.so.6                    [.] 0x00000000000ace11                                                                                                                -      -            
+     0.00%  libc.so.6                    [.] 0x00000000000ace40                                                                                                                -      -            
+     0.00%  libc.so.6                    [.] 0x00000000000acee3                                                                                                                -      -            
+     0.00%  libc.so.6                    [.] 0x00000000000acefc                                                                                                                -      -            
+     0.00%  libc.so.6                    [.] 0x00000000000acf89                                                                                                                -      -            
+     0.00%  libc.so.6                    [.] 0x00000000001a1304                                                                                                                -      -            
+     0.00%  libc.so.6                    [.] 0x00000000001a135a                                                                                                                -      -            
+     0.00%  libc.so.6                    [.] 0x00000000001a1407                                                                                                                -      -            
+     0.00%  libc.so.6                    [.] 0x00000000001a143c                                                                                                                -      -            
+     0.00%  libc.so.6                    [.] 0x00000000001a1444                                                                                                                -      -            
+     0.00%  libc.so.6                    [.] 0x00000000001a1468                                                                                                                -      -            
+     0.00%  libc.so.6                    [.] 0x00000000001a1477                                                                                                                -      -            
+     0.00%  libc.so.6                    [.] 0x00000000001a14a6                                                                                                                -      -            
+     0.00%  libc.so.6                    [.] 0x00000000001a14d6                                                                                                                -      -            
+     0.00%  libc.so.6                    [.] 0x00000000001a1506                                                                                                                -      -            
+     0.00%  libc.so.6                    [.] 0x00000000001a151b                                                                                                                -      -            
+     0.00%  libc.so.6                    [.] 0x00000000001a152f                                                                                                                -      -            
+     0.00%  libc.so.6                    [.] 0x00000000001a1536                                                                                                                -      -            
+     0.00%  libc.so.6                    [.] 0x00000000001a153d                                                                                                                -      -            
+     0.00%  libc.so.6                    [.] 0x00000000001a1b40                                                                                                                -      -            
+     0.00%  libc.so.6                    [.] 0x00000000001a1bc7                                                                                                                -      -            
+     0.00%  libc.so.6                    [.] 0x00000000001a1bcf                                                                                                                -      -            
+     0.00%  libc.so.6                    [.] 0x00000000001a1bee                                                                                                                -      -            
+     0.00%  libc.so.6                    [.] 0x00000000001a1c3d                                                                                                                -      -            
+     0.00%  write-perf-profile-62c449a1  [.] <alloc::raw_vec::RawVec<(usize, core::result::Result<kv_engine::pitr::seal::VerifiedPackedFrameMeta, anyhow::Error>)>>::grow_one  -      -            
+     0.00%  write-perf-profile-62c449a1  [.] <crc32fast::Hasher>::update                                                                                                       -      -            
+     0.00%  write-perf-profile-62c449a1  [.] <kv_engine::wal::v8::codec::WalV8LogicalBatchHeader>::validate                                                                    -      -            
+     0.00%  write-perf-profile-62c449a1  [.] __rustc::__rust_alloc                                                                                                             -      -            
+     0.00%  write-perf-profile-62c449a1  [.] __rustc::__rust_realloc                                                                                                           -      -            
+
+
+#
+# (Cannot load tips.txt file, please install perf!)
+#
