@@ -388,7 +388,7 @@ impl PinnedV9WalFile {
 
         let mut file = std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
             .open(path)?;
         let metadata = file.metadata()?;
         ensure!(
@@ -454,7 +454,7 @@ impl PinnedV9WalFile {
         let writable = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
             .open(path)?;
         let before = writable.metadata()?;
         ensure!(
@@ -911,5 +911,24 @@ mod tests {
         );
         assert!(PinnedV9WalFile::open_and_pin(&wal_path, &header).is_err());
         assert_eq!(std::fs::read(&target_path).unwrap(), target_bytes);
+
+        // FIFO with no writer must fail immediately without blocking.
+        let fifo_path = dir.path().join("no-writer.fifo");
+        let fifo_cpath = std::ffi::CString::new(fifo_path.to_str().unwrap()).unwrap();
+        // SAFETY: valid NUL-terminated path with standard FIFO permissions.
+        assert_eq!(unsafe { libc::mkfifo(fifo_cpath.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let fifo_for_thread = fifo_path.clone();
+        std::thread::spawn(move || {
+            let open_res = PinnedV9WalFile::open_and_pin(&fifo_for_thread, &header);
+            let reopen_res =
+                PinnedV9WalFile::reopen_and_verify_frozen(&fifo_for_thread, &header, sealed_end);
+            let _ = tx.send((open_res.is_err(), reopen_res.is_err()));
+        });
+        let (open_failed, reopen_failed) = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("FIFO open must not block");
+        assert!(open_failed);
+        assert!(reopen_failed);
     }
 }

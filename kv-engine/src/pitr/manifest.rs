@@ -374,16 +374,10 @@ impl LogicalFrozenBoundary {
         ensure!(
             self.sealed_end
                 .is_multiple_of(crate::wal::v9::WAL_V9_FRAME_LEN as u64)
-                && self.sealed_end >= min_sealed_end
+                && self.sealed_end == min_sealed_end
                 && self.sealed_end <= crate::wal::MAX_WAL_FILE_SIZE,
-            "logical frozen boundary sealed_end is inconsistent with its Active anchor"
+            "logical frozen boundary sealed_end must equal durable_end + frame size"
         );
-        if self.active.ticket_end == 0 {
-            ensure!(
-                self.sealed_end == min_sealed_end,
-                "empty V9 frozen WAL must end immediately after the generation-zero FRONTIER"
-            );
-        }
 
         Ok(())
     }
@@ -9666,5 +9660,23 @@ mod tests {
             in_order_resolved.obligations[&1].state,
             ObligationState::Archived
         );
+
+        // Non-empty LogicalFrozenBoundary with padded sealed_end != durable_end + 4096
+        // must fail both validate() and verify_digest().
+        let mut padded_active = sl_b0;
+        padded_active.ticket_end = 1;
+        padded_active.durable_end = 3 * 4096;
+        padded_active.last_commit_ts = 10;
+        padded_active.prefix_digest = [0x51; 32];
+        let mut padded_frozen = make_v9_frozen_boundary(padded_active, genesis, 0x77);
+        padded_frozen.sealed_end += 4096;
+        assert!(
+            padded_frozen
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("must equal durable_end + frame size")
+        );
+        assert!(padded_frozen.verify_digest(genesis).is_err());
     }
 }
