@@ -8,8 +8,9 @@ Same-host, diagnostic Z3 attribution run comparing **`1L1W`**, **`2L2W`**, **`4L
 
 - **Decision gate PASSED decisively (`ReadAndHash` = `99.39%–99.56%` of `admission_stopped` pause time, threshold `> 80%`).** Across `66` strictly-in-window Multi-Lane rotation events (`2L2W`: `21/24`, `4L2W`: `24/25`, `4L4W`: `21/24`; `7` cross-window events excluded), synchronous full-WAL `ReadAndHash` (`build_v8_seal_from_reader` + `Sha256::digest`) consumes **`2,039.87–2,206.45 ms` median** per rotation (`min = 99.00%`, `max = 99.66%` of `admission_stopped`).
 - **Every other Multi-Lane rotation phase combined takes only `~9–14 ms` median** (`0.44%–0.61%` of `admission_stopped`), matching single-lane `1L1W`'s **`8.65 ms` median** (where `66/66` rotations hit background incremental sealing with `0.00 MiB` median tail).
-- **20 s runs confirm normal flushing once given wall time:** On `20 s` runs, Multi-Lane flushed `17.7–28.3` SSTs (with `archived_wal_files == archived_seal_files`), resolving the PR #981 `sst=3` open observation on `10 s` runs as `state_lock` starvation (`flush_wait_state_lock = 3.66–12.48 s` and `admission_stopped = 16.14–16.70 s` out of `20 s`, versus `204.7 ms` on `1L1W`).
-- **Next step:** Proceed directly to **Multi-Lane Background Incremental Sealing** (per-lane incremental seal state reusing single-lane `V8IncrementalSeal` primitives) to move `ReadAndHash` off the synchronous `state_lock` rotation path.
+- **20 s runs support the `state_lock` contention hypothesis (pending verification):** On `20 s` runs, Multi-Lane completed `7.0–8.0` flushes per run (`flush_build_sst.count`: `7.0` on `2L2W`, `8.0` on `4L2W`, `7.0` on `4L4W`) and ended with `17.7–28.3` on-disk SST files (`sst_count` reflects post-exit on-disk files affected by leveled compaction rather than raw flush count), with `archived_wal_files == archived_seal_files`. Together with `flush_wait_state_lock = 3.66–12.48 s` and `admission_stopped = 16.14–16.70 s` out of `20 s` (versus `204.7 ms` on `1L1W`), this supports the `state_lock` contention hypothesis while leaving room for further verification once rotation pauses are eliminated.
+- **Serial `ReadAndHash` throughput caps at `~114 MiB/s` across all Multi-Lane topologies:** Computing aggregate `tail_bytes / ReadAndHash` across strictly-in-window events yields **`114.37 MiB/s`** (`2L2W`), **`113.14 MiB/s`** (`4L2W`), and **`113.71 MiB/s`** (`4L4W`). A single serial background scanner at `~114 MiB/s` cannot keep up with `350k–400k` TPS (`~360–420 MiB/s` logical writes), so Multi-Lane background incremental sealing must scan lanes in parallel to keep tail backlog bounded.
+- **Next step:** Proceed directly to **Multi-Lane Background Incremental Sealing** in 3 PRs (per-lane incremental seal state → parallel background scanning & rotation handover → Z3 full-production-pipeline verification).
 
 ## Build, Hardware & Verification Provenance
 
@@ -69,7 +70,7 @@ Parent spans (`V8SealPrepare`, `V8SealInstallSidecar`, `V8SealInstallSuccessor`,
 | `Residual` (incl. `SyncWal` / `WaitActiveMemtableLock` / `InstallOther`) | `2.72 ms` (`0.13%`) | `2.64 ms` (`0.14%`) | `2.88 ms` (`0.13%`) |
 | **`ReadAndHash / admission_stopped` (min–max)** | **`99.52%–99.66%`** | **`99.00%–99.51%`** | **`99.06%–99.52%`** |
 
-*Note:* `PitrStopAdmissionCapture` executes immediately **before** `begin_admission_stopped` / `V8SealTotal`; from `runs.csv`, its mean per rotation is `1.60 ms` (`1L1W`), `1.01 ms` (`2L2W`), `1.78 ms` (`4L2W`), and `0.89 ms` (`4L4W`).
+*Note:* `PitrStopAdmissionCapture` executes immediately **before** `begin_admission_stopped` / `V8SealTotal`; from `runs.csv`, its mean per rotation is `1.60 ms` (`1L1W`), `1.01 ms` (`2L2W`), `1.78 ms` (`4L2W`), and `0.89 ms` (`4L4W`). Aggregate `ReadAndHash` scan rate (`sum(tail_MiB) / sum(ReadAndHash_s)`) is virtually identical across topologies: **`114.37 MiB/s`** (`2L2W`), **`113.14 MiB/s`** (`4L2W`), and **`113.71 MiB/s`** (`4L4W`), highlighting the need for parallel per-lane background scanning.
 
 ## Aggregate Clipped Sub-Phase & Pipeline Diagnostic Summary (`runs.csv`, 3-Run Means)
 
@@ -101,5 +102,12 @@ Note that `runs.csv` separates `archived_wal_files` (`*.wal`) and `archived_seal
 
 ## Recommended Next Steps
 
-1. **Implement Multi-Lane Background Incremental Sealing:** Add per-lane incremental seal state (reusing single-lane `V8IncrementalSeal`) so `ReadAndHash` runs incrementally in the background rather than synchronously inside `seal_rotate_v8_multi_lane_locked` under `state_lock`.
-2. **Re-run Z3 Full-Production-Pipeline Verification:** After Multi-Lane Incremental Sealing lands, re-run the unprofiled Z3 full-production-pipeline matrix (plus a diagnostic check confirming incremental seal hit rate and `~10 ms` rotation pauses) with aligned telemetry/operation intervals before revisiting production defaults.
+Proceed directly to **Multi-Lane Background Incremental Sealing** across three PRs (no further attribution runs needed):
+
+1. **PR 1 — Per-Lane Incremental Seal State:** Reuse single-lane `V8IncrementalSeal` primitives with independent per-lane progress, digests, and resource budgets.
+2. **PR 2 — Parallel Background Scanning & Rotation Handover:** Scan lanes concurrently in the background (avoiding a single `~114 MiB/s` serial bottleneck), process only the remaining tail synchronously during rotation while retaining full-scan fallback, and cover crash recovery and resource release.
+3. **PR 3 — Z3 Full-Production-Pipeline Verification:** Re-run the Z3 full production pipeline (with aligned telemetry/operation intervals) against these acceptance targets before revisiting production defaults:
+   - Incremental seal hit rate **`>= 99%`**.
+   - Median rotation pause **`<= 15 ms`**.
+   - Non-growing background scan backlog under sustained writes.
+   - Verify whether **`350k–400k` TPS** is recovered.
