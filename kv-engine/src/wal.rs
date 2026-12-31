@@ -84,6 +84,7 @@ pub(crate) mod format;
 pub mod mutex_diagnostics;
 pub(crate) mod v7;
 pub(crate) mod v8;
+pub(crate) mod v9;
 #[cfg(feature = "bench")]
 #[doc(hidden)]
 pub mod worker_cpu;

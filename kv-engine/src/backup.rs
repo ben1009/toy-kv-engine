@@ -1987,9 +1987,14 @@ impl BackupRepository {
                     std::slice::from_ref(metadata)
                 }
                 crate::pitr::catalog::PitrCatalogRecord::RetentionSnapshot(snapshot) => {
+                    snapshot.ensure_legacy_only("backup verification")?;
                     snapshot.segments.as_slice()
                 }
                 crate::pitr::catalog::PitrCatalogRecord::CoverageBreak(_) => &[],
+                crate::pitr::catalog::PitrCatalogRecord::CommitSegmentV9 { .. }
+                | crate::pitr::catalog::PitrCatalogRecord::CoverageBreakV9(_) => {
+                    bail!("v9 PITR catalog records are not supported by backup verification yet")
+                }
             };
             for metadata in candidates {
                 if let Some(selector) = options.selector
@@ -2245,9 +2250,14 @@ impl BackupRepository {
                     vec![metadata]
                 }
                 crate::pitr::catalog::PitrCatalogRecord::RetentionSnapshot(snapshot) => {
+                    snapshot.ensure_legacy_only("archive GC")?;
                     snapshot.segments
                 }
                 crate::pitr::catalog::PitrCatalogRecord::CoverageBreak(_) => Vec::new(),
+                crate::pitr::catalog::PitrCatalogRecord::CommitSegmentV9 { .. }
+                | crate::pitr::catalog::PitrCatalogRecord::CoverageBreakV9(_) => {
+                    bail!("v9 PITR catalog records are not supported by archive GC yet")
+                }
             };
             for metadata in segments {
                 referenced.insert(crate::pitr::archive::archive_object_name(
@@ -2350,9 +2360,14 @@ impl BackupRepository {
                     segments.push(metadata);
                 }
                 crate::pitr::catalog::PitrCatalogRecord::RetentionSnapshot(snapshot) => {
+                    snapshot.ensure_legacy_only("base interval loading")?;
                     segments.extend(&snapshot.segments);
                 }
                 crate::pitr::catalog::PitrCatalogRecord::CoverageBreak(_) => {}
+                crate::pitr::catalog::PitrCatalogRecord::CommitSegmentV9 { .. }
+                | crate::pitr::catalog::PitrCatalogRecord::CoverageBreakV9(_) => {
+                    bail!("v9 PITR catalog records are not supported by base interval loading yet")
+                }
             }
         }
 
@@ -2721,25 +2736,24 @@ impl BackupRepository {
         let candidate_cutoff = std::time::SystemTime::now()
             .checked_sub(policy.minimum_window)
             .ok_or_else(|| anyhow!("PITR retention cutoff underflow"))?;
-        let previous_cutoff = replay
-            .records
-            .iter()
-            .filter_map(|record| match record {
-                crate::pitr::catalog::PitrCatalogRecord::RetentionSnapshot(snapshot) => {
-                    snapshot.retention_cutoff
+        let mut previous_cutoff = None;
+        for record in &replay.records {
+            if let crate::pitr::catalog::PitrCatalogRecord::RetentionSnapshot(snapshot) = record {
+                snapshot.ensure_legacy_only("retention compaction")?;
+                if let Some(recorded) = snapshot.retention_cutoff {
+                    let recorded_at = crate::pitr::RecordedAt {
+                        secs: recorded.secs,
+                        nanos: recorded.nanos,
+                    }
+                    .as_system_time()?;
+                    previous_cutoff = Some(
+                        previous_cutoff.map_or(recorded_at, |previous: std::time::SystemTime| {
+                            previous.max(recorded_at)
+                        }),
+                    );
                 }
-                _ => None,
-            })
-            .map(|recorded| {
-                crate::pitr::RecordedAt {
-                    secs: recorded.secs,
-                    nanos: recorded.nanos,
-                }
-                .as_system_time()
-            })
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .max();
+            }
+        }
         let cutoff =
             previous_cutoff.map_or(candidate_cutoff, |previous| previous.max(candidate_cutoff));
         let intervals = self.load_pitr_base_intervals(None)?;
@@ -2783,9 +2797,14 @@ impl BackupRepository {
                     breaks.push(break_record.clone());
                 }
                 crate::pitr::catalog::PitrCatalogRecord::RetentionSnapshot(snapshot) => {
+                    snapshot.ensure_legacy_only("retention compaction")?;
                     repository_id = Some(snapshot.repository_id);
                     segments.extend(snapshot.segments.iter().cloned());
                     breaks.extend(snapshot.breaks.iter().cloned());
+                }
+                crate::pitr::catalog::PitrCatalogRecord::CommitSegmentV9 { .. }
+                | crate::pitr::catalog::PitrCatalogRecord::CoverageBreakV9(_) => {
+                    bail!("v9 PITR catalog records are not supported by retention compaction yet")
                 }
             }
         }
@@ -2935,6 +2954,9 @@ impl BackupRepository {
             oldest_advertised_commit_ts,
             backup_catalog_high_water,
             backup_catalog_digest,
+            v9_chain_starts: Vec::new(),
+            v9_segments: Vec::new(),
+            v9_breaks: Vec::new(),
         };
         let successor = crate::pitr::catalog::encode_catalog(&[
             crate::pitr::catalog::PitrCatalogRecord::RetentionSnapshot(snapshot),
@@ -3532,6 +3554,7 @@ impl BackupRepository {
                     }
                 }
                 crate::pitr::catalog::PitrCatalogRecord::RetentionSnapshot(snapshot) => {
+                    snapshot.ensure_legacy_only("restore")?;
                     segments.extend(snapshot.segments.into_iter().filter(|metadata| {
                         metadata.key.repository_id == base.repository_id
                             && metadata.key.timeline_id.0 == base.timeline_id
@@ -3539,6 +3562,10 @@ impl BackupRepository {
                     }));
                 }
                 crate::pitr::catalog::PitrCatalogRecord::CoverageBreak(_) => {}
+                crate::pitr::catalog::PitrCatalogRecord::CommitSegmentV9 { .. }
+                | crate::pitr::catalog::PitrCatalogRecord::CoverageBreakV9(_) => {
+                    bail!("v9 PITR catalog records are not supported by restore yet")
+                }
             }
         }
         segments.sort_by_key(|metadata| metadata.key.segment_id.0);
@@ -11246,5 +11273,132 @@ mod tests {
             .path();
         std::fs::write(object, b"corrupt").unwrap();
         assert!(BackupRepository::open(dir.path().join("repository")).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn legacy_backup_paths_reject_v9_retention_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = crate::lsm_storage::KvEngine::open(
+            dir.path().join("db"),
+            crate::lsm_storage::LsmStorageOptions::default_for_test(),
+        )
+        .unwrap();
+        engine.put(b"k", b"v").unwrap();
+        let repo_path = dir.path().join("repository");
+        engine
+            .create_backup(BackupOptions {
+                repository: repo_path.clone(),
+                use_hard_links: false,
+            })
+            .unwrap();
+        engine.close().unwrap();
+
+        let repo_id = [0x10; 16];
+        let timeline = crate::pitr::TimelineId([0x11; 16]);
+        let epoch = crate::pitr::ArchiveEpochId([0x12; 16]);
+        let incarnation = [0x13; 16];
+        let predecessor = crate::pitr::ArchiveChainAnchor::Genesis {
+            archive_epoch_id: epoch,
+        };
+        let header = crate::wal::v9::WalV9Header {
+            timeline_id: timeline,
+            archive_epoch_id: epoch,
+            segment_id: crate::pitr::SegmentId(1),
+            predecessor,
+            incarnation,
+            flags: 0,
+            lane_id: 0,
+            lane_count: 0,
+        };
+        let logical_anchor = crate::wal::v9::LogicalSegmentAnchor {
+            segment_id: 1,
+            incarnation,
+            ticket_end: 0,
+            durable_end: 4096,
+            last_commit_ts: 0,
+            prefix_digest: header.initial_prefix_digest().unwrap(),
+            terminal_frontier_digest: [0x22; 32],
+        };
+        let anchor = header.segment_anchor_v9(&logical_anchor).unwrap();
+        let v9_seg = crate::pitr::catalog::ArchiveSegmentMetadata {
+            key: crate::pitr::catalog::SegmentKey {
+                repository_id: repo_id,
+                timeline_id: timeline,
+                archive_epoch_id: epoch,
+                segment_id: crate::pitr::SegmentId(1),
+            },
+            wal_header_flags: 0,
+            lane_id: 0,
+            lane_count: 0,
+            logical_anchor,
+            anchor,
+            predecessor,
+            wal_digest: [0x33; 32],
+            index_digest: [0x44; 32],
+            wal_bytes: logical_anchor.sealed_end().unwrap(),
+            batch_count: 0,
+            logical_bytes: 0,
+            first_commit_ts: None,
+            last_commit_ts: None,
+            source_identity: [0x55; 32],
+        };
+        let snapshot = crate::pitr::catalog::RetentionSnapshot {
+            repository_id: repo_id,
+            replaced_prefix_high_water: 1,
+            replaced_prefix_digest: [0x66; 32],
+            chain_starts: Vec::new(),
+            segments: Vec::new(),
+            breaks: Vec::new(),
+            retention_cutoff: None,
+            oldest_advertised_commit_ts: None,
+            backup_catalog_high_water: 0,
+            backup_catalog_digest: [0; 32],
+            v9_chain_starts: Vec::new(),
+            v9_segments: vec![v9_seg],
+            v9_breaks: Vec::new(),
+        };
+        let encoded = crate::pitr::catalog::encode_catalog(&[
+            crate::pitr::catalog::PitrCatalogRecord::RetentionSnapshot(snapshot),
+        ])
+        .unwrap();
+        std::fs::write(repo_path.join("PITR_CATALOG_LOG"), encoded).unwrap();
+
+        let repo = BackupRepository::open(&repo_path).unwrap();
+        let verify_err = repo
+            .verify_pitr(crate::pitr::api::VerifyPitrOptions {
+                depth: crate::pitr::api::VerifyPitrDepth::Shallow,
+                selector: None,
+                cursor: None,
+                page_size: std::num::NonZeroUsize::new(10).unwrap(),
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(
+            verify_err.contains("v9 PITR retention snapshot entries are not supported"),
+            "unexpected verify_pitr error: {verify_err}"
+        );
+        let accounting_err = repo.pitr_storage_accounting().unwrap_err().to_string();
+        assert!(
+            accounting_err.contains("v9 PITR retention snapshot entries are not supported"),
+            "unexpected pitr_storage_accounting error: {accounting_err}"
+        );
+        let intervals_err = repo.load_pitr_base_intervals(None).unwrap_err().to_string();
+        assert!(
+            intervals_err.contains("v9 PITR retention snapshot entries are not supported"),
+            "unexpected load_pitr_base_intervals error: {intervals_err}"
+        );
+        let purge_err = repo
+            .purge_pitr(crate::pitr::api::PitrRetentionPolicy {
+                minimum_window: std::time::Duration::from_secs(60),
+                retain_timelines: std::num::NonZeroUsize::new(1).unwrap(),
+                retain_base_backups: std::num::NonZeroUsize::new(1).unwrap(),
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(
+            purge_err.contains("v9 PITR retention snapshot entries are not supported"),
+            "unexpected purge_pitr error: {purge_err}"
+        );
     }
 }

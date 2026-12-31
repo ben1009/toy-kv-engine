@@ -65748,6 +65748,10 @@ mod tests {
                     archived.extend(snapshot.segments);
                 }
                 crate::pitr::catalog::PitrCatalogRecord::CoverageBreak(_) => {}
+                crate::pitr::catalog::PitrCatalogRecord::CommitSegmentV9 { .. }
+                | crate::pitr::catalog::PitrCatalogRecord::CoverageBreakV9(_) => {
+                    panic!("unexpected v9 catalog record in v8 test")
+                }
             }
         }
         archived.sort_by_key(|m| m.key.segment_id.0);
