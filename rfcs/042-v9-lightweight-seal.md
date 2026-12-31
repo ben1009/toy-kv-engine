@@ -224,13 +224,31 @@ Using a `4L2W` configuration (4 logical lanes sharing 2 `io_uring` workers) as t
 
 1. **Pause Commit Admission**: acquire the rotation barrier and stop new commit admissions (`stop_commit_admission`).
 2. **Drain In-Flight Tickets**: wait for every already-admitted ticket across all 4 lanes to reach durability.
-3. **Capture Terminal Frontiers**: read each lane's final durable `FRONTIER` offset, `ticket_end`, `durable_end`, `last_commit_ts`, `prefix_digest`, and `terminal_frontier_digest`.
-4. **Freeze Boundaries & Logical Anchors**: verify each lane's WAL file identity (`O_NOFOLLOW | O_CLOEXEC`, regular file, `(dev, ino)`), truncate/fsync at `sealed_end` if needed, and compute each lane's `LogicalSegmentAnchor` + `SegmentAnchorV9` (O(1) per lane).
-5. **Persist `FreezeStarted`**: durably write a single coordinated `FreezeStarted` record to the PITR Manifest covering all 4 lanes' frozen logical boundaries (retaining pinned read-only WAL FDs until completion to prevent `(dev, ino)` reuse, matching PR #977).
-6. **Create Next-Generation V9 WALs**: create all 4 successor WAL files, write each V9 header (anchored to that lane's `SegmentAnchorV9`) and generation-zero `FRONTIER`, and complete required file and directory syncs.
-7. **Persist `GenerationInstalled` & Switch MemTable**: durably commit a single coordinated `GenerationInstalled` record installing the successor active boundaries, switch the active `MemTable`, and move the old `MemTable` to the immutable queue.
-8. **Resume Commit Admission**: reopen commit admission so foreground writers resume immediately on the new generation.
-9. **Hand Off Frozen Generation to Archive**: enqueue the frozen generation onto the background Archive queue without waiting for archival to complete.
+3. **Stop & Drain Async Extent Preallocation**: cancel and wait for each old lane's asynchronous extent preallocation / background preparation tasks to finish before capturing the final boundary.
+4. **Capture Terminal Frontiers & Validate Identity**: read each lane's final durable `FRONTIER` offset, `ticket_end`, `durable_end`, `last_commit_ts`, `prefix_digest`, and `terminal_frontier_digest`; verify each WAL file identity (`O_NOFOLLOW | O_CLOEXEC`, regular file, `(dev, ino)`), retain pinned read-only WAL FDs until completion to prevent `(dev, ino)` reuse (matching PR #977), and compute each lane's `LogicalSegmentAnchor` + `SegmentAnchorV9` (O(1) per lane).
+5. **Persist `FreezeStarted` (BEFORE Truncating Any WAL)**: matching V8's intent-before-mutation discipline, durably write a single coordinated `FreezeStarted` record to the PITR Manifest covering all 4 lanes' frozen boundaries (`sealed_end`, `LogicalSegmentAnchor`) **plus the deterministic successor switch plan** (`successor_memtable_id`, `successor_base_segment_id`, and each lane's `(successor_segment_id, successor_incarnation)`). Once `FreezeStarted` is durable, **resuming normal writes into the old generation is strictly forbidden**.
+6. **Truncate & `fsync` Frozen WALs**: re-verify each pinned WAL's file identity before `set_len(sealed_end)`, then truncate and `fsync` each lane's frozen WAL to `sealed_end`. If a crash occurs after only some lanes are truncated, recovery compares each lane's length against its persisted `sealed_end` and **idempotently completes** the remaining truncations.
+7. **Create Next-Generation V9 WALs**: create all 4 successor WAL files using the exact persisted `(successor_segment_id, successor_incarnation)` plan, write each V9 header (anchored to that lane's `SegmentAnchorV9`) and generation-zero `FRONTIER`, and complete required file and directory syncs.
+8. **Persist `GenerationInstalled` & `NewPitrMemtable`, Then Switch MemTable**: durably commit `GenerationInstalled` and `ManifestRecord::NewPitrMemtable { id: successor_memtable_id, segment_id: successor_base_segment_id }` (see existing `kv-engine/src/lsm_storage.rs:12364`; combining both into one atomic engine-manifest write is preferred when feasible), then switch the in-memory active `MemTable` pointer and move the old `MemTable` to the immutable queue.
+9. **Resume Commit Admission & Hand Off to Archive**: reopen commit admission so foreground writers resume immediately on the new generation, and enqueue the frozen generation onto the background Archive queue without waiting for archival to complete.
+
+### `GenerationInstalled` ↔ `NewPitrMemtable` Switch Recovery Protocol
+
+In existing V8 (`kv-engine/src/lsm_storage.rs:12364`), installing a rotated generation persists both the PITR Manifest transition and `ManifestRecord::NewPitrMemtable { id: new_memtable.id(), segment_id: successor_base }`. V9 persists the complete successor switch plan (`successor_memtable_id`, `successor_base_segment_id`, per-lane `successor_segment_id` and `successor_incarnation`) inside `FreezeStarted` and `GenerationInstalled` so restart always recovers a **unique 1:1 mapping** between `MemTable ID`, generation, and lane segments:
+
+- **Preferred write path**: combine `GenerationInstalled` and `ManifestRecord::NewPitrMemtable` into a single atomic engine-manifest append when the manifest envelope allows it.
+- **Crash after `FreezeStarted`, before `GenerationInstalled`**: complete any remaining lane truncations, reuse or recreate planned successor WALs with the exact persisted `(successor_segment_id, successor_incarnation)`, then persist `GenerationInstalled` and `ManifestRecord::NewPitrMemtable`.
+- **Crash after `GenerationInstalled`, before `ManifestRecord::NewPitrMemtable`**: recovery detects that the PITR Manifest installed `successor_base_segment_id` without a matching `NewPitrMemtable` record in the engine manifest, verifies every successor WAL matches the persisted switch plan, **idempotently appends** `ManifestRecord::NewPitrMemtable { id: successor_memtable_id, segment_id: successor_base_segment_id }`, keeps the prior generation as an immutable `MemTable`, and opens cleanly.
+- **Crash after `ManifestRecord::NewPitrMemtable`, before in-memory pointer switch**: both engine Manifest and PITR Manifest are already consistent; restart reconstructs the old generation as an immutable `MemTable` and mounts `successor_memtable_id` as the Active `MemTable`.
+
+### Spool Backpressure Headroom Reservation
+
+Extending `PitrSpoolAccountant` (`kv-engine/src/pitr/backpressure.rs`), foreground write backpressure **must engage at `spool_limit - reserved_headroom`** rather than waiting for 100% exhaustion. Reserved headroom must explicitly cover four critical operations so quota exhaustion can never deadlock archival or recovery:
+
+1. **Next-generation V9 WAL initialization** (headers, generation-zero `FRONTIER`s, and directory/metadata growth).
+2. **Archive temporary/staged files and PITR index workspace**.
+3. **Crash-recovery workspace** (truncation verification, successor recreation, and replay buffers).
+4. **Already-admitted, in-flight foreground writes** that must drain before rotation completes.
 
 **Explicit exclusions during Rotation**:
 
@@ -273,14 +291,32 @@ pub(crate) struct ArchiveSegmentMetadata {
     pub(crate) index_digest: [u8; 32],
     pub(crate) wal_bytes: u64,
     pub(crate) batch_count: u64,
-    /// `None` / omitted in canonical catalog representation for empty segments.
-    pub(crate) first_commit_ts: u64,
-    /// `None` / omitted in canonical catalog representation for empty segments.
-    pub(crate) last_commit_ts: u64,
+    pub(crate) first_commit_ts: Option<u64>,
+    pub(crate) last_commit_ts: Option<u64>,
 }
 ```
 
-(In the canonical catalog encoder, empty segments with `batch_count == 0` preserve existing `Option<u64>` invariants from `kv-engine/src/pitr/catalog.rs:175`.)
+Empty segments (`batch_count == 0`) store `first_commit_ts = None` and `last_commit_ts = None`, matching existing invariants in `kv-engine/src/pitr/catalog.rs:175`.
+
+### Archive Catalog Version Evolution (`VERSION_V3`)
+
+Existing `PITR_CATALOG_LOG` (`kv-engine/src/pitr/catalog.rs`) supports only `VERSION_V1 = 1` and `VERSION_V2 = 2`, requires physical `anchor.wal_digest == wal_digest` and `anchor.seal_digest == seal_digest` (`catalog.rs:172`), and replays chains using legacy `SegmentAnchor`. V9 introduces **`VERSION_V3 = 3`** (keeping `VERSION_V1`/`VERSION_V2` readable; pre-V9 readers fail closed on `VERSION_V3`) with a versioned chain anchor:
+
+```rust
+pub(crate) enum ArchiveChainAnchor {
+    Genesis { archive_epoch_id: ArchiveEpochId },
+    LegacySegment(SegmentAnchor),
+    LogicalSegmentV9(SegmentAnchorV9),
+}
+```
+
+Required Catalog v3 contracts:
+
+1. **V8 → V9 predecessor validation**: the first V9 segment following a V8 segment must carry `predecessor = ArchiveChainAnchor::LegacySegment(prev_v8.anchor)` and publish `anchor = ArchiveChainAnchor::LogicalSegmentV9(SegmentAnchorV9)`.
+2. **V9 → V9 logical chain validation**: consecutive V9 segments on lane `l` must satisfy `predecessor == ArchiveChainAnchor::LogicalSegmentV9(prev_v9.anchor)`, validated per `(timeline_id, archive_epoch_id, lane_id)`.
+3. **Physical archive object digest verification**: every Catalog v3 `ArchiveSegmentMetadata` continues to record physical `wal_digest` and `index_digest` (`SHA-256`), verified on both publication and restore — separating *logical chain identity* from *physical object integrity*.
+4. **`RetentionSnapshot`, `CoverageBreak`, and mixed-version restore**: `VERSION_V3` `RetentionSnapshot` stores `ArchiveChainAnchor` across mixed V8/V9 retained segments; `CoverageBreak` accepts `LogicalSegmentV9` boundary anchors; restore validates V8 and V9 segments under their respective rules within one epoch while preserving per-lane `archived_resolved_ts` watermarks (`min_l`).
+5. **Logical-anchor vs physical-digest conflict handling**: during idempotent retry or `PublicationUncertain` reconciliation, if a committed catalog entry already matches `(segment_id, logical_anchor_digest)` **and** has identical `(wal_digest, index_digest, wal_bytes, batch_count)`, return `AlreadyCommitted`. If `logical_anchor_digest` matches **but `wal_digest`, `index_digest`, or `wal_bytes` differs**, **fail closed** (abort reconciliation and enter `ReconciliationRequired`; never overwrite the catalog entry or mark the local WAL `Reclaimable`).
 
 ### Physical-Integrity Protection Timing Semantic Change
 
@@ -300,9 +336,24 @@ or explicitly evaluate the separate CPU/I/O cost of an out-of-scope physical com
 (which is **not** added to V9's default write path, preserving Hard Constraint #1: zero new hashing
 on the normal write path).
 
-### Archive Throughput Sizing
+### Archive Throughput Budget & Stability Criteria
 
-In PR #983, single-threaded full decode + BLAKE3 + SHA-256 ran at **~114 MiB/s**, whereas `4L2W` foreground throughput in PR #991 writes **`~472–513 MiB/s`** of WAL data. Therefore, the V9 streaming archiver must support bounded multi-threaded / per-lane parallel verification (reading sequentially from page cache while verifying frames/chunks across a bounded pool) so Archive keeps pace with foreground writes without saturating the local spool quota.
+In PR #983, single-threaded full decode + BLAKE3 + SHA-256 ran at **~114 MiB/s**, whereas `4L2W` foreground throughput in PR #991 writes **`~472–513 MiB/s`** of WAL data:
+
+| Verification Parallelism | Ideal Scan Capacity (at ~114 MiB/s per thread) | vs `4L2W` Foreground (~472–513 MiB/s) |
+| ---: | ---: | --- |
+| 2 | 228 MiB/s | Below foreground rate (backlog grows) |
+| 4 | 456 MiB/s | Marginal / may lag under bursts |
+| 6 | 684 MiB/s | Sustainable headroom |
+| 8 | 912 MiB/s | Comfortable catch-up headroom |
+
+Even one thread per lane (4 threads) may lag the `472–513 MiB/s` foreground rate. Therefore, the V9 streaming archiver must support **intra-lane parallel verification** (reading sequentially from the Linux page cache while verifying aligned frame chunks across a bounded worker pool) when needed so Archive sustains throughput above the foreground write rate.
+
+**PR 7 Archive stability acceptance criteria**:
+- Sustained archival throughput `>=` steady-state foreground WAL generation rate (with catch-up headroom after pauses).
+- Backlog slope (`d(unarchived_bytes)/dt`) `<= 0` over steady-state windows.
+- Bounded oldest unarchived generation age (no monotonic growth).
+- Stable spool utilization safely below `spool_limit - reserved_headroom`.
 
 ## 6. PITR Index Design (v1 Full Index; Future Sparse Index)
 
@@ -361,9 +412,11 @@ Extend `PitrManifestRecord` (`PITR_MANIFEST_FORMAT_VERSION = 12`, keeping v10 an
 | Crash Point | Recovery Behavior |
 | --- | --- |
 | Before `FreezeStarted` | Recover as ordinary Active WAL above manifest `ActiveBoundary` using embedded `FRONTIER` links and BLAKE3 prefix verification. |
-| After `FreezeStarted` (before `GenerationInstalled`) | Strictly verify each lane's frozen boundary against its pinned WAL file identity (`O_NOFOLLOW | O_CLOEXEC`, `(dev, ino)`), reject regression to an earlier `FRONTIER`, and complete next-generation creation. |
-| New WAL created but unpublished | Validate file identity, header, `SegmentAnchorV9`, and generation-zero `FRONTIER`; reuse if canonical or safely clean up and rebuild. |
-| After `GenerationInstalled` | Recover the new Active generation WALs and re-enqueue all unarchived frozen generations into Background Archive. |
+| After `FreezeStarted`, before `GenerationInstalled` (incl. partial-lane truncation) | Strictly verify each lane's frozen boundary against its pinned WAL file identity (`O_NOFOLLOW | O_CLOEXEC`, `(dev, ino)`), reject regression to an earlier `FRONTIER`, forbid resuming normal writes into the old generation, **idempotently finish remaining lane truncations** to persisted `sealed_end`, reuse/recreate successor WALs from the persisted switch plan, and commit `GenerationInstalled` + `NewPitrMemtable`. |
+| New WAL created but unpublished | Validate file identity, header, `SegmentAnchorV9`, `(successor_segment_id, successor_incarnation)` against the persisted switch plan, and generation-zero `FRONTIER`; reuse if canonical or safely clean up and rebuild. |
+| After `GenerationInstalled`, before `ManifestRecord::NewPitrMemtable` | Verify the installed generation WALs match the persisted switch plan, **idempotently append** `ManifestRecord::NewPitrMemtable { id: successor_memtable_id, segment_id: successor_base_segment_id }`, keep the prior generation as an immutable `MemTable`, and recover normally. |
+| After `ManifestRecord::NewPitrMemtable`, before in-memory pointer switch | Both engine Manifest and PITR Manifest agree; restart reconstructs the old generation as an immutable `MemTable` and mounts `successor_memtable_id` as the Active `MemTable`. |
+| After `GenerationInstalled` (fully published) | Recover the new Active generation WALs and re-enqueue all unarchived frozen generations into Background Archive. |
 | Archive half-written | Clean up or resume/discard temporary staged archive objects; segment remains `Frozen` / `Archiving` and local WAL stays retained. |
 | Catalog committed, Manifest not yet updated | Idempotently reconcile against `PITR_CATALOG_LOG` using `(segment_id, logical_anchor_digest)` and `wal_digest`, advancing Manifest to `Archived` without duplicating objects. |
 | Archive complete, MemTable not yet flushed | Retain local frozen WAL until the pinned `MemTable` finishes flushing to SSTs and `Reclaimable` is durably persisted. |
@@ -375,7 +428,7 @@ Extend `PitrManifestRecord` (`PITR_MANIFEST_FORMAT_VERSION = 12`, keeping v10 an
 2. **No frozen rollback**: once `FreezeStarted` is durable, a frozen WAL cannot roll back to an earlier `FRONTIER`.
 3. **Coordinated generation switch**: in v1 multi-lane V9, all lanes switch generations together via `FreezeStarted` / `GenerationInstalled`.
 4. **Safe reclamation**: no frozen WAL may be deleted until Archive commits to `PITR_CATALOG_LOG`, local flush/recovery dependencies clear, and `Reclaimable` is durably persisted.
-5. **Spool-quota-bounded decoupling**: even when Archive is paused, rotation and foreground writes proceed normally as long as local unarchived WAL bytes remain within the configured spool quota; backpressure engages only at the spool limit.
+5. **Spool-quota-bounded decoupling with reserved headroom**: even when Archive is paused, rotation and foreground writes proceed normally while unarchived WAL bytes remain below `spool_limit - reserved_headroom`; headroom is always reserved for next-generation WAL init, archive temp/index workspace, crash recovery, and already-admitted in-flight writes.
 6. **Recovery-point barrier semantics**: explicit `create_recovery_point` still waits for all required frozen segments to complete archival before publishing the recovery point.
 
 ## 8. Performance Targets
@@ -388,7 +441,7 @@ Extend `PitrManifestRecord` (`PITR_MANIFEST_FORMAT_VERSION = 12`, keeping v10 an
 | Short-run TPS (`E`, 2 s) | `351k` | **`390–400k`** |
 | Sustained TPS (`D_ext`, 45 s) | `276k` | **`310–350k`** |
 
-Throughput and pause figures above are **acceptance targets**, not deterministic guarantees. Background Archive still bears the necessary streaming CRC, BLAKE3, `SHA-256`, and indexing CPU cost; actual end-to-end gains must be verified by same-host Z3 A/B measurements in PR 7.
+Throughput and pause figures above are **acceptance targets**, not deterministic guarantees. **Background Archive still computes BLAKE3, `SHA-256`, and CRC** — direct savings come primarily from eliminating redundant reads, redundant processing, and independent seal-thread coordination, and net CPU savings depend on how tightly the Archive pipeline fuses those passes. Actual end-to-end gains and Archive stability metrics (sustained throughput, backlog slope, oldest unarchived generation age, spool utilization) must be verified by same-host Z3 A/B measurements in PR 7.
 
 ## 9. Alternatives & Legacy Fallback
 
@@ -406,8 +459,8 @@ Existing V5/V6/V7 and V8 (`flags <= 0x0003`) epochs remain readable and recovera
 | PR | Scope | Goal |
 | --- | --- | --- |
 | **1** | **RFC: V9 Lightweight Seal protocol** | Design alignment and approval (this RFC). |
-| **2** | **V9 Header, Logical Anchor & Compatibility** | Add `WAL_FORMAT_VERSION_V9`, `LogicalSegmentAnchor`, `SegmentAnchorV9`, V8→V9 handoff validation, and fail-closed legacy rejection. |
-| **3** | **Frozen Manifest State Machine** | Add Manifest v12 `FreezeStarted`, `GenerationInstalled`, lifecycle transitions, truncation-tail recovery, and pinned WAL FD protection. |
+| **2** | **V9 Header, Logical Anchor, Catalog v3 & Compatibility** | Add `WAL_FORMAT_VERSION_V9`, `LogicalSegmentAnchor`, `SegmentAnchorV9`, V8→V9 handoff validation, fail-closed legacy rejection, and **`PITR_CATALOG_LOG` `VERSION_V3`** (`ArchiveChainAnchor`, V8→V9/V9→V9 chain validation, `RetentionSnapshot`/`CoverageBreak`, and logical-vs-physical conflict handling). |
+| **3** | **Frozen Manifest & MemTable Switch State Machine** | Add Manifest v12 `FreezeStarted`-before-truncate ordering, persisted successor switch plan, `GenerationInstalled` ↔ `ManifestRecord::NewPitrMemtable` crash consistency, lifecycle transitions, truncation-tail recovery, pinned WAL FD protection, and Spool headroom reservation. |
 | **4** | **Multi-Lane Lightweight Rotation** | Implement O(lane count) 9-step rotation with zero `inc-seal`/`inc-aux` threads; verify continuous rotation and writes while Archive is paused within spool quota. |
 | **5** | **Streaming Archive Verification & Index Build** | Implement single-pass page-cache Archive pipeline (CRC, BLAKE3, `SHA-256`, full PITR index, `ArchiveSegmentMetadata`) with bounded parallelism. |
 | **6** | **Crash Recovery, PITR Restore & Fault Injection** | Cover all 8 crash-matrix points, `PublicationUncertain` reconciliation, corrupted-WAL rejection, mixed V8→V9 restore, and `create_recovery_point`. |
