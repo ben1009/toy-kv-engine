@@ -651,6 +651,9 @@ impl PitrArchiver {
                 crate::pitr::catalog::PitrCatalogRecord::CommitSegment { metadata } => {
                     ids.insert(metadata.key.segment_id.0);
                 }
+                crate::pitr::catalog::PitrCatalogRecord::CommitSegmentV9 { metadata } => {
+                    ids.insert(metadata.key.segment_id.0);
+                }
                 crate::pitr::catalog::PitrCatalogRecord::RetentionSnapshot(snapshot) => {
                     ids.extend(
                         snapshot
@@ -658,8 +661,15 @@ impl PitrArchiver {
                             .into_iter()
                             .map(|metadata| metadata.key.segment_id.0),
                     );
+                    ids.extend(
+                        snapshot
+                            .v9_segments
+                            .into_iter()
+                            .map(|metadata| metadata.key.segment_id.0),
+                    );
                 }
-                crate::pitr::catalog::PitrCatalogRecord::CoverageBreak(_) => {}
+                crate::pitr::catalog::PitrCatalogRecord::CoverageBreak(_)
+                | crate::pitr::catalog::PitrCatalogRecord::CoverageBreakV9(_) => {}
             }
         }
 
@@ -741,7 +751,9 @@ impl PitrArchiver {
                 .segments
                 .iter()
                 .any(|metadata| metadata == expected),
-            crate::pitr::catalog::PitrCatalogRecord::CoverageBreak(_) => false,
+            crate::pitr::catalog::PitrCatalogRecord::CoverageBreak(_)
+            | crate::pitr::catalog::PitrCatalogRecord::CommitSegmentV9 { .. }
+            | crate::pitr::catalog::PitrCatalogRecord::CoverageBreakV9(_) => false,
         }))
     }
 }

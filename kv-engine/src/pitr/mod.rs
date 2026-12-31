@@ -169,6 +169,38 @@ pub(crate) enum ChainAnchor {
     Segment(SegmentAnchor),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub(crate) struct SegmentAnchorV9 {
+    pub(crate) segment_id: SegmentId,
+    pub(crate) logical_anchor_digest: [u8; 32],
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ArchiveChainAnchor {
+    Genesis { archive_epoch_id: ArchiveEpochId },
+    LegacySegment(SegmentAnchor),
+    LogicalSegmentV9(SegmentAnchorV9),
+}
+
+impl From<ChainAnchor> for ArchiveChainAnchor {
+    fn from(anchor: ChainAnchor) -> Self {
+        match anchor {
+            ChainAnchor::Genesis { archive_epoch_id } => Self::Genesis { archive_epoch_id },
+            ChainAnchor::Segment(segment) => Self::LegacySegment(segment),
+        }
+    }
+}
+
+impl ArchiveChainAnchor {
+    pub(crate) const fn as_legacy(self) -> Option<ChainAnchor> {
+        match self {
+            Self::Genesis { archive_epoch_id } => Some(ChainAnchor::Genesis { archive_epoch_id }),
+            Self::LegacySegment(segment) => Some(ChainAnchor::Segment(segment)),
+            Self::LogicalSegmentV9(_) => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct CommitTimeHighWater {
     pub(crate) archive_epoch_id: ArchiveEpochId,

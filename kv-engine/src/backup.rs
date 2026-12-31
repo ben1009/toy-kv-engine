@@ -1990,6 +1990,10 @@ impl BackupRepository {
                     snapshot.segments.as_slice()
                 }
                 crate::pitr::catalog::PitrCatalogRecord::CoverageBreak(_) => &[],
+                crate::pitr::catalog::PitrCatalogRecord::CommitSegmentV9 { .. }
+                | crate::pitr::catalog::PitrCatalogRecord::CoverageBreakV9(_) => {
+                    bail!("v9 PITR catalog records are not supported by backup verification yet")
+                }
             };
             for metadata in candidates {
                 if let Some(selector) = options.selector
@@ -2248,6 +2252,10 @@ impl BackupRepository {
                     snapshot.segments
                 }
                 crate::pitr::catalog::PitrCatalogRecord::CoverageBreak(_) => Vec::new(),
+                crate::pitr::catalog::PitrCatalogRecord::CommitSegmentV9 { .. }
+                | crate::pitr::catalog::PitrCatalogRecord::CoverageBreakV9(_) => {
+                    bail!("v9 PITR catalog records are not supported by archive GC yet")
+                }
             };
             for metadata in segments {
                 referenced.insert(crate::pitr::archive::archive_object_name(
@@ -2353,6 +2361,10 @@ impl BackupRepository {
                     segments.extend(&snapshot.segments);
                 }
                 crate::pitr::catalog::PitrCatalogRecord::CoverageBreak(_) => {}
+                crate::pitr::catalog::PitrCatalogRecord::CommitSegmentV9 { .. }
+                | crate::pitr::catalog::PitrCatalogRecord::CoverageBreakV9(_) => {
+                    bail!("v9 PITR catalog records are not supported by base interval loading yet")
+                }
             }
         }
 
@@ -2787,6 +2799,10 @@ impl BackupRepository {
                     segments.extend(snapshot.segments.iter().cloned());
                     breaks.extend(snapshot.breaks.iter().cloned());
                 }
+                crate::pitr::catalog::PitrCatalogRecord::CommitSegmentV9 { .. }
+                | crate::pitr::catalog::PitrCatalogRecord::CoverageBreakV9(_) => {
+                    bail!("v9 PITR catalog records are not supported by retention compaction yet")
+                }
             }
         }
         let repository_id = repository_id.ok_or_else(|| anyhow!("PITR catalog is empty"))?;
@@ -2935,6 +2951,9 @@ impl BackupRepository {
             oldest_advertised_commit_ts,
             backup_catalog_high_water,
             backup_catalog_digest,
+            v9_chain_starts: Vec::new(),
+            v9_segments: Vec::new(),
+            v9_breaks: Vec::new(),
         };
         let successor = crate::pitr::catalog::encode_catalog(&[
             crate::pitr::catalog::PitrCatalogRecord::RetentionSnapshot(snapshot),
@@ -3539,6 +3558,10 @@ impl BackupRepository {
                     }));
                 }
                 crate::pitr::catalog::PitrCatalogRecord::CoverageBreak(_) => {}
+                crate::pitr::catalog::PitrCatalogRecord::CommitSegmentV9 { .. }
+                | crate::pitr::catalog::PitrCatalogRecord::CoverageBreakV9(_) => {
+                    bail!("v9 PITR catalog records are not supported by restore yet")
+                }
             }
         }
         segments.sort_by_key(|metadata| metadata.key.segment_id.0);

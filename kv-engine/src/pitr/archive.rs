@@ -3372,6 +3372,9 @@ mod tests {
                 oldest_advertised_commit_ts: None,
                 backup_catalog_high_water: 0,
                 backup_catalog_digest: [0; 32],
+                v9_chain_starts: Vec::new(),
+                v9_segments: Vec::new(),
+                v9_breaks: Vec::new(),
             });
         let bytes = crate::pitr::catalog::encode_catalog(&[snapshot]).unwrap();
         let mut catalog = PitrArchiveCatalog::open(bytes).unwrap();
@@ -3617,6 +3620,9 @@ mod tests {
                 oldest_advertised_commit_ts: Some(10),
                 backup_catalog_high_water: 0,
                 backup_catalog_digest: [0; 32],
+                v9_chain_starts: Vec::new(),
+                v9_segments: Vec::new(),
+                v9_breaks: Vec::new(),
             },
         );
         let snap_bytes = crate::pitr::catalog::encode_catalog(&[snapshot]).unwrap();
