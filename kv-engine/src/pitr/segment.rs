@@ -252,8 +252,12 @@ impl PitrSegmentManager {
 
             if segment_id == active_segment_id {
                 ensure!(
-                    obligation.state == crate::pitr::manifest::ObligationState::Sealing,
-                    "only a Sealing obligation may name the active segment"
+                    matches!(
+                        obligation.state,
+                        crate::pitr::manifest::ObligationState::Sealing
+                            | crate::pitr::manifest::ObligationState::Freezing
+                    ),
+                    "only a Sealing or Freezing obligation may name the active segment"
                 );
                 ensure!(
                     manager.pending_successor.is_none(),
@@ -284,10 +288,13 @@ impl PitrSegmentManager {
                 "recovered PITR obligation is newer than the active segment"
             );
             let (state, archive_pin) = match obligation.state {
-                crate::pitr::manifest::ObligationState::Sealing => {
-                    anyhow::bail!("non-active PITR obligation is still Sealing")
+                crate::pitr::manifest::ObligationState::Sealing
+                | crate::pitr::manifest::ObligationState::Freezing => {
+                    anyhow::bail!("non-active PITR obligation is still Sealing or Freezing")
                 }
-                crate::pitr::manifest::ObligationState::Sealed => (SegmentState::Sealed, true),
+                crate::pitr::manifest::ObligationState::Sealed
+                | crate::pitr::manifest::ObligationState::Frozen
+                | crate::pitr::manifest::ObligationState::Archiving => (SegmentState::Sealed, true),
                 crate::pitr::manifest::ObligationState::Archived => (SegmentState::Archived, true),
                 crate::pitr::manifest::ObligationState::Reclaimable => {
                     (SegmentState::Reclaimable, false)
@@ -525,7 +532,10 @@ impl PitrSegmentManager {
         for (&segment_id, previous_obligation) in &previous_obligations {
             if let Some(obligation) = current.get(&segment_id) {
                 if segment_id == self.active_segment_id
-                    && obligation.state != ObligationState::Sealing
+                    && !matches!(
+                        obligation.state,
+                        ObligationState::Sealing | ObligationState::Freezing
+                    )
                 {
                     self.record_sealed(
                         segment_id,
@@ -543,15 +553,20 @@ impl PitrSegmentManager {
                     .get_mut(&segment_id)
                     .expect("adopted obligation exists");
                 segment.state = match obligation.state {
-                    ObligationState::Sealing => SegmentState::Sealing,
-                    ObligationState::Sealed => SegmentState::Sealed,
+                    ObligationState::Sealing | ObligationState::Freezing => SegmentState::Sealing,
+                    ObligationState::Sealed
+                    | ObligationState::Frozen
+                    | ObligationState::Archiving => SegmentState::Sealed,
                     ObligationState::Archived => SegmentState::Archived,
                     ObligationState::Reclaimable => SegmentState::Reclaimable,
                     ObligationState::Abandoned => SegmentState::Abandoned,
                 };
                 segment.archive_pin = matches!(
                     obligation.state,
-                    ObligationState::Sealed | ObligationState::Archived
+                    ObligationState::Sealed
+                        | ObligationState::Frozen
+                        | ObligationState::Archiving
+                        | ObligationState::Archived
                 );
                 segment.logical_length = obligation.logical_length;
                 segment.source_spool_bytes =
@@ -559,7 +574,11 @@ impl PitrSegmentManager {
                 segment.successor_segment_id = Some(obligation.successor_segment_id);
                 if !matches!(
                     obligation.state,
-                    ObligationState::Sealing | ObligationState::Sealed
+                    ObligationState::Sealing
+                        | ObligationState::Sealed
+                        | ObligationState::Freezing
+                        | ObligationState::Frozen
+                        | ObligationState::Archiving
                 ) {
                     reconciliation.logical_releases.push(segment_id);
                 }
@@ -1515,6 +1534,7 @@ mod tests {
             logical_length: 4096,
             wal_format: PitrWalFormat::V7,
             immutable_boundary: None,
+            v9_frozen_boundary: None,
             migration_successor_boundary: None,
             lane_id: 0,
             sealed_resolved_commit_ts: None,
@@ -1525,6 +1545,7 @@ mod tests {
             logical_length: 4096,
             wal_format: PitrWalFormat::V7,
             immutable_boundary: None,
+            v9_frozen_boundary: None,
             migration_successor_boundary: None,
             lane_id: 0,
             sealed_resolved_commit_ts: None,
@@ -1672,6 +1693,7 @@ mod tests {
                 logical_length: 8192,
                 wal_format: crate::pitr::manifest::PitrWalFormat::LegacyV5V6,
                 immutable_boundary: None,
+                v9_frozen_boundary: None,
                 migration_successor_boundary: None,
                 lane_id: 0,
                 sealed_resolved_commit_ts: None,
@@ -1707,6 +1729,7 @@ mod tests {
                 logical_length: 8192,
                 wal_format: crate::pitr::manifest::PitrWalFormat::LegacyV5V6,
                 immutable_boundary: None,
+                v9_frozen_boundary: None,
                 migration_successor_boundary: None,
                 lane_id: 0,
                 sealed_resolved_commit_ts: None,
@@ -1734,6 +1757,7 @@ mod tests {
                 logical_length: 8192,
                 wal_format: crate::pitr::manifest::PitrWalFormat::LegacyV5V6,
                 immutable_boundary: None,
+                v9_frozen_boundary: None,
                 migration_successor_boundary: None,
                 lane_id: 0,
                 sealed_resolved_commit_ts: None,
@@ -1762,6 +1786,7 @@ mod tests {
                 logical_length: 8192,
                 wal_format: crate::pitr::manifest::PitrWalFormat::LegacyV5V6,
                 immutable_boundary: None,
+                v9_frozen_boundary: None,
                 migration_successor_boundary: None,
                 lane_id: 0,
                 sealed_resolved_commit_ts: None,
@@ -1802,6 +1827,7 @@ mod tests {
                 logical_length: 8192,
                 wal_format: crate::pitr::manifest::PitrWalFormat::LegacyV5V6,
                 immutable_boundary: None,
+                v9_frozen_boundary: None,
                 migration_successor_boundary: None,
                 lane_id: 0,
                 sealed_resolved_commit_ts: None,
@@ -1829,6 +1855,7 @@ mod tests {
                 logical_length: 8192,
                 wal_format: crate::pitr::manifest::PitrWalFormat::LegacyV5V6,
                 immutable_boundary: None,
+                v9_frozen_boundary: None,
                 migration_successor_boundary: None,
                 lane_id: 0,
                 sealed_resolved_commit_ts: None,
@@ -1862,6 +1889,7 @@ mod tests {
                 logical_length: 4096,
                 wal_format: crate::pitr::manifest::PitrWalFormat::LegacyV5V6,
                 immutable_boundary: None,
+                v9_frozen_boundary: None,
                 migration_successor_boundary: None,
                 lane_id: 0,
                 sealed_resolved_commit_ts: None,

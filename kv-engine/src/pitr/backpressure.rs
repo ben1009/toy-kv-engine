@@ -16,15 +16,80 @@ pub(crate) struct SpoolReservation {
     pub(crate) kind: ReservationKind,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HeadroomCategory {
+    NextGenWalInit,
+    ArchiveWorkspace,
+    CrashRecovery,
+    InflightDrain,
+}
+
+impl HeadroomCategory {
+    const fn index(self) -> usize {
+        match self {
+            Self::NextGenWalInit => 0,
+            Self::ArchiveWorkspace => 1,
+            Self::CrashRecovery => 2,
+            Self::InflightDrain => 3,
+        }
+    }
+}
+
+/// Explicit four-category spool headroom reservation for V9 lightweight
+/// rotation (RFC 042 §4). Foreground writes backpressure at
+/// `limit - total_bytes()`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct V9SpoolHeadroom {
+    pub(crate) next_gen_wal_init_bytes: u64,
+    pub(crate) archive_workspace_bytes: u64,
+    pub(crate) crash_recovery_bytes: u64,
+    pub(crate) inflight_drain_bytes: u64,
+}
+
+impl V9SpoolHeadroom {
+    pub(crate) fn validate(self) -> Result<()> {
+        ensure!(
+            self.next_gen_wal_init_bytes > 0
+                && self.archive_workspace_bytes > 0
+                && self.crash_recovery_bytes > 0
+                && self.inflight_drain_bytes > 0,
+            "V9 spool headroom categories must all be nonzero"
+        );
+        let _ = self.total_bytes()?;
+
+        Ok(())
+    }
+
+    pub(crate) fn total_bytes(self) -> Result<u64> {
+        self.next_gen_wal_init_bytes
+            .checked_add(self.archive_workspace_bytes)
+            .and_then(|sum| sum.checked_add(self.crash_recovery_bytes))
+            .and_then(|sum| sum.checked_add(self.inflight_drain_bytes))
+            .ok_or_else(|| anyhow::anyhow!("V9 spool headroom total overflows"))
+    }
+
+    pub(crate) const fn budget_for(self, category: HeadroomCategory) -> u64 {
+        match category {
+            HeadroomCategory::NextGenWalInit => self.next_gen_wal_init_bytes,
+            HeadroomCategory::ArchiveWorkspace => self.archive_workspace_bytes,
+            HeadroomCategory::CrashRecovery => self.crash_recovery_bytes,
+            HeadroomCategory::InflightDrain => self.inflight_drain_bytes,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ReservationKind {
     Batch,
     Segment,
     Maintenance,
+    Headroom(HeadroomCategory),
 }
 #[derive(Debug)]
 struct SpoolState {
     next_id: u64,
     used_bytes: u64,
+    foreground_used_bytes: u64,
+    headroom_used_bytes: [u64; 4],
     logical_used_bytes: u64,
     maintenance_reserved: bool,
     admission_open: bool,
@@ -36,6 +101,7 @@ pub(crate) struct PitrSpoolAccountant {
     logical_limit: u64,
     limit: u64,
     maintenance_bytes: u64,
+    v9_headroom: Option<V9SpoolHeadroom>,
     state: Mutex<SpoolState>,
 }
 impl PitrSpoolAccountant {
@@ -49,9 +115,12 @@ impl PitrSpoolAccountant {
             logical_limit,
             limit,
             maintenance_bytes,
+            v9_headroom: None,
             state: Mutex::new(SpoolState {
                 next_id: 1,
                 used_bytes: 0,
+                foreground_used_bytes: 0,
+                headroom_used_bytes: [0; 4],
                 logical_used_bytes: 0,
                 maintenance_reserved: false,
                 admission_open: true,
@@ -60,11 +129,110 @@ impl PitrSpoolAccountant {
         })
     }
 
+    /// Construct a spool accountant with explicit four-category V9 headroom
+    /// reservations so foreground quota saturation can never starve next-gen
+    /// WAL init, archive workspace, crash recovery, or in-flight drain.
+    pub(crate) fn with_v9_headroom(
+        logical_limit: u64,
+        limit: u64,
+        headroom: V9SpoolHeadroom,
+    ) -> Result<Self> {
+        headroom.validate()?;
+        let total_headroom = headroom.total_bytes()?;
+        ensure!(
+            logical_limit > 0 && limit > 0 && total_headroom < limit,
+            "V9 spool headroom leaves no foreground quota"
+        );
+
+        Ok(Self {
+            logical_limit,
+            limit,
+            maintenance_bytes: total_headroom,
+            v9_headroom: Some(headroom),
+            state: Mutex::new(SpoolState {
+                next_id: 1,
+                used_bytes: 0,
+                foreground_used_bytes: 0,
+                headroom_used_bytes: [0; 4],
+                logical_used_bytes: 0,
+                maintenance_reserved: false,
+                admission_open: true,
+                reservations: BTreeMap::new(),
+            }),
+        })
+    }
+
+    pub(crate) fn v9_headroom(&self) -> Option<V9SpoolHeadroom> {
+        self.v9_headroom
+    }
+
+    pub(crate) fn reserve_headroom(
+        &self,
+        category: HeadroomCategory,
+        bytes: u64,
+    ) -> Result<SpoolReservation> {
+        let headroom = self
+            .v9_headroom
+            .ok_or_else(|| anyhow::anyhow!("V9 spool headroom is not configured"))?;
+        ensure!(bytes > 0, "PITR headroom reservation must be nonzero");
+        let mut state = self.state.lock();
+        let idx = category.index();
+        let next_cat = state.headroom_used_bytes[idx]
+            .checked_add(bytes)
+            .ok_or_else(|| anyhow::anyhow!("V9 headroom category accounting overflow"))?;
+        ensure!(
+            next_cat <= headroom.budget_for(category),
+            "V9 headroom category {category:?} budget exceeded"
+        );
+        let next_used = state
+            .used_bytes
+            .checked_add(bytes)
+            .ok_or_else(|| anyhow::anyhow!("PITR spool accounting overflow"))?;
+        ensure!(next_used <= self.limit, "PITR spool limit exceeded");
+        let id = state.next_id;
+        state.next_id = state
+            .next_id
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("PITR reservation ID exhausted"))?;
+        let kind = ReservationKind::Headroom(category);
+        state.headroom_used_bytes[idx] = next_cat;
+        state.used_bytes = next_used;
+        state.reservations.insert(
+            id,
+            SpoolReservation {
+                id,
+                logical_bytes: 0,
+                bytes,
+                kind,
+            },
+        );
+
+        Ok(SpoolReservation {
+            id,
+            logical_bytes: 0,
+            bytes,
+            kind,
+        })
+    }
+
+    pub(crate) fn headroom_remaining_bytes(&self, category: HeadroomCategory) -> u64 {
+        let Some(headroom) = self.v9_headroom else {
+            return 0;
+        };
+        let state = self.state.lock();
+        headroom
+            .budget_for(category)
+            .saturating_sub(state.headroom_used_bytes[category.index()])
+    }
+
     pub(crate) fn reserve(&self, bytes: u64, kind: ReservationKind) -> Result<SpoolReservation> {
         ensure!(
             kind != ReservationKind::Batch,
             "batch reservations must include logical WAL bytes"
         );
+        if let ReservationKind::Headroom(category) = kind {
+            return self.reserve_headroom(category, bytes);
+        }
 
         self.reserve_with_logical(0, bytes, kind)
     }
@@ -97,6 +265,10 @@ impl PitrSpoolAccountant {
         );
         if kind == ReservationKind::Maintenance {
             ensure!(
+                self.v9_headroom.is_none(),
+                "V9 spool headroom replaces legacy Maintenance reservations"
+            );
+            ensure!(
                 !state.maintenance_reserved,
                 "PITR maintenance reserve is already held"
             );
@@ -109,15 +281,28 @@ impl PitrSpoolAccountant {
             .used_bytes
             .checked_add(bytes)
             .ok_or_else(|| anyhow::anyhow!("PITR spool accounting overflow"))?;
-        let user_limit = if state.maintenance_reserved {
-            self.limit
+        if self.v9_headroom.is_some() {
+            let fg_limit = self.limit.saturating_sub(self.maintenance_bytes);
+            let next_fg = state
+                .foreground_used_bytes
+                .checked_add(bytes)
+                .ok_or_else(|| anyhow::anyhow!("PITR foreground accounting overflow"))?;
+            ensure!(
+                next_fg <= fg_limit,
+                "PITR V9 reserved headroom is not available for foreground writes"
+            );
+            state.foreground_used_bytes = next_fg;
         } else {
-            self.limit.saturating_sub(self.maintenance_bytes)
-        };
-        ensure!(
-            next <= user_limit || kind == ReservationKind::Maintenance,
-            "PITR maintenance headroom is not reserved"
-        );
+            let user_limit = if state.maintenance_reserved {
+                self.limit
+            } else {
+                self.limit.saturating_sub(self.maintenance_bytes)
+            };
+            ensure!(
+                next <= user_limit || kind == ReservationKind::Maintenance,
+                "PITR maintenance headroom is not reserved"
+            );
+        }
         let id = state.next_id;
         state.next_id = state
             .next_id
@@ -160,8 +345,24 @@ impl PitrSpoolAccountant {
             state.used_bytes >= reservation.bytes,
             "PITR spool accounting underflow"
         );
-        if reservation.kind == ReservationKind::Maintenance {
-            state.maintenance_reserved = false;
+        match reservation.kind {
+            ReservationKind::Maintenance => {
+                state.maintenance_reserved = false;
+            }
+            ReservationKind::Headroom(category) => {
+                let idx = category.index();
+                state.headroom_used_bytes[idx] = state.headroom_used_bytes[idx]
+                    .checked_sub(reservation.bytes)
+                    .ok_or_else(|| anyhow::anyhow!("V9 headroom accounting underflow"))?;
+            }
+            ReservationKind::Batch | ReservationKind::Segment => {
+                if self.v9_headroom.is_some() {
+                    state.foreground_used_bytes = state
+                        .foreground_used_bytes
+                        .checked_sub(reservation.bytes)
+                        .ok_or_else(|| anyhow::anyhow!("PITR foreground accounting underflow"))?;
+                }
+            }
         }
         state.used_bytes -= reservation.bytes;
         state.logical_used_bytes = state
@@ -202,6 +403,12 @@ impl PitrSpoolAccountant {
 
     pub(crate) fn remaining_bytes(&self) -> u64 {
         let state = self.state.lock();
+        if self.v9_headroom.is_some() {
+            return self
+                .limit
+                .saturating_sub(self.maintenance_bytes)
+                .saturating_sub(state.foreground_used_bytes);
+        }
         let user_limit = if state.maintenance_reserved {
             self.limit
         } else {
@@ -802,5 +1009,75 @@ mod tests {
         assert_eq!(coordinator.state(), SealBoundaryState::AdmissionOpen);
         assert!(accounting.admission_is_open());
         assert!(sequencer.commit_admission_is_open());
+    }
+
+    #[test]
+    fn v9_spool_headroom_isolates_four_categories_from_foreground() {
+        let bad = V9SpoolHeadroom {
+            next_gen_wal_init_bytes: 0,
+            archive_workspace_bytes: 10,
+            crash_recovery_bytes: 10,
+            inflight_drain_bytes: 10,
+        };
+        assert!(PitrSpoolAccountant::with_v9_headroom(100, 100, bad).is_err());
+
+        let headroom = V9SpoolHeadroom {
+            next_gen_wal_init_bytes: 10,
+            archive_workspace_bytes: 20,
+            crash_recovery_bytes: 15,
+            inflight_drain_bytes: 5,
+        };
+        // Total headroom == limit leaves zero foreground quota.
+        assert!(PitrSpoolAccountant::with_v9_headroom(100, 50, headroom).is_err());
+
+        let acc = PitrSpoolAccountant::with_v9_headroom(200, 100, headroom).unwrap();
+        assert_eq!(acc.v9_headroom(), Some(headroom));
+        assert_eq!(acc.remaining_bytes(), 50);
+
+        // Foreground writes saturate at limit - total_headroom (50).
+        let fg = acc.reserve_batch(40, 50).unwrap();
+        assert_eq!(acc.remaining_bytes(), 0);
+        assert!(acc.reserve_batch(1, 1).is_err());
+        assert!(acc.reserve(50, ReservationKind::Maintenance).is_err());
+
+        // All four headroom categories remain independently reservable while foreground is full.
+        let h_wal = acc
+            .reserve_headroom(HeadroomCategory::NextGenWalInit, 10)
+            .unwrap();
+        assert!(
+            acc.reserve_headroom(HeadroomCategory::NextGenWalInit, 1)
+                .is_err()
+        );
+        let h_arch = acc
+            .reserve_headroom(HeadroomCategory::ArchiveWorkspace, 20)
+            .unwrap();
+        let h_rec = acc
+            .reserve_headroom(HeadroomCategory::CrashRecovery, 15)
+            .unwrap();
+        let h_drain = acc
+            .reserve_headroom(HeadroomCategory::InflightDrain, 5)
+            .unwrap();
+        assert_eq!(acc.used_bytes(), 100);
+        assert_eq!(acc.remaining_bytes(), 0);
+        assert_eq!(
+            acc.headroom_remaining_bytes(HeadroomCategory::ArchiveWorkspace),
+            0
+        );
+
+        // Releasing headroom restores only that category, never foreground quota.
+        acc.release(h_arch).unwrap();
+        assert_eq!(
+            acc.headroom_remaining_bytes(HeadroomCategory::ArchiveWorkspace),
+            20
+        );
+        assert_eq!(acc.remaining_bytes(), 0);
+        assert!(acc.reserve_batch(1, 1).is_err());
+
+        acc.release(h_wal).unwrap();
+        acc.release(h_rec).unwrap();
+        acc.release(h_drain).unwrap();
+        acc.release(fg).unwrap();
+        assert_eq!(acc.used_bytes(), 0);
+        assert_eq!(acc.remaining_bytes(), 50);
     }
 }

@@ -363,6 +363,143 @@ impl WalV9Header {
     }
 }
 
+/// Pinned read-only handle guarding a V9 WAL file's `(dev, ino)` identity
+/// against replacement or inode reuse across live freeze/truncation and
+/// post-restart recovery (RFC 042 §4).
+#[cfg(unix)]
+pub(crate) struct PinnedV9WalFile {
+    file: std::fs::File,
+    dev: u64,
+    ino: u64,
+    header: WalV9Header,
+}
+
+#[cfg(unix)]
+impl PinnedV9WalFile {
+    /// Open `path` with `O_NOFOLLOW | O_CLOEXEC`, verify it is a regular file
+    /// whose 4 KiB header matches `expected_header`, and retain the read-only
+    /// FD until dropped so the inode cannot be recycled.
+    pub(crate) fn open_and_pin(
+        path: &std::path::Path,
+        expected_header: &WalV9Header,
+    ) -> Result<Self> {
+        use std::io::Read;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)?;
+        let metadata = file.metadata()?;
+        ensure!(
+            metadata.file_type().is_file(),
+            "v9 WAL path {} is not a regular file",
+            path.display()
+        );
+        let mut header_bytes = [0_u8; WAL_V9_HEADER_LEN];
+        file.read_exact(&mut header_bytes)?;
+        let header = WalV9Header::decode(&header_bytes)?;
+        ensure!(
+            header == *expected_header,
+            "v9 WAL header identity mismatch at {}",
+            path.display()
+        );
+
+        Ok(Self {
+            file,
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            header,
+        })
+    }
+
+    /// Post-restart entry point: reopen a frozen V9 WAL without following
+    /// symlinks, verify regular-file type and header identity, and fail closed
+    /// if the file is shorter than `sealed_end`.
+    pub(crate) fn reopen_and_verify_frozen(
+        path: &std::path::Path,
+        expected_header: &WalV9Header,
+        sealed_end: u64,
+    ) -> Result<Self> {
+        Self::validate_sealed_end(sealed_end)?;
+        let pinned = Self::open_and_pin(path, expected_header)?;
+        let len = pinned.file.metadata()?.len();
+        ensure!(
+            len >= sealed_end,
+            "frozen v9 WAL at {} is shorter than sealed_end ({len} < {sealed_end})",
+            path.display()
+        );
+
+        Ok(pinned)
+    }
+
+    pub(crate) fn device_inode(&self) -> (u64, u64) {
+        (self.dev, self.ino)
+    }
+
+    pub(crate) fn header(&self) -> WalV9Header {
+        self.header
+    }
+
+    /// Enforce RFC 042 §4 three-case truncation bounds via a verified writable
+    /// FD opened with `O_NOFOLLOW | O_CLOEXEC`. Never grows a short file.
+    pub(crate) fn truncate_and_sync_to_sealed_end(
+        &self,
+        path: &std::path::Path,
+        sealed_end: u64,
+    ) -> Result<()> {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+        Self::validate_sealed_end(sealed_end)?;
+        let writable = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)?;
+        let before = writable.metadata()?;
+        ensure!(
+            before.file_type().is_file(),
+            "v9 WAL path {} is not a regular file",
+            path.display()
+        );
+        ensure!(
+            (before.dev(), before.ino()) == (self.dev, self.ino),
+            "v9 WAL file identity changed before truncation at {}",
+            path.display()
+        );
+        let len = before.len();
+        ensure!(
+            len >= sealed_end,
+            "v9 WAL at {} is shorter than sealed_end ({len} < {sealed_end})",
+            path.display()
+        );
+        if len > sealed_end {
+            writable.set_len(sealed_end)?;
+        }
+        writable.sync_all()?;
+        let after = writable.metadata()?;
+        ensure!(
+            (after.dev(), after.ino()) == (self.dev, self.ino) && after.len() == sealed_end,
+            "v9 WAL file identity or length changed after truncation at {}",
+            path.display()
+        );
+
+        Ok(())
+    }
+
+    fn validate_sealed_end(sealed_end: u64) -> Result<()> {
+        let min_sealed_end = (WAL_V9_HEADER_LEN + WAL_V9_FRAME_LEN) as u64;
+        ensure!(
+            sealed_end >= min_sealed_end
+                && sealed_end.is_multiple_of(WAL_V9_FRAME_LEN as u64)
+                && sealed_end <= crate::wal::MAX_WAL_FILE_SIZE,
+            "invalid v9 sealed_end {sealed_end}"
+        );
+
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -688,5 +825,91 @@ mod tests {
             header.logical_anchor_digest(&a_frontier).unwrap(),
             base_digest
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pinned_v9_wal_enforces_truncate_bounds_and_file_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal_path = dir.path().join("pitr-00000000000000000000.wal");
+        let epoch = ArchiveEpochId([0x22; 16]);
+        let header = WalV9Header {
+            timeline_id: TimelineId([0x11; 16]),
+            archive_epoch_id: epoch,
+            segment_id: SegmentId(0),
+            predecessor: ArchiveChainAnchor::Genesis {
+                archive_epoch_id: epoch,
+            },
+            incarnation: [0x33; 16],
+            flags: WAL_V8_HEADER_FLAG_PACKED_DATA,
+            lane_id: 0,
+            lane_count: 0,
+        };
+        let sealed_end = 3 * WAL_V9_FRAME_LEN as u64;
+        let mut initial = vec![0xaa; 5 * WAL_V9_FRAME_LEN];
+        initial[..WAL_V9_HEADER_LEN].copy_from_slice(&header.encode().unwrap());
+        std::fs::write(&wal_path, &initial).unwrap();
+
+        // Case 1: len > sealed_end truncates and syncs.
+        let pinned = PinnedV9WalFile::open_and_pin(&wal_path, &header).unwrap();
+        pinned
+            .truncate_and_sync_to_sealed_end(&wal_path, sealed_end)
+            .unwrap();
+        assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), sealed_end);
+
+        // Case 2: len == sealed_end succeeds idempotently.
+        pinned
+            .truncate_and_sync_to_sealed_end(&wal_path, sealed_end)
+            .unwrap();
+        assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), sealed_end);
+
+        // Post-restart reopen verifies header and length idempotently.
+        let reopened =
+            PinnedV9WalFile::reopen_and_verify_frozen(&wal_path, &header, sealed_end).unwrap();
+        assert_eq!(reopened.header(), header);
+        assert_eq!(reopened.device_inode(), pinned.device_inode());
+
+        // Case 3: len < sealed_end fails closed and never extends the file.
+        let short_end = 4 * WAL_V9_FRAME_LEN as u64;
+        assert!(
+            reopened
+                .truncate_and_sync_to_sealed_end(&wal_path, short_end)
+                .is_err()
+        );
+        assert!(PinnedV9WalFile::reopen_and_verify_frozen(&wal_path, &header, short_end).is_err());
+        assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), sealed_end);
+
+        // Header mismatch rejected on reopen.
+        let mut wrong_header = header;
+        wrong_header.incarnation[0] ^= 1;
+        assert!(
+            PinnedV9WalFile::reopen_and_verify_frozen(&wal_path, &wrong_header, sealed_end)
+                .is_err()
+        );
+
+        // Replacement file (new inode) rejected without modifying replacement contents.
+        let replacement_bytes = vec![0xbb; 5 * WAL_V9_FRAME_LEN];
+        std::fs::remove_file(&wal_path).unwrap();
+        std::fs::write(&wal_path, &replacement_bytes).unwrap();
+        assert!(
+            pinned
+                .truncate_and_sync_to_sealed_end(&wal_path, sealed_end)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&wal_path).unwrap(), replacement_bytes);
+
+        // Symlink replacement rejected without modifying target file.
+        let target_path = dir.path().join("target.wal");
+        let target_bytes = vec![0xcc; 5 * WAL_V9_FRAME_LEN];
+        std::fs::write(&target_path, &target_bytes).unwrap();
+        std::fs::remove_file(&wal_path).unwrap();
+        std::os::unix::fs::symlink(&target_path, &wal_path).unwrap();
+        assert!(
+            pinned
+                .truncate_and_sync_to_sealed_end(&wal_path, sealed_end)
+                .is_err()
+        );
+        assert!(PinnedV9WalFile::open_and_pin(&wal_path, &header).is_err());
+        assert_eq!(std::fs::read(&target_path).unwrap(), target_bytes);
     }
 }

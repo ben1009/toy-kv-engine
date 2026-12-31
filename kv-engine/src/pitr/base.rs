@@ -181,7 +181,8 @@ impl PitrBaseMetadata {
                             "PITR base genesis anchor has the wrong epoch"
                         );
                     }
-                    PersistedChainAnchor::Segment { segment_id, .. } => {
+                    PersistedChainAnchor::Segment { segment_id, .. }
+                    | PersistedChainAnchor::LogicalSegmentV9 { segment_id, .. } => {
                         ensure!(
                             segment_id < lb.boundary_segment_id,
                             "PITR base predecessor anchor is not before the boundary"
@@ -262,7 +263,8 @@ impl PitrBaseMetadata {
                     "PITR base genesis anchor has the wrong epoch"
                 );
             }
-            PersistedChainAnchor::Segment { segment_id, .. } => {
+            PersistedChainAnchor::Segment { segment_id, .. }
+            | PersistedChainAnchor::LogicalSegmentV9 { segment_id, .. } => {
                 ensure!(
                     segment_id < self.boundary_segment_id,
                     "PITR base predecessor anchor is not before the boundary"

@@ -1155,7 +1155,7 @@ pub(crate) fn partition_post_base_lane_segments(
         if let Some(first) = chain.first() {
             ensure!(
                 first.key.segment_id.0 == lb.boundary_segment_id
-                    && first.predecessor == persisted_to_chain_anchor(lb.boundary_anchor),
+                    && first.predecessor == persisted_to_chain_anchor(lb.boundary_anchor)?,
                 "PITR restore chain for lane {lane_id} does not start at the base boundary"
             );
             let mut expected = ChainAnchor::Segment(first.anchor);
@@ -1333,7 +1333,7 @@ pub(crate) fn plan_exact_restore(
     if let Some(first) = retained.first() {
         ensure!(
             first.key.segment_id.0 == base.boundary_segment_id
-                && first.predecessor == persisted_to_chain_anchor(base.boundary_anchor),
+                && first.predecessor == persisted_to_chain_anchor(base.boundary_anchor)?,
             "PITR restore chain does not start at the base boundary"
         );
     }
@@ -1408,22 +1408,27 @@ pub(crate) fn plan_exact_restore(
     })
 }
 
-fn persisted_to_chain_anchor(anchor: crate::pitr::manifest::PersistedChainAnchor) -> ChainAnchor {
+fn persisted_to_chain_anchor(
+    anchor: crate::pitr::manifest::PersistedChainAnchor,
+) -> Result<ChainAnchor> {
     match anchor {
         crate::pitr::manifest::PersistedChainAnchor::Genesis { archive_epoch_id } => {
-            ChainAnchor::Genesis {
+            Ok(ChainAnchor::Genesis {
                 archive_epoch_id: ArchiveEpochId(archive_epoch_id),
-            }
+            })
         }
         crate::pitr::manifest::PersistedChainAnchor::Segment {
             segment_id,
             wal_digest,
             seal_digest,
-        } => ChainAnchor::Segment(SegmentAnchor {
+        } => Ok(ChainAnchor::Segment(SegmentAnchor {
             segment_id: SegmentId(segment_id),
             wal_digest,
             seal_digest,
-        }),
+        })),
+        crate::pitr::manifest::PersistedChainAnchor::LogicalSegmentV9 { .. } => {
+            anyhow::bail!("V9 logical chain anchor is not yet supported by legacy restore")
+        }
     }
 }
 
