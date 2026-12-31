@@ -1,0 +1,38 @@
+{
+  "release": {
+    "sha": "3dcf9abcba8cbab4165ae849256303ca05a29a27",
+    "key": "release",
+    "path": "/home/tester/bench-work/bins/write-perf-release-3dcf9abc",
+    "sha256": "d4f792a71ea19aa4d17479765cefe6eb7fd616ff041914193776125f05050581",
+    "build_secs": 48.19,
+    "feature_args": [
+      "--no-default-features"
+    ],
+    "rustc_version": "rustc 1.102.0-nightly (75a3786af 2026-11-30)",
+    "patches": [
+      {
+        "name": "main-prod-pipeline-cli.patch",
+        "sha256": "9563f919317440c9084243ebd276a673efbed739db7edfb642f3ea912c3f9133"
+      }
+    ]
+  },
+  "bench": {
+    "sha": "3dcf9abcba8cbab4165ae849256303ca05a29a27",
+    "key": "bench",
+    "path": "/home/tester/bench-work/bins/write-perf-bench-3dcf9abc",
+    "sha256": "e8b609cc75e6f2418247f805581f0523c27367468f9063bd4e4404bcd1cdb848",
+    "build_secs": 43.42,
+    "feature_args": [
+      "--no-default-features",
+      "--features",
+      "bench"
+    ],
+    "rustc_version": "rustc 1.102.0-nightly (75a3786af 2026-11-30)",
+    "patches": [
+      {
+        "name": "main-prod-pipeline-cli.patch",
+        "sha256": "9563f919317440c9084243ebd276a673efbed739db7edfb642f3ea912c3f9133"
+      }
+    ]
+  }
+}
