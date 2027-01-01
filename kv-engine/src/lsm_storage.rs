@@ -6480,8 +6480,12 @@ impl KvEngine {
                     "multi-lane PITR resume cannot proceed while a manifest transition has an unknown outcome; reopen the database first"
                 );
                 ensure!(
-                    self.inner.options.pitr_writer_format == crate::pitr::api::PitrWriterFormat::V8,
-                    "multi-lane WAL requires PitrWriterFormat::V8"
+                    matches!(
+                        self.inner.options.pitr_writer_format,
+                        crate::pitr::api::PitrWriterFormat::V8
+                            | crate::pitr::api::PitrWriterFormat::V9
+                    ),
+                    "multi-lane WAL requires PitrWriterFormat::V8 or PitrWriterFormat::V9"
                 );
                 ensure!(
                     self.inner.selects_parallel_wal_io(),
@@ -10292,6 +10296,14 @@ impl KvEngine {
             state.mode == crate::pitr::manifest::PitrMode::Enabled,
             "PITR is not actively enabled"
         );
+        if state.wal_lane_count >= 2
+            && state
+                .lane_boundaries
+                .get(&0)
+                .is_some_and(|b| b.wal_format == crate::pitr::manifest::PitrWalFormat::V9)
+        {
+            anyhow::bail!("V9 recovery point archival requires streaming archive (RFC 042 PR 5)");
+        }
         let sequencer = self
             .inner
             .mvcc
@@ -10349,15 +10361,6 @@ impl KvEngine {
             #[cfg(not(feature = "bench"))]
             let barrier_wait_ns = 0_u64;
             if state.wal_lane_count >= 2 {
-                if state
-                    .lane_boundaries
-                    .get(&0)
-                    .is_some_and(|b| b.wal_format == crate::pitr::manifest::PitrWalFormat::V9)
-                {
-                    anyhow::bail!(
-                        "V9 recovery point archival requires streaming archive (RFC 042 PR 5)"
-                    );
-                }
                 let mut admitted_reopened = false;
                 let Some(prepared) = self.seal_rotate_v8_multi_lane_locked(
                     None,
@@ -15740,7 +15743,14 @@ impl KvEngine {
             current_state.mode == crate::pitr::manifest::PitrMode::Disabled,
             "PITR is already enabled or requires reconciliation"
         );
-        let _ = options.persisted_config()?;
+        let config = options.persisted_config()?;
+        if self.inner.options.pitr_writer_format == crate::pitr::api::PitrWriterFormat::V9 {
+            LsmStorageInner::compute_v9_multi_lane_spool_budget(
+                &config,
+                lane_count,
+                &self.inner.path,
+            )?;
+        }
 
         // Stop commit admission BEFORE checking emptiness and BEFORE persisting
         // EnableIntent, eliminating both the TOCTOU window and Enabling pollution.
@@ -29089,12 +29099,12 @@ impl LsmStorageInner {
                 let mut header_bytes = [0; crate::wal::v8::WAL_V8_HEADER_LEN];
                 std::io::Read::read_exact(&mut file, &mut header_bytes)?;
                 drop(file);
-                let header = crate::wal::v8::codec::WalV8Header::decode(&header_bytes)?;
+                let header = crate::wal::v9::WalEmbeddedHeader::decode(&header_bytes)?;
                 ensure!(
-                    header.timeline_id.0 == timeline_id
-                        && header.archive_epoch_id.0 == archive_epoch_id
-                        && header.lane_count == pitr_state.wal_lane_count,
-                    "partial multi-lane V8 WAL {} does not match interrupted enable epoch",
+                    header.timeline_id().0 == timeline_id
+                        && header.archive_epoch_id().0 == archive_epoch_id
+                        && header.lane_count() == pitr_state.wal_lane_count,
+                    "partial multi-lane WAL {} does not match interrupted enable epoch",
                     candidate.display()
                 );
                 ensure!(
@@ -30316,11 +30326,23 @@ impl LsmStorageInner {
                 boundary.matches_v9_header_identity(&header),
                 "multi-lane V9 Active WAL header mismatch on lane {lane_id}"
             );
+            let expected_predecessor = pitr_state
+                .lane_predecessor_anchors
+                .get(&lane_id)
+                .copied()
+                .ok_or_else(|| {
+                    anyhow!("multi-lane V9 lane {lane_id} is missing predecessor anchor")
+                })?
+                .to_archive_chain_anchor();
+            ensure!(
+                header.predecessor == expected_predecessor,
+                "multi-lane V9 Active WAL predecessor anchor mismatch on lane {lane_id}"
+            );
             max_header_flags |= header.flags;
             let recovery = crate::wal::v8::install::recover_and_install_active_v9(
                 &wal_path,
                 &[boundary],
-                header.predecessor,
+                expected_predecessor,
                 crate::pitr::LIVE_WAL_V5_LIMITS,
                 max_segment_bytes,
             )?;
@@ -30466,16 +30488,11 @@ impl LsmStorageInner {
     }
 
     #[cfg(target_os = "linux")]
-    fn build_v9_multi_lane_retained_resources(
+    fn compute_v9_multi_lane_spool_budget(
         config: &crate::pitr::manifest::PersistedPitrConfig,
         lane_count: u8,
         path: &Path,
-        header_flags: u16,
-    ) -> Result<(
-        Arc<crate::wal::v7::admission::WalV7RetainedResources>,
-        u64,
-        u64,
-    )> {
+    ) -> Result<(u64, u64, u64, crate::pitr::backpressure::V9SpoolHeadroom)> {
         let lanes_u64 = u64::from(lane_count);
         let max_segment_bytes = config.max_segment_bytes;
         let per_lane_workspace =
@@ -30485,9 +30502,19 @@ impl LsmStorageInner {
             path,
             (crate::wal::v9::WAL_V9_HEADER_LEN + crate::wal::v9::WAL_V9_FRAME_LEN) as u64,
         )?;
+        let frame_alloc = crate::pitr::segment::filesystem_allocation_reservation(
+            path,
+            crate::wal::v9::WAL_V9_FRAME_LEN as u64,
+        )?;
         let max_recovery_workspace_bytes = per_lane_workspace
             .checked_mul(lanes_u64)
             .ok_or_else(|| anyhow!("multi-lane V9 workspace limit overflows"))?;
+        let initial_active_wal_bytes = empty_wal_alloc
+            .checked_mul(lanes_u64)
+            .ok_or_else(|| anyhow!("multi-lane V9 initial active WAL allocation overflows"))?;
+        let min_foreground_write_bytes = frame_alloc
+            .checked_mul(2)
+            .ok_or_else(|| anyhow!("multi-lane V9 minimum foreground write budget overflows"))?;
         let headroom = crate::pitr::backpressure::V9SpoolHeadroom {
             next_gen_wal_init_bytes: lanes_u64
                 .checked_mul(2)
@@ -30504,13 +30531,40 @@ impl LsmStorageInner {
                 .ok_or_else(|| anyhow!("V9 inflight drain headroom overflows"))?,
         };
         let total_headroom = headroom.total_bytes()?;
+        let min_required_spool = max_recovery_workspace_bytes
+            .checked_add(initial_active_wal_bytes)
+            .and_then(|sum| sum.checked_add(total_headroom))
+            .and_then(|sum| sum.checked_add(min_foreground_write_bytes))
+            .ok_or_else(|| anyhow!("multi-lane V9 minimum source spool budget overflows"))?;
         ensure!(
-            max_recovery_workspace_bytes
-                .checked_add(total_headroom)
-                .is_some_and(|min_required| min_required < config.max_source_spool_bytes),
-            "multi-lane V9 max_source_spool_bytes ({}) must exceed recovery workspace ({max_recovery_workspace_bytes}) + V9 headroom ({total_headroom})",
+            config.max_source_spool_bytes >= min_required_spool,
+            "multi-lane V9 max_source_spool_bytes ({}) must be at least {min_required_spool} (recovery workspace {max_recovery_workspace_bytes} + initial active WALs {initial_active_wal_bytes} + V9 headroom {total_headroom} + minimum foreground write {min_foreground_write_bytes})",
             config.max_source_spool_bytes
         );
+
+        Ok((
+            per_lane_workspace,
+            max_recovery_workspace_bytes,
+            allocation_unit,
+            headroom,
+        ))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn build_v9_multi_lane_retained_resources(
+        config: &crate::pitr::manifest::PersistedPitrConfig,
+        lane_count: u8,
+        path: &Path,
+        header_flags: u16,
+    ) -> Result<(
+        Arc<crate::wal::v7::admission::WalV7RetainedResources>,
+        u64,
+        u64,
+    )> {
+        let lanes_u64 = u64::from(lane_count);
+        let max_segment_bytes = config.max_segment_bytes;
+        let (per_lane_workspace, max_recovery_workspace_bytes, allocation_unit, headroom) =
+            Self::compute_v9_multi_lane_spool_budget(config, lane_count, path)?;
         let per_lane_seal_prep = crate::pitr::seal::V8Seal::max_preparation_memory_bytes_for_flags(
             max_segment_bytes,
             header_flags,
@@ -72564,6 +72618,7 @@ mod tests {
 
         let active_mt = engine.inner.state.load().memtable.clone();
         assert!(!active_mt.has_v8_multi_lane_incremental_seal_for_test());
+        assert!(!active_mt.has_v8_incremental_seal_for_test());
         let initial_workers: std::collections::HashSet<_> = active_mt
             .v8_multi_lane()
             .expect("active V9 multi-lane WAL")
@@ -72572,17 +72627,6 @@ mod tests {
             .flatten()
             .collect();
         assert_eq!(initial_workers.len(), 2, "expected 2 shared WAL workers");
-
-        for entry in std::fs::read_dir("/proc/self/task")? {
-            let comm_path = entry?.path().join("comm");
-            if let Ok(comm) = std::fs::read_to_string(comm_path) {
-                let name = comm.trim();
-                assert!(
-                    !name.starts_with("v8-inc-seal") && !name.starts_with("v8-inc-aux"),
-                    "unexpected incremental seal thread spawned under V9: {name}"
-                );
-            }
-        }
 
         let mut expected: std::collections::BTreeMap<Vec<u8>, Vec<u8>> =
             std::collections::BTreeMap::new();
@@ -72655,6 +72699,7 @@ mod tests {
         // Successor active memtable must retain 0 seal threads and 2 workers.
         let succ_mt = engine.inner.state.load().memtable.clone();
         assert!(!succ_mt.has_v8_multi_lane_incremental_seal_for_test());
+        assert!(!succ_mt.has_v8_incremental_seal_for_test());
         let succ_workers: std::collections::HashSet<_> = succ_mt
             .v8_multi_lane()
             .expect("successor V9 multi-lane WAL")
@@ -72753,6 +72798,14 @@ mod tests {
                 .load()
                 .memtable
                 .has_v8_multi_lane_incremental_seal_for_test()
+        );
+        assert!(
+            !reopened
+                .inner
+                .state
+                .load()
+                .memtable
+                .has_v8_incremental_seal_for_test()
         );
         for (k, v) in &expected {
             assert_eq!(
@@ -72976,7 +73029,396 @@ mod tests {
             format!("{rp_err:#}").contains("PR 5"),
             "unexpected V9 recovery point error: {rp_err:#}"
         );
+        multi.put(b"rp-after", b"ok")?;
+        assert_eq!(multi.get(b"rp-k")?.as_deref(), Some(b"rp-v".as_slice()));
+        assert_eq!(multi.get(b"rp-after")?.as_deref(), Some(b"ok".as_slice()));
         multi.close()?;
+
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v9_multi_lane_frozen_reopen_preserves_wal_identity_across_manifest_snapshot_and_range_tombstones()
+    -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let Some(engine) = open_v9_multi_lane_test_engine(
+            &db,
+            &repo,
+            2,
+            2,
+            vec![],
+            64 * 1024,
+            8 * 1024 * 1024,
+            8 * 1024 * 1024,
+        )?
+        else {
+            return Ok(());
+        };
+
+        engine.put(b"rt-k0", b"v0")?;
+        engine.put(b"rt-k1", b"v1")?;
+        engine.put(b"rt-k2", b"v2")?;
+        engine.put(b"rt-keep", b"keep")?;
+        engine.delete_range(b"rt-k0", b"rt-k3")?;
+        assert!(engine.rotate_v8_multi_lane_active_segment(None, false)?);
+        engine.close()?;
+        drop(engine);
+
+        let reopen_opts = || LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo.clone()),
+            pitr_writer_format: crate::PitrWriterFormat::V9,
+            wal_v8_lane_count: 2,
+            manifest_snapshot_threshold_bytes: 1,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let collect_scan = |eng: &KvEngine| -> anyhow::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+            use crate::iterators::StorageIterator;
+
+            let mut iter = eng.scan(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded)?;
+            let mut out = Vec::new();
+            while iter.is_valid() {
+                out.push((iter.key().to_vec(), iter.value().to_vec()));
+                iter.next()?;
+            }
+            Ok(out)
+        };
+
+        let reopened1 = crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+            KvEngine::open_with_wal_io_mode(&db, reopen_opts(), crate::wal::WalIoMode::Parallel)
+        })?;
+        {
+            let state = reopened1.inner.state.load();
+            assert!(!state.imm_memtables.is_empty());
+            for imm in &state.imm_memtables {
+                assert!(
+                    imm.wal_path().is_some(),
+                    "recovered frozen V9 immutable memtable {} missing wal_path",
+                    imm.id()
+                );
+                assert!(
+                    imm.pitr_segment_id().is_some(),
+                    "recovered frozen V9 immutable memtable {} missing pitr_segment_id",
+                    imm.id()
+                );
+            }
+        }
+        assert_eq!(reopened1.get(b"rt-k0")?, None);
+        assert_eq!(reopened1.get(b"rt-k1")?, None);
+        assert_eq!(reopened1.get(b"rt-k2")?, None);
+        assert_eq!(
+            reopened1.get(b"rt-keep")?.as_deref(),
+            Some(b"keep".as_slice())
+        );
+        assert_eq!(
+            collect_scan(&reopened1)?,
+            vec![(b"rt-keep".to_vec(), b"keep".to_vec())]
+        );
+
+        reopened1
+            .inner
+            .maybe_snapshot_manifest(&reopened1.inner.state_lock.lock())?;
+        reopened1.close()?;
+        drop(reopened1);
+
+        let reopened2 = crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+            KvEngine::open_with_wal_io_mode(&db, reopen_opts(), crate::wal::WalIoMode::Parallel)
+        })?;
+        assert_eq!(reopened2.get(b"rt-k0")?, None);
+        assert_eq!(reopened2.get(b"rt-k1")?, None);
+        assert_eq!(reopened2.get(b"rt-k2")?, None);
+        assert_eq!(
+            reopened2.get(b"rt-keep")?.as_deref(),
+            Some(b"keep".as_slice())
+        );
+        assert_eq!(
+            collect_scan(&reopened2)?,
+            vec![(b"rt-keep".to_vec(), b"keep".to_vec())]
+        );
+        reopened2.close()?;
+
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v9_multi_lane_interrupted_enable_recovers_partial_lane_and_resumes() -> anyhow::Result<()> {
+        use super::{V8CompatibilityPublicationGuards, WalV7OpenLock};
+
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let opts = LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo.clone()),
+            pitr_writer_format: crate::PitrWriterFormat::V9,
+            wal_v8_lane_count: 2,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let engine = match crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+            KvEngine::open_with_wal_io_mode(&db, opts.clone(), crate::wal::WalIoMode::Parallel)
+        }) {
+            Ok(engine) => engine,
+            Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+
+        let pitr_opts = crate::pitr::api::PitrOptions {
+            repository: repo.clone(),
+            config: crate::pitr::api::PersistedPitrConfig {
+                archive_interval: std::time::Duration::from_secs(3600),
+                max_segment_bytes: 64 * 1024,
+                max_unarchived_bytes: 8 * 1024 * 1024,
+                max_source_spool_bytes: 8 * 1024 * 1024,
+            },
+            runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+        };
+        let request = engine.prepare_pitr_enable_request(&pitr_opts)?;
+        let timeline_id = [31_u8; 16];
+        let archive_epoch_id = [42_u8; 16];
+        let intent = crate::pitr::manifest::PitrManifestRecord::EnableIntentMultiLane {
+            repository_id: request.repository_id,
+            timeline_id,
+            archive_epoch_id,
+            config: request.config,
+            wal_lane_count: 2,
+        };
+        let enabling_state = crate::pitr::manifest::replay_pitr_records([intent.clone()])?;
+        engine
+            .inner
+            .mvcc
+            .as_ref()
+            .unwrap()
+            .stop_commit_admission_and_capture()?;
+        {
+            let mut open_lock = engine.inner.wal_v7_open_lock.lock();
+            if open_lock.is_none() {
+                *open_lock = Some(WalV7OpenLock::acquire(&engine.inner.path)?);
+            }
+        }
+        {
+            let (_barrier_trace, _barrier_guard) = lock_pitr_barrier!(
+                engine.inner.rotation_flush_stall,
+                engine.pitr_barrier_lock,
+                crate::rotation_flush_stall::LockHolderId::Other
+            );
+            let guards = V8CompatibilityPublicationGuards {
+                inner: engine.inner.as_ref(),
+                _operation_guard: engine.pitr_operation_lock.lock(),
+                _barrier_guard,
+                #[cfg(feature = "bench")]
+                _barrier_trace,
+            };
+            engine
+                .inner
+                .publish_multi_lane_compatibility_guard(&guards)?;
+        }
+        engine.persist_pitr_lifecycle(&[intent], enabling_state)?;
+        let lane0_path = db.join("pitr-l00-00000000000000000000.wal");
+        crate::wal::v8::install::create_empty_active_v9_image(
+            &lane0_path,
+            crate::wal::v9::WalV9Header {
+                timeline_id: crate::pitr::TimelineId(timeline_id),
+                archive_epoch_id: crate::pitr::ArchiveEpochId(archive_epoch_id),
+                segment_id: crate::pitr::SegmentId(0),
+                predecessor: crate::pitr::ArchiveChainAnchor::Genesis {
+                    archive_epoch_id: crate::pitr::ArchiveEpochId(archive_epoch_id),
+                },
+                incarnation: [7_u8; 16],
+                flags: crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE
+                    & crate::wal::v9::WAL_V9_HEADER_KNOWN_FLAGS,
+                lane_id: 0,
+                lane_count: 2,
+            },
+        )?;
+        assert!(lane0_path.exists());
+        engine.background_workers.begin_shutdown(&engine.inner);
+        engine.background_workers.join_blocking()?;
+        engine.inner.wal_v7_open_lock.lock().take();
+        drop(engine);
+
+        let reopened = crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+            KvEngine::open_with_wal_io_mode(&db, opts.clone(), crate::wal::WalIoMode::Parallel)
+        })?;
+        assert!(!lane0_path.exists());
+        assert_eq!(
+            reopened.pitr_manifest_state.lock().mode,
+            crate::pitr::manifest::PitrMode::Enabling
+        );
+        assert!(matches!(
+            reopened.resume_pitr(&repo)?,
+            crate::pitr::api::PitrResumeOutcome::Resumed
+        ));
+        assert_eq!(
+            reopened.pitr_manifest_state.lock().mode,
+            crate::pitr::manifest::PitrMode::Enabled
+        );
+        reopened.put(b"v9-resumed-k", b"ok")?;
+        assert!(reopened.rotate_v8_multi_lane_active_segment(None, false)?);
+        assert_eq!(
+            reopened.get(b"v9-resumed-k")?.as_deref(),
+            Some(b"ok".as_slice())
+        );
+        reopened.close()?;
+
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v9_multi_lane_reopen_rejects_tampered_active_predecessor_anchor() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let Some(engine) = open_v9_multi_lane_test_engine(
+            &db,
+            &repo,
+            2,
+            2,
+            vec![],
+            64 * 1024,
+            8 * 1024 * 1024,
+            8 * 1024 * 1024,
+        )?
+        else {
+            return Ok(());
+        };
+        engine.put(b"pred-k", b"pred-v")?;
+        assert!(engine.rotate_v8_multi_lane_active_segment(None, false)?);
+        let lane0_seg = engine.pitr_manifest_state.lock().lane_boundaries[&0].segment_id;
+        let lane0_wal = crate::wal::v8::multi_lane::lane_wal_path(&db, &[], 0, lane0_seg);
+        engine.close()?;
+        drop(engine);
+
+        let mut header_bytes = [0_u8; crate::wal::v9::WAL_V9_HEADER_LEN];
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lane0_wal)?;
+        std::io::Read::read_exact(&mut file, &mut header_bytes)?;
+        let mut header = crate::wal::v9::WalV9Header::decode(&header_bytes)?;
+        match &mut header.predecessor {
+            crate::pitr::ArchiveChainAnchor::LogicalSegmentV9(anchor) => {
+                anchor.logical_anchor_digest[0] ^= 0xff;
+            }
+            other => anyhow::bail!("expected LogicalSegmentV9 predecessor, got {other:?}"),
+        }
+        let tampered = header.encode()?;
+        std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(0))?;
+        std::io::Write::write_all(&mut file, &tampered)?;
+        file.sync_all()?;
+        drop(file);
+
+        let reopen_opts = LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo),
+            pitr_writer_format: crate::PitrWriterFormat::V9,
+            wal_v8_lane_count: 2,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let err = match crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+            KvEngine::open_with_wal_io_mode(&db, reopen_opts, crate::wal::WalIoMode::Parallel)
+        }) {
+            Ok(_) => anyhow::bail!("expected reopen to reject tampered predecessor anchor"),
+            Err(err) => err,
+        };
+        assert!(
+            format!("{err:#}").contains("predecessor"),
+            "unexpected error for tampered predecessor anchor: {err:#}"
+        );
+
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v9_multi_lane_enable_preflight_rejects_unusable_spool_and_accepts_minimum_usable()
+    -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let opts = LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo.clone()),
+            pitr_writer_format: crate::PitrWriterFormat::V9,
+            wal_v8_lane_count: 2,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let engine = match crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+            KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel)
+        }) {
+            Ok(engine) => engine,
+            Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+
+        let lane_count = 2_u64;
+        let max_segment_bytes = 64 * 1024_u64;
+        let per_lane_workspace =
+            crate::pitr::segment::filesystem_allocation_reservation(&db, max_segment_bytes)?;
+        let empty_wal_alloc = crate::pitr::segment::filesystem_allocation_reservation(
+            &db,
+            (crate::wal::v9::WAL_V9_HEADER_LEN + crate::wal::v9::WAL_V9_FRAME_LEN) as u64,
+        )?;
+        let frame_alloc = crate::pitr::segment::filesystem_allocation_reservation(
+            &db,
+            crate::wal::v9::WAL_V9_FRAME_LEN as u64,
+        )?;
+        let min_required_spool = per_lane_workspace * lane_count
+            + empty_wal_alloc * lane_count
+            + empty_wal_alloc * lane_count * 5
+            + frame_alloc * 2;
+
+        let err = engine
+            .enable_pitr(crate::pitr::api::PitrOptions {
+                repository: repo.clone(),
+                config: crate::pitr::api::PersistedPitrConfig {
+                    archive_interval: std::time::Duration::from_secs(3600),
+                    max_segment_bytes,
+                    max_unarchived_bytes: min_required_spool - 1,
+                    max_source_spool_bytes: min_required_spool - 1,
+                },
+                runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+            })
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("max_source_spool_bytes"),
+            "unexpected spool preflight error: {err:#}"
+        );
+        assert_eq!(
+            engine.pitr_manifest_state.lock().mode,
+            crate::pitr::manifest::PitrMode::Disabled
+        );
+
+        let outcome = crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+            engine.enable_pitr(crate::pitr::api::PitrOptions {
+                repository: repo,
+                config: crate::pitr::api::PersistedPitrConfig {
+                    archive_interval: std::time::Duration::from_secs(3600),
+                    max_segment_bytes,
+                    max_unarchived_bytes: min_required_spool,
+                    max_source_spool_bytes: min_required_spool,
+                },
+                runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+            })
+        })?;
+        assert!(matches!(
+            outcome,
+            crate::pitr::api::EnablePitrOutcome::Enabled { .. }
+        ));
+        engine.put(b"min-spool-k", b"min-spool-v")?;
+        assert_eq!(
+            engine.get(b"min-spool-k")?.as_deref(),
+            Some(b"min-spool-v".as_slice())
+        );
+        engine.close()?;
 
         Ok(())
     }

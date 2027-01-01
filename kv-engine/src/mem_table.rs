@@ -6328,6 +6328,11 @@ impl MemTable {
     }
 
     #[cfg(test)]
+    pub(crate) fn has_v8_incremental_seal_for_test(&self) -> bool {
+        self.v8_incremental_seal.lock().is_some()
+    }
+
+    #[cfg(test)]
     pub(crate) fn has_v8_multi_lane_incremental_seal_for_test(&self) -> bool {
         self.v8_multi_lane_incremental_seal.lock().is_some()
     }
@@ -6347,6 +6352,10 @@ impl MemTable {
         limits: crate::pitr::WalV5Limits,
     ) -> Result<(Self, u64)> {
         let mut ret = Self::create(id, vlog_enabled);
+        anyhow::ensure!(
+            !lanes.is_empty(),
+            "multi-lane V9 frozen recovery requires at least one lane"
+        );
         let mut max_commit_ts = 0_u64;
         let mut recovered_recorded_at: Option<crate::pitr::RecordedAt> = None;
         for (wal_path, frozen_boundary, expected_header) in lanes {
@@ -6366,7 +6375,10 @@ impl MemTable {
                     Some(recovered_recorded_at.map_or(current, |prev| prev.max(current)));
             }
         }
+        ret.wal_path = Some(lanes[0].0.clone());
+        ret.wal_v8_source = true;
         ret.recovered_recorded_at = recovered_recorded_at;
+        ret.freeze_range_tombstones();
         ret.rebuild_bloom();
 
         Ok((ret, max_commit_ts))
