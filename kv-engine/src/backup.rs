@@ -2524,6 +2524,16 @@ impl BackupRepository {
                 Option<crate::pitr::RecordedAt>,
                 Option<crate::pitr::RecordedAt>,
             )> {
+                let batch_count = usize::try_from(metadata.batch_count)
+                    .map_err(|_| anyhow!("v9 PITR index batch count overflows usize"))?;
+                let body_len = batch_count
+                    .checked_mul(crate::pitr::seal::V8_ENTRY_BYTES)
+                    .ok_or_else(|| anyhow!("v9 PITR index body size overflows"))?;
+                let expected_len = crate::pitr::v9_archive::V9_INDEX_HEADER_BYTES
+                    .checked_add(body_len)
+                    .ok_or_else(|| anyhow!("v9 PITR index expected size overflows"))?;
+                let expected_len_u64 = u64::try_from(expected_len)?;
+
                 let index_name = crate::pitr::archive::archive_object_name(
                     metadata.key.timeline_id,
                     metadata.key.archive_epoch_id,
@@ -2539,8 +2549,21 @@ impl BackupRepository {
                     libc::O_RDONLY,
                     0,
                 )?;
+                let file = File::from(index_fd);
+                let actual_len = file.metadata()?.len();
+                ensure!(
+                    actual_len == expected_len_u64,
+                    "v9 PITR index size mismatch: expected {expected_len_u64} bytes, found {actual_len}"
+                );
                 let mut index_bytes = Vec::new();
-                File::from(index_fd).read_to_end(&mut index_bytes)?;
+                index_bytes.try_reserve_exact(expected_len)?;
+                file.take(expected_len_u64.saturating_add(1))
+                    .read_to_end(&mut index_bytes)?;
+                ensure!(
+                    index_bytes.len() == expected_len,
+                    "v9 PITR index size changed while reading: expected {expected_len} bytes, read {}",
+                    index_bytes.len()
+                );
                 let index =
                     crate::pitr::v9_archive::decode_v9_archive_index(metadata, &index_bytes)?;
                 Ok((

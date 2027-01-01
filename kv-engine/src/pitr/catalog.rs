@@ -32,6 +32,17 @@ const MAX_CATALOG_BYTES: usize = 64 * 1024 * 1024;
 const MAX_RECORDS: usize = 1_000_000;
 const MAX_SNAPSHOT_ITEMS: usize = 1_000_000;
 
+#[derive(Debug)]
+pub(crate) struct CatalogConflictError(pub(crate) String);
+
+impl std::fmt::Display for CatalogConflictError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CatalogConflictError {}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct PitrCatalogLimits {
     pub(crate) max_frame_bytes: usize,
@@ -645,14 +656,18 @@ pub(crate) fn reconcile_v9_segment_commit(
             _ => None,
         };
         if let Some(existing) = existing {
-            ensure!(
-                existing.anchor == candidate.anchor,
-                "v9 catalog conflict: segment key already committed with a different logical anchor"
-            );
-            ensure!(
-                existing == candidate,
-                "v9 catalog conflict: matching logical anchor has differing physical digest or metadata"
-            );
+            if existing.anchor != candidate.anchor {
+                return Err(anyhow::Error::new(CatalogConflictError(
+                    "v9 catalog conflict: segment key already committed with a different logical anchor"
+                        .to_string(),
+                )));
+            }
+            if existing != candidate {
+                return Err(anyhow::Error::new(CatalogConflictError(
+                    "v9 catalog conflict: matching logical anchor has differing physical digest or metadata"
+                        .to_string(),
+                )));
+            }
 
             return Ok(V9CommitReconciliation::AlreadyCommitted);
         }

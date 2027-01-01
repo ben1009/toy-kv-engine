@@ -165,6 +165,10 @@ impl PitrArchiveLimiter {
     pub(crate) fn burst_bytes(&self) -> u64 {
         self.state.lock().options.burst_bytes.get()
     }
+
+    pub(crate) fn is_rate_limited(&self) -> bool {
+        self.state.lock().options.bytes_per_second.is_some()
+    }
 }
 
 fn refill(state: &mut LimiterState, now: Instant) {

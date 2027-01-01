@@ -4,14 +4,16 @@
 //! All foreground WAL hot paths remain untouched: this module runs solely on
 //! frozen V9 WAL files inside the decoupled background archive worker pool.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use sha2::{Digest, Sha256};
 
 use crate::pitr::api::PitrArchiveTelemetry;
@@ -656,6 +658,203 @@ fn preverify_single_frame(
     }
 }
 
+type FramePreverifyResult = Result<Vec<FramePreverifyOutcome>>;
+
+struct V9VerifyBatchState {
+    state: Mutex<(usize, Vec<Option<FramePreverifyResult>>)>,
+    done: Condvar,
+}
+
+struct V9VerifyTask {
+    chunk: Arc<Vec<u8>>,
+    byte_start: usize,
+    byte_end: usize,
+    base_offset: u64,
+    physical_header_digest: WalV8Digest,
+    initial_prefix_digest: WalV8Digest,
+    supports_packed_data: bool,
+    max_batch_len: usize,
+    limits: WalV5Limits,
+    slot: usize,
+    batch: Arc<V9VerifyBatchState>,
+}
+
+struct V9VerifyPoolQueue {
+    tasks: VecDeque<V9VerifyTask>,
+    stop: bool,
+}
+
+struct V9FrameVerifyPoolInner {
+    queue: Mutex<V9VerifyPoolQueue>,
+    available: Condvar,
+}
+
+/// Reusable fixed-size worker pool for intra-lane V9 frame pre-verification.
+pub(crate) struct V9FrameVerifyPool {
+    inner: Arc<V9FrameVerifyPoolInner>,
+    workers: Vec<JoinHandle<()>>,
+    #[cfg(test)]
+    thread_ids: Vec<std::thread::ThreadId>,
+}
+
+impl V9FrameVerifyPool {
+    pub(crate) fn new(worker_count: usize) -> Result<Self> {
+        let count = worker_count.max(1);
+        let inner = Arc::new(V9FrameVerifyPoolInner {
+            queue: Mutex::new(V9VerifyPoolQueue {
+                tasks: VecDeque::new(),
+                stop: false,
+            }),
+            available: Condvar::new(),
+        });
+        let mut workers = Vec::with_capacity(count);
+        #[cfg(test)]
+        let mut thread_ids = Vec::with_capacity(count);
+        for _ in 0..count {
+            let shared = Arc::clone(&inner);
+            let handle = std::thread::Builder::new()
+                .name("v9-verify".into())
+                .spawn(move || {
+                    loop {
+                        let task = {
+                            let mut queue = shared.queue.lock();
+                            while queue.tasks.is_empty() && !queue.stop {
+                                shared.available.wait(&mut queue);
+                            }
+                            if queue.stop && queue.tasks.is_empty() {
+                                return;
+                            }
+                            queue.tasks.pop_front()
+                        };
+                        let Some(task) = task else {
+                            continue;
+                        };
+                        let sub_slice = &task.chunk[task.byte_start..task.byte_end];
+                        let local_frames = sub_slice.len() / WAL_V9_FRAME_LEN;
+                        let result = (|| -> Result<Vec<FramePreverifyOutcome>> {
+                            let mut outcomes = Vec::with_capacity(local_frames);
+                            for i in 0..local_frames {
+                                let frame_slice =
+                                    &sub_slice[i * WAL_V9_FRAME_LEN..(i + 1) * WAL_V9_FRAME_LEN];
+                                let offset =
+                                    task.base_offset + (i as u64) * WAL_V9_FRAME_LEN as u64;
+                                outcomes.push(preverify_single_frame(
+                                    frame_slice,
+                                    offset,
+                                    &task.physical_header_digest,
+                                    &task.initial_prefix_digest,
+                                    task.supports_packed_data,
+                                    task.max_batch_len,
+                                    task.limits,
+                                )?);
+                            }
+                            Ok(outcomes)
+                        })();
+                        drop(task.chunk);
+                        let mut guard = task.batch.state.lock();
+                        guard.1[task.slot] = Some(result);
+                        guard.0 = guard.0.saturating_sub(1);
+                        if guard.0 == 0 {
+                            task.batch.done.notify_one();
+                        }
+                    }
+                })
+                .context("spawn v9 frame verify pool worker")?;
+            #[cfg(test)]
+            thread_ids.push(handle.thread().id());
+            workers.push(handle);
+        }
+        Ok(Self {
+            inner,
+            workers,
+            #[cfg(test)]
+            thread_ids,
+        })
+    }
+
+    pub(crate) fn worker_count(&self) -> usize {
+        self.workers.len()
+    }
+
+    #[cfg(test)]
+    fn thread_ids(&self) -> Vec<std::thread::ThreadId> {
+        self.thread_ids.clone()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_chunk(
+        &self,
+        chunk: &Arc<Vec<u8>>,
+        byte_len: usize,
+        chunk_start: u64,
+        worker_count: usize,
+        physical_header_digest: WalV8Digest,
+        initial_prefix_digest: WalV8Digest,
+        supports_packed_data: bool,
+        max_batch_len: usize,
+        limits: WalV5Limits,
+    ) -> Vec<Result<Vec<FramePreverifyOutcome>>> {
+        let frame_count = byte_len / WAL_V9_FRAME_LEN;
+        let slices = worker_count.min(self.workers.len()).min(frame_count).max(1);
+        let frames_per_worker = frame_count.div_ceil(slices);
+        let mut ranges = Vec::with_capacity(slices);
+        for idx in 0..slices {
+            let start_frame = idx * frames_per_worker;
+            if start_frame >= frame_count {
+                break;
+            }
+            let end_frame = (start_frame + frames_per_worker).min(frame_count);
+            ranges.push((start_frame, end_frame));
+        }
+        let batch_len = ranges.len();
+        let batch = Arc::new(V9VerifyBatchState {
+            state: Mutex::new((batch_len, (0..batch_len).map(|_| None).collect())),
+            done: Condvar::new(),
+        });
+        {
+            let mut queue = self.inner.queue.lock();
+            for (slot, &(start_frame, end_frame)) in ranges.iter().enumerate() {
+                queue.tasks.push_back(V9VerifyTask {
+                    chunk: Arc::clone(chunk),
+                    byte_start: start_frame * WAL_V9_FRAME_LEN,
+                    byte_end: end_frame * WAL_V9_FRAME_LEN,
+                    base_offset: chunk_start + (start_frame as u64) * WAL_V9_FRAME_LEN as u64,
+                    physical_header_digest,
+                    initial_prefix_digest,
+                    supports_packed_data,
+                    max_batch_len,
+                    limits,
+                    slot,
+                    batch: Arc::clone(&batch),
+                });
+            }
+            self.inner.available.notify_all();
+        }
+        let mut guard = batch.state.lock();
+        while guard.0 > 0 {
+            batch.done.wait(&mut guard);
+        }
+        guard
+            .1
+            .drain(..)
+            .map(|opt| opt.unwrap_or_else(|| Err(anyhow::anyhow!("v9 verifier task missing"))))
+            .collect()
+    }
+}
+
+impl Drop for V9FrameVerifyPool {
+    fn drop(&mut self) {
+        {
+            let mut queue = self.inner.queue.lock();
+            queue.stop = true;
+            self.inner.available.notify_all();
+        }
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Output produced by one single-pass verification of a frozen V9 WAL image.
 pub(crate) struct VerifiedV9StreamingOutput {
     pub(crate) index: V9ArchiveIndex,
@@ -798,6 +997,24 @@ impl V9StreamingVerifier {
     }
 
     pub(crate) fn feed_chunk(&mut self, chunk: &[u8]) -> Result<()> {
+        self.feed_chunk_internal(chunk, None, None)
+    }
+
+    pub(crate) fn feed_chunk_arc(
+        &mut self,
+        chunk: &Arc<Vec<u8>>,
+        byte_len: usize,
+        pool: Option<&V9FrameVerifyPool>,
+    ) -> Result<()> {
+        self.feed_chunk_internal(&chunk[..byte_len], Some(chunk), pool)
+    }
+
+    fn feed_chunk_internal(
+        &mut self,
+        chunk: &[u8],
+        arc_chunk: Option<&Arc<Vec<u8>>>,
+        pool: Option<&V9FrameVerifyPool>,
+    ) -> Result<()> {
         if chunk.is_empty() {
             return Ok(());
         }
@@ -821,52 +1038,69 @@ impl V9StreamingVerifier {
         if use_parallel {
             let chunk_start = self.cursor;
             let worker_count = self.intra_lane_workers.min(frame_count);
-            let frames_per_worker = frame_count.div_ceil(worker_count);
-            let phys_digest = &self.physical_header_digest;
-            let init_prefix = &self.initial_prefix_digest;
+            let phys_digest = self.physical_header_digest;
+            let init_prefix = self.initial_prefix_digest;
             let supports_packed = self.expected_header.supports_packed_data();
             let max_batch_len = self.max_batch_len;
             let limits = self.limits;
 
-            let slice_results: Vec<Result<Vec<FramePreverifyOutcome>>> = std::thread::scope(|s| {
-                let mut handles = Vec::with_capacity(worker_count);
-                for worker_idx in 0..worker_count {
-                    let start_frame = worker_idx * frames_per_worker;
-                    if start_frame >= frame_count {
-                        break;
-                    }
-                    let end_frame = (start_frame + frames_per_worker).min(frame_count);
-                    let sub_slice =
-                        &chunk[start_frame * WAL_V9_FRAME_LEN..end_frame * WAL_V9_FRAME_LEN];
-                    let base_offset = chunk_start + (start_frame as u64) * WAL_V9_FRAME_LEN as u64;
-                    handles.push(s.spawn(move || -> Result<Vec<FramePreverifyOutcome>> {
-                        let local_frames = end_frame - start_frame;
-                        let mut outcomes = Vec::with_capacity(local_frames);
-                        for i in 0..local_frames {
-                            let frame_slice =
-                                &sub_slice[i * WAL_V9_FRAME_LEN..(i + 1) * WAL_V9_FRAME_LEN];
-                            let offset = base_offset + (i as u64) * WAL_V9_FRAME_LEN as u64;
-                            outcomes.push(preverify_single_frame(
-                                frame_slice,
-                                offset,
-                                phys_digest,
-                                init_prefix,
-                                supports_packed,
-                                max_batch_len,
-                                limits,
-                            )?);
+            let slice_results: Vec<Result<Vec<FramePreverifyOutcome>>> =
+                if let (Some(pool), Some(arc_buf)) = (pool, arc_chunk) {
+                    pool.verify_chunk(
+                        arc_buf,
+                        chunk.len(),
+                        chunk_start,
+                        worker_count,
+                        phys_digest,
+                        init_prefix,
+                        supports_packed,
+                        max_batch_len,
+                        limits,
+                    )
+                } else {
+                    let frames_per_worker = frame_count.div_ceil(worker_count);
+                    std::thread::scope(|s| {
+                        let mut handles = Vec::with_capacity(worker_count);
+                        for worker_idx in 0..worker_count {
+                            let start_frame = worker_idx * frames_per_worker;
+                            if start_frame >= frame_count {
+                                break;
+                            }
+                            let end_frame = (start_frame + frames_per_worker).min(frame_count);
+                            let sub_slice = &chunk
+                                [start_frame * WAL_V9_FRAME_LEN..end_frame * WAL_V9_FRAME_LEN];
+                            let base_offset =
+                                chunk_start + (start_frame as u64) * WAL_V9_FRAME_LEN as u64;
+                            handles.push(s.spawn(move || -> Result<Vec<FramePreverifyOutcome>> {
+                                let local_frames = end_frame - start_frame;
+                                let mut outcomes = Vec::with_capacity(local_frames);
+                                for i in 0..local_frames {
+                                    let frame_slice = &sub_slice
+                                        [i * WAL_V9_FRAME_LEN..(i + 1) * WAL_V9_FRAME_LEN];
+                                    let offset = base_offset + (i as u64) * WAL_V9_FRAME_LEN as u64;
+                                    outcomes.push(preverify_single_frame(
+                                        frame_slice,
+                                        offset,
+                                        &phys_digest,
+                                        &init_prefix,
+                                        supports_packed,
+                                        max_batch_len,
+                                        limits,
+                                    )?);
+                                }
+                                Ok(outcomes)
+                            }));
                         }
-                        Ok(outcomes)
-                    }));
-                }
-                handles
-                    .into_iter()
-                    .map(|h| {
-                        h.join()
-                            .unwrap_or_else(|_| Err(anyhow::anyhow!("v9 verifier worker panicked")))
+                        handles
+                            .into_iter()
+                            .map(|h| {
+                                h.join().unwrap_or_else(|_| {
+                                    Err(anyhow::anyhow!("v9 verifier worker panicked"))
+                                })
+                            })
+                            .collect()
                     })
-                    .collect()
-            });
+                };
 
             for res in slice_results {
                 let outcomes = res.map_err(|e| verify_err(format!("{e:#}")))?;
@@ -1382,6 +1616,7 @@ pub(crate) fn stream_verify_and_stage_v9_lane(
     frozen_boundary: LogicalFrozenBoundary,
     config: V9StreamingArchiveConfig,
     intra_lane_workers: usize,
+    verify_pool: Option<&V9FrameVerifyPool>,
     limiter: &crate::pitr::limiter::PitrArchiveLimiter,
     priority: &parking_lot::Mutex<crate::pitr::api::ArchiveIoPriority>,
     transfer_mode: crate::pitr::api::ArchiveTransferMode,
@@ -1506,22 +1741,22 @@ pub(crate) fn stream_verify_and_stage_v9_lane(
         (source, guard, Some(temp))
     };
 
-    let charge_bytes = |bytes: u64, first_chunk: bool| -> Result<()> {
-        if cancellation.is_some_and(|c| c.load(Ordering::Acquire)) {
-            anyhow::bail!("V9 streaming archive cancelled");
-        }
+    let charge_bytes = |bytes: u64| -> Result<()> {
         let mult = if copied_mode { 2_u64 } else { 1_u64 };
-        let Some(amount) = std::num::NonZeroU64::new(bytes.saturating_mul(mult)) else {
-            return Ok(());
-        };
+        let mut remaining_charge = bytes.saturating_mul(mult);
         let mut now = Instant::now();
-        loop {
+        while remaining_charge > 0 {
+            if cancellation.is_some_and(|c| c.load(Ordering::Acquire)) {
+                anyhow::bail!("V9 streaming archive cancelled");
+            }
+            let max_grant = limiter.burst_bytes().max(1);
+            let step = remaining_charge.min(max_grant);
+            let Some(amount) = std::num::NonZeroU64::new(step) else {
+                break;
+            };
             match limiter.try_grant(amount, now)? {
-                Duration::ZERO => return Ok(()),
-                wait if first_chunk => {
-                    return Err(anyhow::Error::new(
-                        crate::pitr::archiver::ArchiveThrottleWait(wait),
-                    ));
+                Duration::ZERO => {
+                    remaining_charge -= step;
                 }
                 wait => {
                     let deadline = Instant::now() + wait;
@@ -1536,6 +1771,8 @@ pub(crate) fn stream_verify_and_stage_v9_lane(
                 }
             }
         }
+
+        Ok(())
     };
 
     let fixed_prefix_len = (WAL_V9_HEADER_LEN + WAL_V9_FRAME_LEN) as u64;
@@ -1543,7 +1780,7 @@ pub(crate) fn stream_verify_and_stage_v9_lane(
         frozen_boundary.sealed_end >= fixed_prefix_len,
         "v9 frozen sealed_end smaller than header + generation-zero frame"
     );
-    charge_bytes(fixed_prefix_len, true)?;
+    charge_bytes(fixed_prefix_len)?;
 
     let mut header_bytes = [0_u8; WAL_V9_HEADER_LEN];
     let mut gen_zero_bytes = [0_u8; WAL_V9_FRAME_LEN];
@@ -1553,6 +1790,13 @@ pub(crate) fn stream_verify_and_stage_v9_lane(
         temp.write_all(&header_bytes)?;
         temp.write_all(&gen_zero_bytes)?;
     }
+
+    let local_pool = if verify_pool.is_none() && intra_lane_workers > 1 {
+        Some(V9FrameVerifyPool::new(intra_lane_workers)?)
+    } else {
+        None
+    };
+    let active_pool = verify_pool.or(local_pool.as_ref());
 
     let mut verifier = V9StreamingVerifier::new(
         repository_id,
@@ -1565,11 +1809,20 @@ pub(crate) fn stream_verify_and_stage_v9_lane(
     )?;
 
     let mut remaining = frozen_boundary.sealed_end - fixed_prefix_len;
+    let mult = if copied_mode { 2_u64 } else { 1_u64 };
+    let rate_limited_buf_cap = if limiter.is_rate_limited() {
+        let per_byte_budget = (limiter.burst_bytes() / mult).max(WAL_V9_FRAME_LEN as u64);
+        let aligned = (per_byte_budget / WAL_V9_FRAME_LEN as u64) * WAL_V9_FRAME_LEN as u64;
+        usize::try_from(aligned.max(WAL_V9_FRAME_LEN as u64)).unwrap_or(usize::MAX)
+    } else {
+        config.stream_buffer_bytes.get()
+    };
     let buf_bytes = config
         .stream_buffer_bytes
         .get()
+        .min(rate_limited_buf_cap)
         .min(usize::try_from(remaining).unwrap_or(config.stream_buffer_bytes.get()));
-    let mut buffer = vec![0_u8; buf_bytes.max(WAL_V9_FRAME_LEN)];
+    let mut buffer = Arc::new(vec![0_u8; buf_bytes.max(WAL_V9_FRAME_LEN)]);
     let mut written = fixed_prefix_len;
     let mut synced_range_offset = 0_u64;
 
@@ -1579,26 +1832,29 @@ pub(crate) fn stream_verify_and_stage_v9_lane(
         }
         let amount = remaining.min(buffer.len() as u64);
         let amount_usize = usize::try_from(amount)?;
-        charge_bytes(amount, false)?;
+        charge_bytes(amount)?;
         if *priority.lock() == crate::pitr::api::ArchiveIoPriority::Background {
             std::thread::yield_now();
         }
-        let slice = &mut buffer[..amount_usize];
-        source.read_exact(slice)?;
-        if let Some(temp) = write_temp.as_mut() {
-            temp.write_all(slice)?;
-            written = written.saturating_add(amount);
-            let pending = written.saturating_sub(synced_range_offset);
-            if pending >= 16 * 1024 * 1024 {
-                crate::pitr::archive::ArchiveObjectStager::hint_async_writeback(
-                    temp.as_raw_fd(),
-                    synced_range_offset,
-                    pending,
-                );
-                synced_range_offset = written;
+        {
+            let slice = &mut Arc::get_mut(&mut buffer)
+                .expect("unique staging buffer between verify chunks")[..amount_usize];
+            source.read_exact(slice)?;
+            if let Some(temp) = write_temp.as_mut() {
+                temp.write_all(slice)?;
+                written = written.saturating_add(amount);
+                let pending = written.saturating_sub(synced_range_offset);
+                if pending >= 16 * 1024 * 1024 {
+                    crate::pitr::archive::ArchiveObjectStager::hint_async_writeback(
+                        temp.as_raw_fd(),
+                        synced_range_offset,
+                        pending,
+                    );
+                    synced_range_offset = written;
+                }
             }
         }
-        verifier.feed_chunk(slice)?;
+        verifier.feed_chunk_arc(&buffer, amount_usize, active_pool)?;
         remaining -= amount;
     }
 
@@ -1636,6 +1892,7 @@ pub(crate) struct V9StreamingArchiveTelemetryTracker {
 
 struct V9TelemetryState {
     oldest_frozen: BTreeMap<u64, Instant>,
+    counted_segments: BTreeMap<u64, BTreeSet<u64>>,
     archived_wal_bytes_total: u64,
     archived_generations_total: u64,
     archived_segments_total: u64,
@@ -1649,6 +1906,7 @@ impl V9StreamingArchiveTelemetryTracker {
         Self {
             state: Mutex::new(V9TelemetryState {
                 oldest_frozen: BTreeMap::new(),
+                counted_segments: BTreeMap::new(),
                 archived_wal_bytes_total: 0,
                 archived_generations_total: 0,
                 archived_segments_total: 0,
@@ -1681,6 +1939,49 @@ impl V9StreamingArchiveTelemetryTracker {
         state.oldest_frozen.entry(lane0_segment_id).or_insert(now);
     }
 
+    pub(crate) fn record_segment_archived(
+        &self,
+        lane0_segment_id: u64,
+        segment_id: u64,
+        wal_bytes: u64,
+        active_duration_ns: u64,
+        now: Instant,
+    ) {
+        let mut state = self.state.lock();
+        let inserted = state
+            .counted_segments
+            .entry(lane0_segment_id)
+            .or_default()
+            .insert(segment_id);
+        if inserted {
+            state.archived_wal_bytes_total =
+                state.archived_wal_bytes_total.saturating_add(wal_bytes);
+            state.archived_segments_total = state.archived_segments_total.saturating_add(1);
+            state.archive_active_duration_ns_total = state
+                .archive_active_duration_ns_total
+                .saturating_add(active_duration_ns);
+            push_bounded(
+                &mut state.throughput_samples,
+                (now, wal_bytes, active_duration_ns),
+                now,
+                |s| s.0,
+            );
+        }
+    }
+
+    pub(crate) fn mark_generation_completed(&self, lane0_segment_id: u64) {
+        let mut state = self.state.lock();
+        state.oldest_frozen.remove(&lane0_segment_id);
+        if state
+            .counted_segments
+            .remove(&lane0_segment_id)
+            .is_some_and(|segs| !segs.is_empty())
+        {
+            state.archived_generations_total = state.archived_generations_total.saturating_add(1);
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn record_generation_archived(
         &self,
         lane0_segment_id: u64,
@@ -1691,6 +1992,7 @@ impl V9StreamingArchiveTelemetryTracker {
     ) {
         let mut state = self.state.lock();
         state.oldest_frozen.remove(&lane0_segment_id);
+        state.counted_segments.remove(&lane0_segment_id);
         state.archived_wal_bytes_total = state.archived_wal_bytes_total.saturating_add(wal_bytes);
         state.archived_generations_total = state.archived_generations_total.saturating_add(1);
         state.archived_segments_total = state.archived_segments_total.saturating_add(segment_count);
@@ -2201,5 +2503,74 @@ mod tests {
         assert_eq!(drained.archived_segments_total, 4);
         assert_eq!(drained.archive_throughput_bytes_per_sec, 1_000_000);
         assert_eq!(drained.oldest_unarchived_generation_age, None);
+    }
+
+    #[test]
+    fn v9_frame_verify_pool_reuses_threads_and_matches_sequential() -> Result<()> {
+        let header = make_v9_header(
+            WAL_V8_HEADER_FLAG_MULTI_LANE | WAL_V8_HEADER_FLAG_PACKED_DATA,
+            0,
+            2,
+        );
+        let (wal, boundary) = build_synthetic_v9_wal(header, false)?;
+        let pool = V9FrameVerifyPool::new(2)?;
+        let initial_threads = pool.thread_ids();
+        assert_eq!(initial_threads.len(), 2);
+
+        let mut seq_v = V9StreamingVerifier::new(
+            [0x55; 16],
+            wal[..WAL_V9_HEADER_LEN].try_into()?,
+            wal[WAL_V9_HEADER_LEN..2 * WAL_V9_FRAME_LEN].try_into()?,
+            header,
+            boundary,
+            LIVE_WAL_V5_LIMITS,
+            1,
+        )?;
+        seq_v.feed_chunk(&wal[2 * WAL_V9_FRAME_LEN..])?;
+        let seq = seq_v.finish()?;
+
+        let mut pool_v = V9StreamingVerifier::new(
+            [0x55; 16],
+            wal[..WAL_V9_HEADER_LEN].try_into()?,
+            wal[WAL_V9_HEADER_LEN..2 * WAL_V9_FRAME_LEN].try_into()?,
+            header,
+            boundary,
+            LIVE_WAL_V5_LIMITS,
+            2,
+        )?;
+        let body = &wal[2 * WAL_V9_FRAME_LEN..];
+        let mid = (body.len() / 2 / WAL_V9_FRAME_LEN) * WAL_V9_FRAME_LEN;
+        let first_arc = Arc::new(body[..mid].to_vec());
+        let second_arc = Arc::new(body[mid..].to_vec());
+        pool_v.feed_chunk_arc(&first_arc, first_arc.len(), Some(&pool))?;
+        pool_v.feed_chunk_arc(&second_arc, second_arc.len(), Some(&pool))?;
+        let pooled = pool_v.finish()?;
+
+        assert_eq!(seq.index_bytes, pooled.index_bytes);
+        assert_eq!(seq.metadata, pooled.metadata);
+        assert_eq!(pool.thread_ids(), initial_threads);
+
+        Ok(())
+    }
+
+    #[test]
+    fn v9_telemetry_partial_lane_and_reclaim_retries_count_each_lane_once() {
+        let tracker = V9StreamingArchiveTelemetryTracker::new(4);
+        let t0 = Instant::now();
+        tracker.record_generation_frozen(10, t0);
+        // Attempt 1: lane 0 (seg 10) archived, lane 1 (seg 11) fails before commit.
+        tracker.record_segment_archived(10, 10, 16_384, 100_000, t0);
+        // Attempt 2: duplicate lane 0 report is ignored; lane 1 commits and generation completes.
+        tracker.record_segment_archived(10, 10, 16_384, 100_000, t0);
+        tracker.record_segment_archived(10, 11, 8_192, 50_000, t0);
+        tracker.mark_generation_completed(10);
+        // Attempt 3: reclaim-only retry must not bump generation/segment/byte counts.
+        tracker.mark_generation_completed(10);
+
+        let snap = tracker.snapshot(t0, 0, 0);
+        assert_eq!(snap.archived_generations_total, 1);
+        assert_eq!(snap.archived_segments_total, 2);
+        assert_eq!(snap.archived_wal_bytes_total, 24_576);
+        assert_eq!(snap.oldest_unarchived_generation_age, None);
     }
 }

@@ -102,6 +102,10 @@ pub(crate) struct PitrArchiver {
     limiter: Arc<PitrArchiveLimiter>,
     priority: Arc<parking_lot::Mutex<crate::pitr::api::ArchiveIoPriority>>,
     transfer_mode: Arc<parking_lot::Mutex<crate::pitr::api::ArchiveTransferMode>>,
+    /// Segment IDs present in `self.catalog` whose catalog directory fsync has
+    /// not yet succeeded. Excluded from durable reconciliation until a
+    /// repository durability barrier succeeds and re-reads the catalog.
+    unconfirmed_segment_ids: std::collections::BTreeSet<u64>,
 }
 
 #[cfg(target_os = "linux")]
@@ -119,6 +123,21 @@ impl PitrArchiver {
         })
     }
 
+    fn try_lock_exclusive_cancellable(
+        &self,
+        cancellation: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Option<crate::pitr::archive::ArchiveLockGuard>> {
+        if cancellation.is_some() {
+            let guard = self.stager.try_lock_exclusive()?;
+            if guard.is_none() {
+                check_archive_cancellation(cancellation)?;
+            }
+            Ok(guard)
+        } else {
+            self.stager.lock_exclusive().map(Some)
+        }
+    }
+
     /// Publish an already-verified and `sync_all()`-ed V9 WAL + `.v9idx` index
     /// pair and commit its `CommitSegmentV9` record to `PITR_CATALOG_LOG` v3.
     pub(crate) fn publish_prepared_v9_lane(
@@ -128,7 +147,9 @@ impl PitrArchiver {
         cancellation: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<ArchiveTransactionOutcome> {
         check_archive_cancellation(cancellation)?;
-        let _repository_lock = self.stager.lock_exclusive()?;
+        let Some(_repository_lock) = self.try_lock_exclusive_cancellable(cancellation)? else {
+            return Ok(ArchiveTransactionOutcome::Busy);
+        };
         let chunk_bytes = usize::try_from(self.limiter.burst_bytes().max(1))
             .unwrap_or(usize::MAX)
             .min(4 * 1024 * 1024);
@@ -167,8 +188,10 @@ impl PitrArchiver {
         &mut self,
         metadata: crate::pitr::catalog::ArchiveSegmentMetadata,
     ) -> Result<ArchiveTransactionOutcome> {
+        self.settle_unconfirmed_catalog_durability()?;
         let previous_catalog = self.catalog.clone();
         let expected = metadata.clone();
+        let segment_id = expected.key.segment_id.0;
         let publication = self.catalog.commit_segment_v9(metadata)?;
 
         if matches!(publication, ArchivePublicationOutcome::Committed { .. })
@@ -180,17 +203,21 @@ impl PitrArchiver {
             };
             return match self.revalidate_v9_segment(&expected) {
                 Ok(true) => {
+                    self.unconfirmed_segment_ids.insert(segment_id);
                     Ok(ArchiveTransactionOutcome::PublishedButNotDurable { sequence, error })
                 }
                 Ok(false) => {
                     self.catalog = previous_catalog;
                     Err(error)
                 }
-                Err(revalidation_error) => Ok(ArchiveTransactionOutcome::PublicationUnknown {
-                    sequence,
-                    fsync_error: error,
-                    revalidation_error,
-                }),
+                Err(revalidation_error) => {
+                    self.unconfirmed_segment_ids.insert(segment_id);
+                    Ok(ArchiveTransactionOutcome::PublicationUnknown {
+                        sequence,
+                        fsync_error: error,
+                        revalidation_error,
+                    })
+                }
             };
         }
 
@@ -300,6 +327,7 @@ impl PitrArchiver {
             limiter,
             priority,
             transfer_mode,
+            unconfirmed_segment_ids: std::collections::BTreeSet::new(),
         })
     }
 
@@ -447,8 +475,10 @@ impl PitrArchiver {
         metadata: SegmentMetadata,
         prepared: &crate::pitr::archive::PreparedArchiveObjects,
     ) -> Result<ArchiveTransactionOutcome> {
+        self.settle_unconfirmed_catalog_durability()?;
         let previous_catalog = self.catalog.clone();
         let expected = metadata.clone();
+        let segment_id = expected.key.segment_id.0;
         let publication = self.catalog.commit_segment(metadata, prepared)?;
 
         if matches!(publication, ArchivePublicationOutcome::Committed { .. })
@@ -460,17 +490,21 @@ impl PitrArchiver {
             };
             return match self.revalidate_segment(&expected) {
                 Ok(true) => {
+                    self.unconfirmed_segment_ids.insert(segment_id);
                     Ok(ArchiveTransactionOutcome::PublishedButNotDurable { sequence, error })
                 }
                 Ok(false) => {
                     self.catalog = previous_catalog;
                     Err(error)
                 }
-                Err(revalidation_error) => Ok(ArchiveTransactionOutcome::PublicationUnknown {
-                    sequence,
-                    fsync_error: error,
-                    revalidation_error,
-                }),
+                Err(revalidation_error) => {
+                    self.unconfirmed_segment_ids.insert(segment_id);
+                    Ok(ArchiveTransactionOutcome::PublicationUnknown {
+                        sequence,
+                        fsync_error: error,
+                        revalidation_error,
+                    })
+                }
             };
         }
 
@@ -795,8 +829,67 @@ impl PitrArchiver {
                 | crate::pitr::catalog::PitrCatalogRecord::CoverageBreakV9(_) => {}
             }
         }
+        for id in &self.unconfirmed_segment_ids {
+            ids.remove(id);
+        }
 
         Ok(ids)
+    }
+
+    pub(crate) fn committed_segment_ids_after_durability_barrier(
+        &mut self,
+    ) -> Result<std::collections::BTreeSet<u64>> {
+        if !self.unconfirmed_segment_ids.is_empty() {
+            let _repository_lock = self.stager.lock_exclusive()?;
+            self.settle_unconfirmed_catalog_durability()?;
+        }
+
+        self.committed_segment_ids()
+    }
+
+    fn sync_catalog_durability_barrier(&self) -> Result<()> {
+        match std::fs::File::open(&self.catalog_path) {
+            Ok(file) => file.sync_all()?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        #[cfg(test)]
+        {
+            let test_mode = {
+                let mut configured = CATALOG_PUBLICATION_TEST_MODE.lock().unwrap();
+                configured.remove(&self.catalog_path).unwrap_or(0)
+            };
+            if test_mode == 1 {
+                return Err(
+                    std::io::Error::other("injected catalog directory fsync failure").into(),
+                );
+            }
+        }
+        std::fs::File::open(
+            self.catalog_path
+                .parent()
+                .ok_or_else(|| anyhow::anyhow!("PITR catalog has no parent directory"))?,
+        )?
+        .sync_all()?;
+
+        Ok(())
+    }
+
+    fn settle_unconfirmed_catalog_durability(&mut self) -> Result<()> {
+        if self.unconfirmed_segment_ids.is_empty() {
+            return Ok(());
+        }
+        self.sync_catalog_durability_barrier()?;
+        self.catalog = match std::fs::read(&self.catalog_path) {
+            Ok(bytes) => PitrArchiveCatalog::open(bytes)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                PitrArchiveCatalog::default()
+            }
+            Err(error) => return Err(error.into()),
+        };
+        self.unconfirmed_segment_ids.clear();
+
+        Ok(())
     }
 
     fn persist_catalog(&self) -> Result<()> {
@@ -2067,5 +2160,50 @@ mod tests {
             std::fs::metadata(&wal_path).unwrap().ino()
         );
         assert_eq!(std::fs::read(&copy_archived).unwrap(), wal);
+    }
+
+    #[test]
+    fn unconfirmed_catalog_entries_hidden_until_durability_barrier_succeeds() {
+        let root = tempfile::tempdir().unwrap();
+        let mut archiver = PitrArchiver::new(
+            root.path(),
+            ArchiveLimiterOptions {
+                bytes_per_second: None,
+                burst_bytes: NonZeroU64::new(4096).unwrap(),
+            },
+            Instant::now(),
+        )
+        .unwrap();
+        let meta = metadata();
+        let seg_id = meta.key.segment_id.0;
+        set_catalog_publication_test_mode(root.path(), 1);
+        let outcome = archiver
+            .archive_segment(meta, &wal_bytes(), b"seal", Instant::now())
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            ArchiveTransactionOutcome::PublishedButNotDurable { .. }
+        ));
+        assert!(
+            !archiver.committed_segment_ids().unwrap().contains(&seg_id),
+            "unconfirmed catalog entry must not appear durable"
+        );
+
+        set_catalog_publication_test_mode(root.path(), 1);
+        assert!(
+            archiver
+                .committed_segment_ids_after_durability_barrier()
+                .is_err(),
+            "barrier must fail while directory fsync fails"
+        );
+        assert!(
+            !archiver.committed_segment_ids().unwrap().contains(&seg_id),
+            "segment must stay unconfirmed after failed barrier"
+        );
+
+        let committed = archiver
+            .committed_segment_ids_after_durability_barrier()
+            .unwrap();
+        assert!(committed.contains(&seg_id));
     }
 }

@@ -3047,6 +3047,8 @@ struct PitrBackgroundArchiveState {
     v9_cancel: Arc<std::sync::atomic::AtomicBool>,
     v9_paused: bool,
     v9_halted_corruption: bool,
+    v9_halted_publication_unknown: bool,
+    v9_verify_pool: Option<Arc<crate::pitr::v9_archive::V9FrameVerifyPool>>,
     v9_config_override: Option<crate::pitr::v9_archive::V9StreamingArchiveConfig>,
     v9_telemetry: Arc<crate::pitr::v9_archive::V9StreamingArchiveTelemetryTracker>,
     reserved_permits: usize,
@@ -3090,6 +3092,8 @@ impl PitrBackgroundArchiveWorker {
                     v9_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                     v9_paused: false,
                     v9_halted_corruption: false,
+                    v9_halted_publication_unknown: false,
+                    v9_verify_pool: None,
                     v9_config_override: None,
                     v9_telemetry: Arc::new(
                         crate::pitr::v9_archive::V9StreamingArchiveTelemetryTracker::new(
@@ -3143,12 +3147,13 @@ impl PitrBackgroundArchiveWorker {
         let state = self.shared.0.lock();
         !state.v9_paused
             && !state.v9_halted_corruption
+            && !state.v9_halted_publication_unknown
             && (!state.v9_frozen_queue.is_empty() || state.v9_in_flight_lane0_segment_id.is_some())
     }
 
     fn is_v9_paused_or_halted(&self) -> bool {
         let state = self.shared.0.lock();
-        state.v9_paused || state.v9_halted_corruption
+        state.v9_paused || state.v9_halted_corruption || state.v9_halted_publication_unknown
     }
 
     fn v9_telemetry(&self) -> Arc<crate::pitr::v9_archive::V9StreamingArchiveTelemetryTracker> {
@@ -3167,7 +3172,7 @@ impl PitrBackgroundArchiveWorker {
             if state.stop {
                 anyhow::bail!("PITR background archive worker is shutting down");
             }
-            if state.v9_halted_corruption {
+            if state.v9_halted_corruption || state.v9_halted_publication_unknown {
                 return Ok(0);
             }
             state
@@ -3497,6 +3502,8 @@ impl PitrBackgroundArchiveWorker {
         if let Some(handle) = handle {
             let _ = handle.join();
         }
+        let pool = self.shared.0.lock().v9_verify_pool.take();
+        drop(pool);
     }
 
     fn stop_detached(&self) {
@@ -4161,6 +4168,13 @@ fn run_v9_streaming_archive_generation(
         state.v9_in_flight_lane0_segment_id = None;
         cvar.notify_all();
     };
+    let halt_publication_unknown = || {
+        let mut state = lock.lock();
+        state.v9_halted_publication_unknown = true;
+        state.v9_frozen_queue.clear();
+        state.v9_in_flight_lane0_segment_id = None;
+        cvar.notify_all();
+    };
 
     let Some(engine) = weak_engine.upgrade() else {
         finish_slot(false, RETRY_BACKOFF, None);
@@ -4449,7 +4463,7 @@ fn run_v9_streaming_archive_generation(
 
     if to_archive.is_empty() {
         // Every lane is already Archived/Reclaimable/absent; ensure reclaim runs.
-        {
+        let reclaim_res: Result<()> = {
             let (_barrier_trace, _barrier) = lock_pitr_barrier!(
                 engine.inner.rotation_flush_stall,
                 engine.pitr_barrier_lock,
@@ -4457,16 +4471,40 @@ fn run_v9_streaming_archive_generation(
             );
             let cur = engine.pitr_manifest_state.lock().clone();
             if cur.mode == PitrMode::Enabled {
-                let _ = engine.reclaim_reclaimable_pitr_sources(cur);
+                engine.reclaim_reclaimable_pitr_sources(cur).map(|_| ())
+            } else {
+                Ok(())
             }
+        };
+        if let Err(error) = reclaim_res {
+            let is_stopping = lock.lock().stop || cancel.load(Ordering::Acquire);
+            if !is_stopping {
+                log::error!(
+                    "V9 streaming archive reclaim-only retry failed for gen {}: {error:#}",
+                    generation.lane0_segment_id
+                );
+                *engine.pitr_last_archive_error.lock() =
+                    Some(crate::pitr::api::PitrArchiveErrorSummary {
+                        operation: crate::pitr::api::PitrOperation::Archive,
+                        path: engine
+                            .pitr_repository_path
+                            .lock()
+                            .clone()
+                            .unwrap_or_default(),
+                        kind: crate::pitr::api::PitrArchiveErrorKind::Unavailable,
+                    });
+                notify_spool_waiters();
+                return finish_slot(true, RETRY_BACKOFF, Some(generation));
+            }
+            return finish_slot(false, RETRY_BACKOFF, None);
         }
-        telemetry.record_generation_archived(
-            generation.lane0_segment_id,
-            0,
-            0,
-            0,
+        telemetry.mark_generation_completed(generation.lane0_segment_id);
+        let latest_state = engine.pitr_manifest_state.lock().clone();
+        telemetry.record_backlog_sample(
+            engine.v9_archive_backlog_bytes(&latest_state),
             std::time::Instant::now(),
         );
+        *engine.pitr_last_archive_error.lock() = None;
         notify_spool_waiters();
         return finish_slot(false, RETRY_BACKOFF, None);
     }
@@ -4498,6 +4536,29 @@ fn run_v9_streaming_archive_generation(
 
     let lane_workers = to_archive.len().min(config.max_concurrency.get()).max(1);
     let intra_lane_workers = (config.max_concurrency.get() / lane_workers).max(1);
+    let verify_pool: Option<Arc<crate::pitr::v9_archive::V9FrameVerifyPool>> = if intra_lane_workers
+        > 1
+    {
+        let existing = lock.lock().v9_verify_pool.clone();
+        match existing {
+            Some(pool) if pool.worker_count() == intra_lane_workers => Some(pool),
+            _ => match crate::pitr::v9_archive::V9FrameVerifyPool::new(intra_lane_workers) {
+                Ok(pool) => {
+                    let pool = Arc::new(pool);
+                    lock.lock().v9_verify_pool = Some(Arc::clone(&pool));
+                    Some(pool)
+                }
+                Err(error) => {
+                    log::warn!(
+                        "failed to spawn reusable V9 verify pool ({intra_lane_workers}): {error:#}; falling back to scoped verification"
+                    );
+                    None
+                }
+            },
+        }
+    } else {
+        None
+    };
     let phase_a_start = std::time::Instant::now();
     let mut prepared_lanes = Vec::with_capacity(to_archive.len());
     let mut first_error: Option<anyhow::Error> = None;
@@ -4513,6 +4574,7 @@ fn run_v9_streaming_archive_generation(
                     let transfer_mode = *staging_ctx.transfer_mode.lock();
                     let cancel_ref = cancel.as_ref();
                     let telemetry_ref = telemetry.as_ref();
+                    let verify_pool_ref = verify_pool.as_deref();
                     let wal_path = wal_path.as_path();
                     let frozen_boundary = *frozen_boundary;
                     let expected_header = *expected_header;
@@ -4536,6 +4598,7 @@ fn run_v9_streaming_archive_generation(
                             frozen_boundary,
                             config,
                             intra_lane_workers,
+                            verify_pool_ref,
                             limiter,
                             priority,
                             transfer_mode,
@@ -4609,8 +4672,11 @@ fn run_v9_streaming_archive_generation(
     }
 
     prepared_lanes.sort_by_key(|p| p.lane_id);
-    let total_wal_bytes: u64 = prepared_lanes.iter().map(|p| p.metadata.wal_bytes).sum();
-    let total_segments = prepared_lanes.len() as u64;
+    let prepared_stats: std::collections::BTreeMap<u64, (u64, u64)> = prepared_lanes
+        .iter()
+        .map(|p| (p.segment_id, (p.metadata.wal_bytes, p.active_duration_ns)))
+        .collect();
+    let _ = phase_a_start;
 
     // Phase B: Serialize object publication + Catalog v3 commit under
     // pitr_archive_lock only (never holding pitr_barrier_lock or state_lock).
@@ -4679,7 +4745,7 @@ fn run_v9_streaming_archive_generation(
     drop(prepared_lanes);
 
     if let Some(seg_id) = uncertain_seg_id {
-        let _ = engine.persist_pitr_lifecycle_record_from_current_state(
+        let persist_res = engine.persist_pitr_lifecycle_record_from_current_state(
             PitrManifestRecord::ArchivePublicationUnknown { segment_id: seg_id },
         );
         *engine.pitr_last_archive_error.lock() = Some(crate::pitr::api::PitrArchiveErrorSummary {
@@ -4691,8 +4757,23 @@ fn run_v9_streaming_archive_generation(
                 .unwrap_or_default(),
             kind: crate::pitr::api::PitrArchiveErrorKind::Unavailable,
         });
-        notify_spool_waiters();
-        return finish_slot(true, RETRY_BACKOFF, Some(generation));
+        match persist_res {
+            Ok(_) => {
+                notify_spool_waiters();
+                return finish_slot(false, RETRY_BACKOFF, None);
+            }
+            Err(persist_err) => {
+                log::error!(
+                    "V9 streaming archive failed to persist ArchivePublicationUnknown for segment {seg_id}: {persist_err:#}"
+                );
+                engine
+                    .pitr_publication_unknown
+                    .store(true, Ordering::Release);
+                notify_spool_waiters();
+                halt_publication_unknown();
+                return;
+            }
+        }
     }
 
     // Phase C: Persist SegmentArchived + release logical quota + persist
@@ -4731,6 +4812,21 @@ fn run_v9_streaming_archive_generation(
                             state,
                             state_lock,
                         )?;
+                        let now = std::time::Instant::now();
+                        for rec in &archived_records {
+                            if let PitrManifestRecord::SegmentArchived { segment_id } = *rec
+                                && let Some(&(wal_bytes, active_ns)) =
+                                    prepared_stats.get(&segment_id)
+                            {
+                                telemetry.record_segment_archived(
+                                    generation.lane0_segment_id,
+                                    segment_id,
+                                    wal_bytes,
+                                    active_ns,
+                                    now,
+                                );
+                            }
+                        }
                     }
                 }
                 let retained_resources = {
@@ -4814,6 +4910,13 @@ fn run_v9_streaming_archive_generation(
     };
 
     if let Some(error) = publish_error.or(phase_c_err) {
+        let is_corruption = error.downcast_ref::<V9ArchiveVerifyError>().is_some()
+            || error
+                .downcast_ref::<crate::pitr::catalog::CatalogConflictError>()
+                .is_some()
+            || error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::InvalidData);
         let is_stopping = lock.lock().stop || cancel.load(Ordering::Acquire);
         if !is_stopping {
             log::error!(
@@ -4828,9 +4931,17 @@ fn run_v9_streaming_archive_generation(
                         .lock()
                         .clone()
                         .unwrap_or_default(),
-                    kind: crate::pitr::api::PitrArchiveErrorKind::Unavailable,
+                    kind: if is_corruption {
+                        crate::pitr::api::PitrArchiveErrorKind::Corruption
+                    } else {
+                        crate::pitr::api::PitrArchiveErrorKind::Unavailable
+                    },
                 });
             notify_spool_waiters();
+            if is_corruption {
+                halt_corruption();
+                return;
+            }
             return finish_slot(true, RETRY_BACKOFF, Some(generation));
         }
         return finish_slot(false, RETRY_BACKOFF, None);
@@ -4840,28 +4951,12 @@ fn run_v9_streaming_archive_generation(
         return finish_slot(true, RETRY_BACKOFF, Some(generation));
     }
 
-    let active_ns = u64::try_from(phase_a_start.elapsed().as_nanos()).unwrap_or(u64::MAX);
-    telemetry.record_generation_archived(
-        generation.lane0_segment_id,
-        total_wal_bytes,
-        total_segments,
-        active_ns,
+    telemetry.mark_generation_completed(generation.lane0_segment_id);
+    let latest_state = engine.pitr_manifest_state.lock().clone();
+    telemetry.record_backlog_sample(
+        engine.v9_archive_backlog_bytes(&latest_state),
         std::time::Instant::now(),
     );
-    let backlog_bytes: u64 = engine
-        .pitr_manifest_state
-        .lock()
-        .obligations
-        .values()
-        .filter(|ob| {
-            matches!(
-                ob.state,
-                ObligationState::Freezing | ObligationState::Frozen | ObligationState::Archiving
-            )
-        })
-        .map(|ob| ob.logical_length)
-        .sum();
-    telemetry.record_backlog_sample(backlog_bytes, std::time::Instant::now());
     *engine.pitr_last_archive_error.lock() = None;
     notify_spool_waiters();
     finish_slot(false, RETRY_BACKOFF, None);
@@ -6324,6 +6419,41 @@ impl KvEngine {
         }
 
         Ok(status)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn v9_archive_backlog_bytes(&self, state: &crate::pitr::manifest::PitrState) -> u64 {
+        let active = self.inner.state.load().memtable.clone();
+        let active_wal_bytes = active.wal_logical_length().unwrap_or(0);
+        let sealed_unarchived_wal_bytes: u64 = state
+            .obligations
+            .values()
+            .filter(|obligation| {
+                matches!(
+                    obligation.state,
+                    crate::pitr::manifest::ObligationState::Sealing
+                        | crate::pitr::manifest::ObligationState::Sealed
+                        | crate::pitr::manifest::ObligationState::Freezing
+                        | crate::pitr::manifest::ObligationState::Frozen
+                        | crate::pitr::manifest::ObligationState::Archiving
+                )
+            })
+            .map(|obligation| obligation.logical_length)
+            .sum();
+        let active_is_sealing = LsmStorageInner::pitr_segment_of(&active)
+            .and_then(|id| state.obligations.get(&id))
+            .is_some_and(|obligation| {
+                matches!(
+                    obligation.state,
+                    crate::pitr::manifest::ObligationState::Sealing
+                        | crate::pitr::manifest::ObligationState::Freezing
+                )
+            });
+        sealed_unarchived_wal_bytes.saturating_add(if active_is_sealing {
+            0
+        } else {
+            active_wal_bytes
+        })
     }
 
     #[cfg(target_os = "linux")]
@@ -8870,9 +9000,9 @@ impl KvEngine {
             committed.extend(
                 self.pitr_archiver
                     .lock()
-                    .as_ref()
+                    .as_mut()
                     .ok_or_else(|| anyhow!("PITR archiver is not attached"))?
-                    .committed_segment_ids()?,
+                    .committed_segment_ids_after_durability_barrier()?,
             );
         }
         let mut records = Vec::new();
@@ -15589,6 +15719,26 @@ impl KvEngine {
                 obligation.state == crate::pitr::manifest::ObligationState::Reclaimable
             }) {
                 state = self.reconcile_durable_archive_obligations(state)?;
+            }
+            if state.mode == crate::pitr::manifest::PitrMode::Enabled
+                && state.wal_lane_count >= 2
+                && state
+                    .lane_boundaries
+                    .get(&0)
+                    .is_some_and(|b| b.wal_format == crate::pitr::manifest::PitrWalFormat::V9)
+                && !self.pitr_archive_worker.is_v9_paused_or_halted()
+                && let Some(weak_engine) = self.inner.weak_engine.get().cloned()
+                && let Ok(generations) = LsmStorageInner::collect_pending_v9_generations(
+                    &self.inner.path,
+                    &self.inner.options.wal_v8_lane_dirs,
+                    &state,
+                )
+            {
+                for pending_gen in generations {
+                    let _ = self
+                        .pitr_archive_worker
+                        .enqueue_v9_frozen_generation(weak_engine.clone(), pending_gen);
+                }
             }
             let identity = state
                 .timeline_id
@@ -75046,6 +75196,437 @@ mod tests {
             assert_eq!(reopened.get(k)?.as_deref(), Some(v.as_slice()));
         }
         reopened.close()?;
+
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v9_multi_lane_streaming_archive_copy_mode_small_burst_drains_without_livelock()
+    -> anyhow::Result<()> {
+        for burst_bytes in [8192_u64, 2048_u64] {
+            let dir = tempdir()?;
+            let db = dir.path().join("db");
+            let repo = dir.path().join("repo");
+            let opts = LsmStorageOptions {
+                enable_wal: true,
+                pitr_repository: Some(repo.clone()),
+                pitr_writer_format: crate::PitrWriterFormat::V9,
+                wal_v8_lane_count: 2,
+                ..LsmStorageOptions::default_for_test()
+            };
+            let engine = match crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+                KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel)
+            }) {
+                Ok(engine) => engine,
+                Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                    eprintln!("skipping V9 copy burst test (io_uring unavailable): {error:#}");
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
+            let runtime = crate::pitr::api::PitrRuntimeOptions {
+                archive_io_bytes_per_second: std::num::NonZeroU64::new(4 * 1024 * 1024),
+                archive_burst_bytes: std::num::NonZeroU64::new(burst_bytes).unwrap(),
+                archive_transfer_mode: crate::pitr::api::ArchiveTransferMode::Copy,
+                ..Default::default()
+            };
+            crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+                engine.enable_pitr(crate::pitr::api::PitrOptions {
+                    repository: repo.clone(),
+                    config: crate::pitr::api::PersistedPitrConfig {
+                        archive_interval: std::time::Duration::from_secs(3600),
+                        max_segment_bytes: 64 * 1024,
+                        max_unarchived_bytes: 8 * 1024 * 1024,
+                        max_source_spool_bytes: 8 * 1024 * 1024,
+                    },
+                    runtime,
+                })
+            })?;
+
+            for i in 0..8_u32 {
+                engine.put(
+                    format!("v9-copy-{burst_bytes}-{i}").as_bytes(),
+                    &vec![b'c'; 2048],
+                )?;
+            }
+            assert!(engine.rotate_v8_multi_lane_active_segment(None, false)?);
+            assert!(
+                engine.wait_until_v9_archive_idle_for_test(std::time::Duration::from_secs(15)),
+                "V9 Copy mode with burst_bytes={burst_bytes} livelocked"
+            );
+            assert!(
+                engine.pitr_last_archive_error.lock().is_none(),
+                "unexpected archive error with burst_bytes={burst_bytes}: {:?}",
+                *engine.pitr_last_archive_error.lock()
+            );
+            let replay = crate::pitr::catalog::replay_catalog(&std::fs::read(
+                repo.join("PITR_CATALOG_LOG"),
+            )?)?;
+            let committed_v9 = replay
+                .records
+                .iter()
+                .filter(|r| {
+                    matches!(
+                        r,
+                        crate::pitr::catalog::PitrCatalogRecord::CommitSegmentV9 { .. }
+                    )
+                })
+                .count();
+            assert!(
+                committed_v9 >= 2,
+                "expected >= 2 CommitSegmentV9 records for burst_bytes={burst_bytes}, got {committed_v9}"
+            );
+            engine.close()?;
+        }
+
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v9_multi_lane_streaming_archive_close_cancels_when_repository_lock_held()
+    -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let Some(engine) = open_v9_multi_lane_test_engine(
+            &db,
+            &repo,
+            2,
+            2,
+            vec![],
+            64 * 1024,
+            8 * 1024 * 1024,
+            8 * 1024 * 1024,
+        )?
+        else {
+            return Ok(());
+        };
+        engine.set_v9_archive_paused_for_test(true);
+        for i in 0..4_u32 {
+            engine.put(format!("v9-lock-{i}").as_bytes(), b"payload")?;
+        }
+        assert!(engine.rotate_v8_multi_lane_active_segment(None, false)?);
+
+        // Hold the repository LOCK externally before resuming the archive worker.
+        let held_repo = crate::backup::BackupRepository::open(&repo)?;
+        engine.set_v9_archive_paused_for_test(false);
+        std::thread::sleep(std::time::Duration::from_millis(120));
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let engine_for_close = Arc::clone(&engine);
+        let closer = std::thread::spawn(move || {
+            let res = engine_for_close.close();
+            let _ = done_tx.send(res);
+        });
+        let close_res = done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("engine.close() blocked while external BackupRepository held LOCK");
+        closer.join().expect("close thread panicked");
+        close_res?;
+        drop(held_repo);
+
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v9_multi_lane_streaming_archive_catalog_conflict_halts_with_corruption() -> anyhow::Result<()>
+    {
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let Some(engine) = open_v9_multi_lane_test_engine(
+            &db,
+            &repo,
+            2,
+            2,
+            vec![],
+            64 * 1024,
+            8 * 1024 * 1024,
+            8 * 1024 * 1024,
+        )?
+        else {
+            return Ok(());
+        };
+        engine.set_v9_archive_paused_for_test(true);
+        for i in 0..4_u32 {
+            engine.put(format!("v9-conflict-{i}").as_bytes(), b"value")?;
+        }
+        assert!(engine.rotate_v8_multi_lane_active_segment(None, false)?);
+
+        let (repo_id, timeline_id, epoch_id, seg_id, lane_id, wal_header) = {
+            let state = engine.pitr_manifest_state.lock();
+            let headers = LsmStorageInner::resolve_v9_obligation_expected_headers(&state)?;
+            let (&seg_id, ob) = state
+                .obligations
+                .iter()
+                .find(|(_, ob)| ob.lane_id == 0)
+                .expect("lane 0 frozen obligation");
+            let hdr = headers[&seg_id];
+            (
+                state.repository_id.expect("repo id"),
+                state.timeline_id.expect("timeline id"),
+                state.archive_epoch_id.expect("epoch id"),
+                seg_id,
+                ob.lane_id,
+                hdr,
+            )
+        };
+        let conflict_logical_anchor = crate::wal::v9::LogicalSegmentAnchor {
+            segment_id: seg_id,
+            incarnation: wal_header.incarnation,
+            ticket_end: 0,
+            durable_end: crate::wal::v9::WAL_V9_HEADER_LEN as u64,
+            last_commit_ts: 0,
+            prefix_digest: wal_header.initial_prefix_digest()?,
+            terminal_frontier_digest: [0x99; 32],
+        };
+        let conflict_anchor_digest = wal_header.logical_anchor_digest(&conflict_logical_anchor)?;
+        let conflict_meta = crate::pitr::catalog::ArchiveSegmentMetadata {
+            key: crate::pitr::catalog::SegmentKey {
+                repository_id: repo_id,
+                timeline_id: crate::pitr::TimelineId(timeline_id),
+                archive_epoch_id: crate::pitr::ArchiveEpochId(epoch_id),
+                segment_id: crate::pitr::SegmentId(seg_id),
+            },
+            wal_header_flags: wal_header.flags,
+            lane_id,
+            lane_count: 2,
+            logical_anchor: conflict_logical_anchor,
+            anchor: crate::pitr::SegmentAnchorV9 {
+                segment_id: crate::pitr::SegmentId(seg_id),
+                logical_anchor_digest: conflict_anchor_digest,
+            },
+            predecessor: wal_header.predecessor,
+            wal_digest: [0xaa; 32],
+            index_digest: [0xbb; 32],
+            wal_bytes: (crate::wal::v9::WAL_V9_HEADER_LEN + crate::wal::v9::WAL_V9_FRAME_LEN)
+                as u64,
+            batch_count: 0,
+            logical_bytes: 0,
+            first_commit_ts: None,
+            last_commit_ts: None,
+            source_identity: [0xcc; 32],
+        };
+        let encoded = crate::pitr::catalog::encode_catalog(&[
+            crate::pitr::catalog::PitrCatalogRecord::CommitSegmentV9 {
+                metadata: Box::new(conflict_meta),
+            },
+        ])?;
+        std::fs::write(repo.join("PITR_CATALOG_LOG"), &encoded)?;
+        {
+            let mut guard = engine.pitr_archiver.lock();
+            let archiver = crate::pitr::archiver::PitrArchiver::new(
+                &repo,
+                crate::pitr::limiter::ArchiveLimiterOptions {
+                    bytes_per_second: None,
+                    burst_bytes: std::num::NonZeroU64::new(1024 * 1024).unwrap(),
+                },
+                std::time::Instant::now(),
+            )?;
+            *guard = Some(archiver);
+        }
+
+        engine.set_v9_archive_paused_for_test(false);
+        assert!(
+            engine.wait_until_v9_archive_idle_for_test(std::time::Duration::from_secs(10)),
+            "deterministic catalog conflict must halt instead of retrying forever"
+        );
+        let err = engine
+            .pitr_last_archive_error
+            .lock()
+            .clone()
+            .expect("expected corruption error on catalog conflict");
+        assert_eq!(err.kind, crate::pitr::api::PitrArchiveErrorKind::Corruption);
+        assert!(
+            engine
+                .pitr_archive_worker
+                .shared
+                .0
+                .lock()
+                .v9_halted_corruption
+        );
+        engine.close()?;
+
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "chaos-testing"))]
+    #[test]
+    fn failpoint_v9_multi_lane_streaming_archive_catalog_fsync_and_manifest_append_failure_pauses_publication_and_reclaim()
+    -> anyhow::Result<()> {
+        struct FailpointGuard(&'static str);
+        impl Drop for FailpointGuard {
+            fn drop(&mut self) {
+                fail::remove(self.0);
+            }
+        }
+
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let Some(engine) = open_v9_multi_lane_test_engine(
+            &db,
+            &repo,
+            2,
+            2,
+            vec![],
+            64 * 1024,
+            8 * 1024 * 1024,
+            8 * 1024 * 1024,
+        )?
+        else {
+            return Ok(());
+        };
+        engine.set_v9_archive_paused_for_test(true);
+        let mut expected = std::collections::BTreeMap::new();
+        for i in 0..8_u32 {
+            let k = format!("v9-pub-unk-{i:04}").into_bytes();
+            let v = format!("val-{i:04}").into_bytes();
+            engine.put(&k, &v)?;
+            expected.insert(k, v);
+        }
+        assert!(engine.rotate_v8_multi_lane_active_segment(None, false)?);
+        let frozen_wals: Vec<std::path::PathBuf> = engine
+            .pitr_manifest_state
+            .lock()
+            .obligations
+            .iter()
+            .map(|(&seg_id, ob)| {
+                crate::wal::v8::multi_lane::lane_wal_path(&db, &[], ob.lane_id, seg_id)
+            })
+            .collect();
+        while !engine.inner.state.load().imm_memtables.is_empty() {
+            engine.inner.force_flush_next_imm_memtable()?;
+        }
+
+        const FP_NAME: &str = "pitr.manifest.archive_publication_unknown_append_failure";
+        crate::chaos::failpoint::cfg(FP_NAME, "return(injected)")
+            .map_err(|e| anyhow::anyhow!("failpoint cfg: {e}"))?;
+        let _fp_guard = FailpointGuard(FP_NAME);
+        crate::pitr::archiver::set_catalog_publication_test_mode(&repo, 1);
+
+        engine.set_v9_archive_paused_for_test(false);
+        assert!(
+            engine.wait_until_v9_archive_idle_for_test(std::time::Duration::from_secs(10)),
+            "archiver must halt when both catalog fsync and ArchivePublicationUnknown persist fail"
+        );
+        assert!(
+            engine
+                .pitr_publication_unknown
+                .load(std::sync::atomic::Ordering::Acquire)
+        );
+        assert!(
+            engine
+                .pitr_archive_worker
+                .shared
+                .0
+                .lock()
+                .v9_halted_publication_unknown
+        );
+        let committed = engine
+            .pitr_archiver
+            .lock()
+            .as_ref()
+            .expect("archiver attached")
+            .committed_segment_ids()?;
+        assert!(
+            !committed.contains(&0),
+            "unconfirmed segment 0 must be hidden from committed_segment_ids()"
+        );
+        for wal in &frozen_wals {
+            assert!(
+                wal.exists(),
+                "frozen WAL must not be reclaimed after publication uncertainty: {}",
+                wal.display()
+            );
+        }
+
+        drop(_fp_guard);
+        engine.close_storage()?;
+        drop(engine);
+
+        let reopen_opts = LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo),
+            pitr_writer_format: crate::PitrWriterFormat::V9,
+            wal_v8_lane_count: 2,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let reopened = crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+            KvEngine::open_with_wal_io_mode(&db, reopen_opts, crate::wal::WalIoMode::Parallel)
+        })?;
+        for (k, v) in &expected {
+            assert_eq!(reopened.get(k)?.as_deref(), Some(v.as_slice()));
+        }
+        reopened.close()?;
+
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v9_multi_lane_index_time_bounds_rejects_oversized_index_before_reading() -> anyhow::Result<()>
+    {
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let Some(engine) = open_v9_multi_lane_test_engine(
+            &db,
+            &repo,
+            2,
+            2,
+            vec![],
+            64 * 1024,
+            8 * 1024 * 1024,
+            8 * 1024 * 1024,
+        )?
+        else {
+            return Ok(());
+        };
+        for i in 0..4_u32 {
+            engine.put(format!("v9-idx-size-{i}").as_bytes(), b"payload")?;
+        }
+        assert!(engine.rotate_v8_multi_lane_active_segment(None, false)?);
+        assert!(engine.wait_until_v9_archive_idle_for_test(std::time::Duration::from_secs(15)));
+
+        let replay =
+            crate::pitr::catalog::replay_catalog(&std::fs::read(repo.join("PITR_CATALOG_LOG"))?)?;
+        let meta = replay
+            .records
+            .iter()
+            .find_map(|r| match r {
+                crate::pitr::catalog::PitrCatalogRecord::CommitSegmentV9 { metadata } => {
+                    Some(metadata.as_ref())
+                }
+                _ => None,
+            })
+            .expect("committed V9 segment");
+        let idx_name = crate::pitr::archive::archive_object_name(
+            meta.key.timeline_id,
+            meta.key.archive_epoch_id,
+            meta.key.segment_id,
+            crate::pitr::archive::ArchiveObjectKind::Index,
+            meta.index_digest,
+        );
+        let idx_path = repo.join("wal").join(idx_name);
+        let mut bytes = std::fs::read(&idx_path)?;
+        bytes.extend_from_slice(&[0_u8; 4096]);
+        std::fs::write(&idx_path, bytes)?;
+
+        let err = engine
+            .pitr_status(crate::pitr::api::PitrStatusOptions {
+                cursor: None,
+                page_size: std::num::NonZeroUsize::new(16).unwrap(),
+            })
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("v9 PITR index size mismatch"),
+            "unexpected error for oversized .v9idx: {err:#}"
+        );
+        engine.close()?;
 
         Ok(())
     }
