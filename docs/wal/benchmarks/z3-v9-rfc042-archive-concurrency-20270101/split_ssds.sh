@@ -94,27 +94,48 @@ for dev in "$dev0" "$dev1"; do
     exit 1
   fi
   python3 - "$dev" <<'PY'
-import json, subprocess, sys
+import json, os, subprocess, sys
 dev = sys.argv[1]
-out = subprocess.check_output(["lsblk", "-J", "-p", "-o", "NAME,TYPE,MOUNTPOINT,MOUNTPOINTS", dev], text=True)
+out = subprocess.check_output(["lsblk", "-J", "-p", "-o", "NAME,KNAME,TYPE,MOUNTPOINT,MOUNTPOINTS", dev], text=True)
 data = json.loads(out)
 
-def walk(nodes):
+def check_holders(name, kname):
+    kbase = os.path.basename(kname or name)
+    holders_dir = f"/sys/class/block/{kbase}/holders"
+    if os.path.isdir(holders_dir):
+        holders = sorted(os.listdir(holders_dir))
+        if holders:
+            print(f"ERROR: device/partition {name} on {dev} is still held by: {holders}", file=sys.stderr)
+            sys.exit(1)
+
+def walk(nodes, is_root=True):
     for node in nodes or []:
         name = node.get("name") or ""
+        kname = node.get("kname") or name
         dtype = node.get("type") or ""
+        children = node.get("children") or []
         mps = [m for m in (node.get("mountpoints") or []) if m]
         if node.get("mountpoint"):
             mps.append(node["mountpoint"])
         if mps:
             print(f"ERROR: device/partition {name} on {dev} is still mounted at {sorted(set(mps))}", file=sys.stderr)
             sys.exit(1)
-        if name != dev and dtype in ("md", "lvm", "crypt", "dm"):
-            print(f"ERROR: device {dev} has active stacked child {name} (type={dtype})", file=sys.stderr)
+        check_holders(name, kname)
+        if is_root and name == dev:
+            if dtype != "disk":
+                print(f"ERROR: root device {name} has unexpected type={dtype!r} (expected 'disk')", file=sys.stderr)
+                sys.exit(1)
+        elif dtype == "part":
+            if children:
+                child_desc = [(c.get("name"), c.get("type")) for c in children]
+                print(f"ERROR: partition {name} on {dev} has active stacked children: {child_desc}", file=sys.stderr)
+                sys.exit(1)
+        else:
+            print(f"ERROR: device {dev} has unsupported/active child {name} (type={dtype!r})", file=sys.stderr)
             sys.exit(1)
-        walk(node.get("children"))
+        walk(children, is_root=False)
 
-walk(data.get("blockdevices"))
+walk(data.get("blockdevices"), is_root=True)
 PY
 done
 

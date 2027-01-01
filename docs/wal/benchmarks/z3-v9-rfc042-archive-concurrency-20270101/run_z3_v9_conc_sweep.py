@@ -10,20 +10,19 @@ Fixed workload across all 15 runs:
   1 GiB/lane segment, 2 GiB target SST, memtable_limit=8, 20 GiB spool,
   leveled compaction, archive on ssd1, warmup=3s, latency_sample_every=16.
 
-Plan (15 runs total):
-- Phase 1 (12 Release runs, 3s+45s): 3 counterbalanced rounds across 4 arms:
-    v8_inc_on (V8 incremental seal)
-    v9_c1     (V9 TOYKV_PITR_V9_ARCHIVE_MAX_CONCURRENCY=1)
-    v9_c2     (V9 TOYKV_PITR_V9_ARCHIVE_MAX_CONCURRENCY=2)
-    v9_c4     (V9 TOYKV_PITR_V9_ARCHIVE_MAX_CONCURRENCY=4)
-  Timeline env var is UNSET (zero overhead).
-- Winner selection (deterministic after Phase 1):
-    Among v9_c1/v9_c2/v9_c4, filter to mean_p99_ms <= v8_mean_p99_ms;
-    pick highest mean_tps in filtered set, else highest mean_tps overall.
-- Phase 2 (1 Release run, 3s+180s): winning V9 arm with 1 Hz in-memory backlog timeline
-    exported to sustained_180s_backlog_timeline.csv (zero disk I/O during window).
-- Phase 3 (2 bench runs, 3s+45s): 1 diagnostic pair (v8_inc_on vs winner V9 arm)
-    for Rotation P50/P99/Max breakdown strictly separated from Release scores.
+Plan:
+- Fresh mode (15 runs total, without --reuse-attempt1-dir):
+  - Phase 1 (12 Release runs, 3s+45s): 3 balanced rounds across 4 arms
+      v8_inc_on, v9_c1, v9_c2, v9_c4 (timeline env var UNSET).
+  - Phase 2 (1 Release run, 3s+180s): winning V9 arm with 1 Hz in-memory backlog timeline
+      exported to sustained_180s_backlog_timeline.csv (zero disk I/O during window).
+  - Phase 3 (2 bench runs, 3s+45s): 1 diagnostic pair (v8_inc_on vs winner V9 arm)
+      for Rotation P50/P99/Max breakdown strictly separated from Release scores.
+- Reuse mode (12 runs total, with --reuse-attempt1-dir pointing to verified Attempt 1):
+  - Phase 1 (9 Release runs, 3s+45s): 3 Latin-square rounds across 3 arms
+      v8_inc_on, v9_c2, v9_c4 (each arm occupies positions 1/2/3 once);
+      v9_c1 is disqualified only after verifying attempt1's stderr.log contains spool overflow.
+  - Phase 2 (1 Release run, 3s+180s) + Phase 3 (2 bench runs, 3s+45s).
 """
 
 from __future__ import annotations
@@ -95,10 +94,15 @@ CLK_TCK = float(os.sysconf("SC_CLK_TCK"))
 TOKIO_PREFIXES = ("tokio-rt-worker", "tokio-runtime-w")
 THREAD_GROUPS = ("worker", "tokio", "inc_seal", "inc_aux", "v9_archive", "other")
 
-PHASE1_ORDERS = (
+PHASE1_ORDERS_4ARM = (
+    (1, ("v8_inc_on", "v9_c1", "v9_c2", "v9_c4")),
+    (2, ("v9_c2", "v9_c4", "v8_inc_on", "v9_c1")),
+    (3, ("v9_c4", "v8_inc_on", "v9_c1", "v9_c2")),
+)
+PHASE1_ORDERS_3ARM = (
     (1, ("v8_inc_on", "v9_c2", "v9_c4")),
-    (2, ("v9_c4", "v9_c2", "v8_inc_on")),
-    (3, ("v9_c2", "v8_inc_on", "v9_c4")),
+    (2, ("v9_c2", "v9_c4", "v8_inc_on")),
+    (3, ("v9_c4", "v8_inc_on", "v9_c2")),
 )
 
 V9_ARM_CONCURRENCY = {
@@ -530,9 +534,10 @@ def make_run_row(
     }
 
 
-def build_phase1_plan() -> list[dict]:
+def build_phase1_plan(*, include_c1: bool) -> list[dict]:
     plan: list[dict] = []
-    for rnd, order in PHASE1_ORDERS:
+    orders = PHASE1_ORDERS_4ARM if include_c1 else PHASE1_ORDERS_3ARM
+    for rnd, order in orders:
         for mode in order:
             plan.append(
                 make_run_row(
@@ -549,19 +554,27 @@ def build_phase1_plan() -> list[dict]:
     return plan
 
 
-def select_winner_arm(phase1_rows: list[dict]) -> dict:
+def select_winner_arm(
+    phase1_rows: list[dict], *, verified_attempt1_c1_error: str | None = None
+) -> dict:
     by_mode: dict[str, list[dict]] = {}
     for r in phase1_rows:
         by_mode.setdefault(r["mode"], []).append(r)
 
-    stats: dict[str, dict] = {
-        "v9_c1": {
+    stats: dict[str, dict] = {}
+    if verified_attempt1_c1_error is not None:
+        stats["v9_c1"] = {
             "status": "disqualified_spool_overflow_attempt1",
-            "error": "Error: v7 source spool limit exceeded",
+            "error": verified_attempt1_c1_error,
             "max_concurrency": 1,
         }
-    }
-    for mode in ("v8_inc_on", "v9_c2", "v9_c4"):
+        eval_modes = ("v8_inc_on", "v9_c2", "v9_c4")
+        v9_modes = ("v9_c2", "v9_c4")
+    else:
+        eval_modes = ("v8_inc_on", "v9_c1", "v9_c2", "v9_c4")
+        v9_modes = ("v9_c1", "v9_c2", "v9_c4")
+
+    for mode in eval_modes:
         rs = by_mode.get(mode, [])
         ok_rs = [r for r in rs if r.get("status") == "ok"]
         ovf_rs = [r for r in rs if r.get("status") == "spool_overflow"]
@@ -591,7 +604,7 @@ def select_winner_arm(phase1_rows: list[dict]) -> dict:
         raise RuntimeError(f"v8_inc_on baseline incomplete: {stats['v8_inc_on']}")
     v9_eligible_clean = [
         m
-        for m in ("v9_c2", "v9_c4")
+        for m in v9_modes
         if stats[m]["spool_overflow_runs"] == 0 and stats[m]["ok_runs"] == 3
     ]
     if not v9_eligible_clean:
@@ -645,6 +658,14 @@ def analyze_backlog_timeline(path: Path) -> dict:
     if len(rows) < MIN_TIMELINE_SAMPLES:
         raise RuntimeError(f"Expected >= {MIN_TIMELINE_SAMPLES} backlog timeline samples, got {len(rows)}")
 
+    raw_sample_count = len(rows)
+    dedup_rows: list[dict] = []
+    for r in rows:
+        if dedup_rows and (r["elapsed_s"] - dedup_rows[-1]["elapsed_s"]) < 0.1:
+            continue
+        dedup_rows.append(r)
+    rows = dedup_rows
+
     def summarize_bytes(vals: list[int]) -> dict:
         mib_vals = [v / MIB for v in vals]
         return {
@@ -687,7 +708,9 @@ def analyze_backlog_timeline(path: Path) -> dict:
     spool_max_bytes = max(r["source_spool_bytes"] for r in rows)
     last = rows[-1]
     return {
+        "raw_sample_count": raw_sample_count,
         "sample_count": len(rows),
+        "dedup_sample_count": len(rows),
         "steady_sample_count": len(steady),
         "duration_s": round(rows[-1]["elapsed_s"] - rows[0]["elapsed_s"], 3),
         "sealed_unarchived_wal": summarize_bytes([r["sealed_unarchived_wal_bytes"] for r in rows]),
@@ -855,6 +878,7 @@ def extract_rotation_events(run_id: str, row: dict, record: dict) -> tuple[list[
         return [], {}
     measure_window_ms = float(record.get("result", {}).get("measure_window_ms") or (row["measure_secs"] * 1000.0))
     ev_rows: list[dict] = []
+    all_clipped_adm: list[float] = []
     in_window_adm: list[float] = []
     in_window_total: list[float] = []
     in_window_trunc: list[float] = []
@@ -867,6 +891,8 @@ def extract_rotation_events(run_id: str, row: dict, record: dict) -> tuple[list[
         total_full = float(ev.get("seal_total_full_ms", 0.0))
         adm_clipped = float(ev.get("admission_stopped_clipped_ms", 0.0))
         is_cross = (started + total_full) > measure_window_ms or started < 0.0
+        if adm_clipped > 0.0 or not is_cross:
+            all_clipped_adm.append(adm_clipped)
         if is_cross:
             cross_window += 1
         else:
@@ -888,10 +914,11 @@ def extract_rotation_events(run_id: str, row: dict, record: dict) -> tuple[list[
         "total_events": len(ev_rows),
         "cross_window_excluded": cross_window,
         "in_window_events": len(in_window_total),
-        "adm_stopped_p50_ms": percentile(in_window_adm, 50),
-        "adm_stopped_p95_ms": percentile(in_window_adm, 95),
-        "adm_stopped_p99_ms": percentile(in_window_adm, 99),
-        "adm_stopped_max_ms": percentile(in_window_adm, 100),
+        "adm_stopped_p50_ms": percentile(all_clipped_adm, 50),
+        "adm_stopped_p95_ms": percentile(all_clipped_adm, 95),
+        "adm_stopped_p99_ms": percentile(all_clipped_adm, 99),
+        "adm_stopped_max_ms": percentile(all_clipped_adm, 100),
+        "in_window_adm_stopped_max_ms": percentile(in_window_adm, 100),
         "seal_total_p50_ms": percentile(in_window_total, 50),
         "seal_total_p95_ms": percentile(in_window_total, 95),
         "seal_total_p99_ms": percentile(in_window_total, 99),
@@ -988,15 +1015,19 @@ def execute_run(
         wait_idle(devs, quiet_s=float(row["quiet_s"]), timeout_s=60.0)
         with stdout_path.open("w") as stdout_f, stderr_path.open("w") as stderr_f:
             t_start = time.monotonic()
-            proc = subprocess.Popen(
-                cmd,
-                stdout=stdout_f,
-                stderr=stderr_f,
-                env=env,
-                text=True,
-                start_new_session=True,
-            )
-            _ACTIVE_PROC = proc
+            signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT})
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=stdout_f,
+                    stderr=stderr_f,
+                    env=env,
+                    text=True,
+                    start_new_session=True,
+                )
+                _ACTIVE_PROC = proc
+            finally:
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM, signal.SIGINT})
 
             t_spawn = None
             spawn_deadline = t_start + 30.0
@@ -1425,7 +1456,9 @@ def main() -> int:
         raise RuntimeError(f"Refusing to overwrite existing RESULTS_DIR: {RESULTS_DIR}")
     RESULTS_DIR.mkdir(parents=True, exist_ok=False)
 
-    planned_runs_total = 12
+    include_c1 = args.reuse_attempt1_dir is None
+    planned_runs_total = 15 if include_c1 else 12
+    verified_attempt1_c1_error: str | None = None
     started = 0
     completed = 0
     export_complete = False
@@ -1459,12 +1492,21 @@ def main() -> int:
         }
         (RESULTS_DIR / "host-metadata.json").write_text(json.dumps(host_meta, indent=2) + "\n")
 
-        phase1_plan = build_phase1_plan()
+        phase1_plan = build_phase1_plan(include_c1=include_c1)
         plan_full.extend(phase1_plan)
         (RESULTS_DIR / "plan.json").write_text(json.dumps(plan_full, indent=2) + "\n")
 
         if args.reuse_attempt1_dir is not None:
             att1 = args.reuse_attempt1_dir.resolve(strict=True)
+            c1_stderr_path = att1 / "runs" / "p1_r1_v9_c1" / "stderr.log"
+            if not c1_stderr_path.is_file():
+                raise RuntimeError(f"Missing required Attempt 1 v9_c1 stderr evidence: {c1_stderr_path}")
+            c1_stderr_text = c1_stderr_path.read_text().strip()
+            if "source spool limit exceeded" not in c1_stderr_text:
+                raise RuntimeError(
+                    f"Attempt 1 v9_c1 stderr does not confirm spool overflow: {c1_stderr_text[:300]}"
+                )
+            verified_attempt1_c1_error = c1_stderr_text
             print(f"=== Reusing verified fio & binaries from {att1} ===", flush=True)
             fio_data = json.loads((att1 / "fio_summary.json").read_text())
             fio_gate_passed = bool(fio_data["gate"]["passed"])
@@ -1534,7 +1576,9 @@ def main() -> int:
             write_csv(RESULTS_DIR / "runs.partial.csv", rows_out)
             write_csv(RESULTS_DIR / "thread_telemetry.partial.csv", telemetry_out)
 
-        winner_info = select_winner_arm(phase1_rows)
+        winner_info = select_winner_arm(
+            phase1_rows, verified_attempt1_c1_error=verified_attempt1_c1_error
+        )
         winner_arm = winner_info["winner_arm"]
         print(
             f"=== Phase 1 winner: {winner_arm} (max_concurrency={winner_info['winner_concurrency']}, "
@@ -1653,10 +1697,12 @@ def main() -> int:
                 "steady_30_180s_source_spool_slope_mib_s": steady_spool_slope,
                 "spool_peak_fraction_of_20gib": spool_peak_frac,
                 "half_comparison": timeline_summary["half_comparison"],
-                "note": "Review full 1 Hz timeline; advisory threshold steady_lag_slope <= 0.5 MiB/s and spool_peak < 0.90",
+                "note": "Review full 1 Hz timeline; advisory threshold steady_lag_slope <= 0.5 MiB/s, steady_spool_slope <= 0.5 MiB/s, and spool_peak < 0.90",
                 "advisory_passed": (
                     steady_lag_slope is not None
                     and steady_lag_slope <= 0.5
+                    and steady_spool_slope is not None
+                    and steady_spool_slope <= 0.5
                     and spool_peak_frac < 0.90
                 ),
             },

@@ -3,7 +3,7 @@
 Same-host, single-variable experiment on `z3-highmem-16-highlssd` (`us-east1-b`) evaluating:
 
 1. `TOYKV_PITR_V9_ARCHIVE_MAX_CONCURRENCY` = `1`, `2`, `4` against V8 incremental seal (`v8_inc_on`) under identical `4L2W` full-pipeline parameters (`1 GiB`/lane segments, `2 GiB` target SST, `memtable_limit=8`, `20 GiB` spool, `leveled` compaction, archive on `ssd1`, `3 s + 45 s`, uninstrumented Release).
-2. A **180 s sustained backlog validation** on the winning V9 arm (`v9_c2`) using a lock-free, in-memory 1 Hz sampler (`KvEngine::pitr_v9_backlog_sample()`) with zero disk I/O and no `BackupRepository::open` or `pitr_barrier_lock` contention during the measurement window.
+2. A **180 s sustained backlog validation** on the winning V9 arm (`v9_c2`) using an in-memory 1 Hz sampler (`KvEngine::pitr_v9_backlog_sample()`) on a Tokio task with zero disk I/O and no `BackupRepository::open`, `pitr_barrier_lock`, or `pitr_archive_lock` acquisition during the measurement window (note: it does acquire in-memory `pitr_manifest_state`, archive-worker, and telemetry mutexes).
 3. A **1-pair `bench` diagnostic** (`v8_inc_on` vs `v9_c2`, strictly separated from Release scores) confirming Rotation Max `< 10 ms` at `max_concurrency=2`.
 
 Production defaults (`PitrWriterFormat::V8`, `wal_v8_lane_count = 1`) remain **unchanged**.
@@ -17,12 +17,15 @@ Production defaults (`PitrWriterFormat::V8`, `wal_v8_lane_count = 1`) remain **u
 | 3 | Rotation Max | `< 10.0 ms` | **`8.240 ms`** (6/6 in-window; V8 `174.245 ms`) | **PASS** |
 | 4 | Archive backlog sustainability (180 s) | No sustained growth | Steady-state `archive_lag_slope = -1.198 MiB/s`, `source_spool_slope = -0.377 MiB/s`, spool peak `42.46%` of `20 GiB`, `23` gens / `82.538 GiB` archived | **PASS** |
 
-**Recommendation:** **Keep `PitrWriterFormat::V8` as the production default for now** (Gates 1 and 2 are not yet met). However, V9 streaming archive sustainability is now **confirmed** at `max_concurrency=2`, and lowering `max_concurrency` from `4` to `2` eliminates **83.7%** of the P99 regression observed in [PR #999](../z3-v9-rfc042-pr7-qualification-20270101/README.md) (`+18.46%` -> `+3.00%` vs V8) while reducing P99.9 by `41.51%`, Max latency by `52.59%`, background CPU by `36.61%`, NVMe reads by `33.82%`, and Rotation Max by `21.1x`.
+**Recommendation:** **Keep `PitrWriterFormat::V8` as the production default for now** (Gates 1 and 2 are not yet met). However, V9 streaming archive sustainability is now **confirmed** at `max_concurrency=2`:
+- **Concurrency effect (`v9_c4` -> `v9_c2`):** P99 drops **`−13.05%`** (`9.286` -> `8.074 ms`, eliminating **`83.7%`** of the `+18.46%` P99 gap vs V8), P99.9 drops **`−13.91%`** (`35.596` -> `30.646 ms`), and Max latency drops **`−25.87%`** (`115.609` -> `85.702 ms`) at virtually unchanged TPS (`+0.07%`).
+- **Format effect (`v9_c2` vs `v8_inc_on`):** TPS increases **`+6.36%`**, P99.9 drops **`−41.51%`** (`52.397` -> `30.646 ms`), Max latency drops **`−52.59%`** (`180.785` -> `85.702 ms`), background CPU drops **`−36.61%`** (`8.424` -> `5.340 us/op`), NVMe reads drop **`−33.82%`** (`753.17` -> `498.42 MiB/s`), and `bench` Rotation Max is **`21.1x` lower** (`8.240` vs `174.245 ms`).
 
 ## Environment & Provenance
 
 - **Base commit:** `d8b6fee59d9194db16c7c89c27693a68ed27c52e` (`main`, post-PR #999)
-- **Isolated benchmark patch:** [`v9-conc-sweep-cli.patch`](v9-conc-sweep-cli.patch) (SHA-256 `2ab118446803130bdf84a44e656991b5d2712ae0a94809fccf3cbf6b4864a4e1`)
+- **Executed isolated benchmark patch SHA-256 (during Z3 run):** `2ab118446803130bdf84a44e656991b5d2712ae0a94809fccf3cbf6b4864a4e1` (recorded in [`host-metadata.json`](host-metadata.json) and [`builds.json`](builds.json))
+- **Post-run hardened patch:** [`v9-conc-sweep-cli.patch`](v9-conc-sweep-cli.patch) (SHA-256 `1326dcd815288bf69abea2d50b50cbfc5f26aad4da6bf8d6f2fb50ee098be4f4` — updated after the Z3 run to address PR #1000 review items: refuse non-empty external `--pitr-repository`, fix sampler start-phase race, skip duplicate trailing sample, retry torn manifest/active snapshots)
 - **Verified raw archive:** [`z3-v9-conc-sweep.tgz`](z3-v9-conc-sweep.tgz) ([`z3-v9-conc-sweep.tgz.sha256`](z3-v9-conc-sweep.tgz.sha256): `267125dd52b688a08f457eeab2195d2c1213f83a85ad89107b5eb5b24cbab697`)
 - **Machine:** `z3-highmem-16-highlssd` (`us-east1-b`), `Intel(R) Xeon(R) Platinum 8481C CPU @ 2.70GHz`, 16 vCPUs, kernel `7.0.0-1022-gcp`, `rustc 1.101.0 (4fe83d837 2026-12-22)`
 - **Storage:** Dual independent NVMe Local SSDs formatted `ext4 rw,noatime` (`/dev/nvme1n1` `st_dev=66309` at `/mnt/ssd0`, `/dev/nvme2n1` `st_dev=66310` at `/mnt/ssd1`; no RAID)
@@ -35,10 +38,12 @@ Production defaults (`PitrWriterFormat::V8`, `wal_v8_lane_count = 1`) remain **u
 
 In Attempt 1 (`runs/p1_r1_v9_c1`, preserved inside [`z3-v9-conc-sweep.tgz`](z3-v9-conc-sweep.tgz) under `attempt1_c1_overflow/`), `v9_c1` (`max_concurrency=1`) exhausted the `20 GiB` spool and exited with `rc=1: Error: v7 source spool limit exceeded` within the 45 s run. (For reference, Attempt 1 `p1_r1_v8_inc_on` scored `272,916.97 TPS`, `P99 = 7.811 ms`, `43.674 us/op`.)
 
-Attempt 2 reused the same VM, verified `fio_summary.json`, and SHA-256-verified prebuilt binaries to run 3 counterbalanced rounds across `v8_inc_on`, `v9_c2`, and `v9_c4` (9 scored Release runs):
+Attempt 2 reused the same VM, verified `fio_summary.json`, and SHA-256-verified prebuilt binaries to run 3 rounds across `v8_inc_on`, `v9_c2`, and `v9_c4` (9 scored Release runs):
 - Round 1: `v8_inc_on`, `v9_c2`, `v9_c4`
 - Round 2: `v9_c4`, `v9_c2`, `v8_inc_on`
 - Round 3: `v9_c2`, `v8_inc_on`, `v9_c4`
+
+*Order-balance note:* In the executed Attempt 2 order, `v9_c2` appeared second twice and `v9_c4` appeared third twice. Post-run, [`run_z3_v9_conc_sweep.py`](run_z3_v9_conc_sweep.py) was updated to use a balanced Latin square (`ABC`, `BCA`, `CAB`) so each arm occupies positions 1, 2, and 3 once on future runs.
 
 ### 3-Round Mean Summary
 
@@ -94,6 +99,16 @@ Run `p2_sustained_180s_v9_c2` ran for `3 s warmup + 180 s measure` with the in-m
 
 All three steady-state backlog slopes are negative, `pending_generations` stayed bounded at `0–2`, and `source_spool` never exceeded `42.46%` of the `20 GiB` budget over 180 s / 82.5 GiB of archived WAL.
 
+*Duplicate tail-sample disclosure:* The raw CSV contains two final samples `15 us` apart (`180000.926 ms` and `180000.941 ms`). Removing the duplicate (and optionally excluding both samples slightly past `180.0 s`) leaves every steady-state `[30, 180 s]` OLS slope negative:
+
+| Dataset | Rows (`steady_n`) | `sealed_unarchived_wal` (`MiB/s`) | `source_spool` (`MiB/s`) | `archive_lag` (`MiB/s`) |
+|---|---:|---:|---:|---:|
+| Raw archive (as executed) | 182 (152) | −1.102 | −0.377 | −1.198 |
+| Deduplicated (`dt >= 100 ms`) | 181 (151) | −1.208 | −0.587 | −0.847 |
+| Strictly `<= 180.0 s` | 180 (150) | −1.319 | −0.808 | −0.478 |
+
+Post-run, both [`v9-conc-sweep-cli.patch`](v9-conc-sweep-cli.patch) and [`run_z3_v9_conc_sweep.py`](run_z3_v9_conc_sweep.py) were updated to skip/deduplicate trailing samples within `100 ms`.
+
 ## Phase 3: `bench` Rotation-Pause Diagnostic (45 s, Strictly Separated)
 
 Run with `--features bench` (`p3_diag_v8_inc_on` vs `p3_diag_v9_c2`); excluded from Release throughput scores. All events fell cleanly inside the measurement window (`0` cross-window excluded).
@@ -105,9 +120,23 @@ Run with `--features bench` (`p3_diag_v8_inc_on` vs `p3_diag_v9_c2`); excluded f
 
 `v9_c2` passes the `< 10 ms` Rotation Max gate at **`8.240 ms`** (`21.1x` lower than V8's `174.245 ms`).
 
-## Runner Fix Found During Execution
+## Runner & Safety Fixes (Executed & Post-Run)
 
-During provisioning, the `lsblk -nrpo NAME,MOUNTPOINT,TYPE "$dev"` check in PR #999's `split_ssds.sh` collapsed an empty `MOUNTPOINT` column and falsely parsed `disk` as a mountpoint (`device/partition /dev/nvme1n1 on /dev/nvme1n1 is still mounted at disk`). The archived [`split_ssds.sh`](split_ssds.sh) fixes this by parsing `lsblk -J -p -o NAME,TYPE,MOUNTPOINT,MOUNTPOINTS` as JSON in Python.
+1. **During execution:** The `lsblk -nrpo NAME,MOUNTPOINT,TYPE "$dev"` check in PR #999's `split_ssds.sh` collapsed an empty `MOUNTPOINT` column and falsely parsed `disk` as a mountpoint (`device/partition /dev/nvme1n1 on /dev/nvme1n1 is still mounted at disk`). It was replaced with Python JSON parsing of `lsblk -J -p -o NAME,TYPE,MOUNTPOINT,MOUNTPOINTS`.
+2. **Post-run review hardening** (applied **after** the recorded Z3 run completed; [`z3-v9-conc-sweep.tgz`](z3-v9-conc-sweep.tgz) and all CSV/JSON artifacts remain untouched from the executed run):
+   - [`v9-conc-sweep-cli.patch`](v9-conc-sweep-cli.patch) (`1326dcd8...`): refuse existing non-empty external `--pitr-repository` paths instead of calling `remove_dir_all`; store `phase = 1` before spawning the 1 Hz sampler and exit only on `phase == 2`; skip duplicate final samples within `100 ms`; retry up to 4 times in `pitr_v9_backlog_sample()` when active memtable/manifest disagree across rotation; clarify in-memory locking in the doc comment.
+   - [`split_ssds.sh`](split_ssds.sh): recursively check `/sys/class/block/<kname>/holders` for every device and partition in the subtree, and allow only root `disk` and childless `part` types (rejecting `md`, `raid0`, `raid1`, `linear`, `lvm`, `crypt`, `dm`, and any unknown type).
+   - [`run_z3_v9_conc_sweep.py`](run_z3_v9_conc_sweep.py): update docstring for fresh (15 runs) vs reuse (12 runs) modes; switch to Latin-square round orders; require verified Attempt 1 `stderr.log` before disqualifying `v9_c1` (and run `v9_c1` in fresh mode); deduplicate trailing timeline rows before OLS; include `steady_spool_slope <= 0.5 MiB/s` in `advisory_passed`; include clipped boundary stalls in `adm_stopped_max_ms`; block `SIGTERM`/`SIGINT` across `Popen` + global registration.
+
+## Next Step: 180 s LSM Flush / Compaction Isolation Plan
+
+With V9 archive concurrency converged at `max_concurrency=2` and sustainability confirmed over 180 s, WAL-side tuning pauses here. Between 45 s and 180 s on `v9_c2`, TPS dropped `−8.84%` (`288,404` -> `262,920`), P99 rose (`8.074` -> `9.527 ms`), and device WA increased `+10.1%` (`6.590` -> `7.257`). The next experiment fixes `4L2W`, `T10`, `C1024`, `180 s` across three arms:
+
+| Arm | Configuration | Purpose |
+|---|---|---|
+| A | `V8` full pipeline | Complete 180 s steady-state baseline |
+| B | `V9 C2` full pipeline | Confirm 180 s steady-state delta vs V8 |
+| C | `V9 C2`, `compaction=none` | Isolate Compaction CPU, I/O, WA, and tail-latency cost |
 
 ## Artifacts
 

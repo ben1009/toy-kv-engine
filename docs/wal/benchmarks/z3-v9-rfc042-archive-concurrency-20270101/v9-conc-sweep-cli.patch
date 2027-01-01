@@ -1,5 +1,5 @@
 diff --git a/kv-engine/src/bin/write-perf.rs b/kv-engine/src/bin/write-perf.rs
-index 645c228e01001cd7adbc7a70bf83fffbcb1564de..cb775e3bc0a5cdff421612d8110b629910b2de3a 100644
+index 645c228e01001cd7adbc7a70bf83fffbcb1564de..8c926d4b5aa43567453de8ffeef877c85ca8f4a8 100644
 --- a/kv-engine/src/bin/write-perf.rs
 +++ b/kv-engine/src/bin/write-perf.rs
 @@ -554,6 +554,8 @@ enum PitrFormatArg {
@@ -228,7 +228,7 @@ index 645c228e01001cd7adbc7a70bf83fffbcb1564de..cb775e3bc0a5cdff421612d8110b6299
      let io_mode = status
          .active_wal_io_mode
          .context("PITR status did not report an Active WAL I/O mode")?;
-@@ -7501,13 +7553,16 @@ fn enable_pitr_for_workload(
+@@ -7501,14 +7553,32 @@ fn enable_pitr_for_workload(
      let requested_format = cfg.pitr_format.unwrap_or(PitrFormatArg::V8);
      let expected_version = requested_format.version();
      ensure!(
@@ -241,14 +241,31 @@ index 645c228e01001cd7adbc7a70bf83fffbcb1564de..cb775e3bc0a5cdff421612d8110b6299
      let lane_count = resolve_pitr_wal_lane_count_from_env()?;
      let (segment, budget) = pitr_workload_limits_for_lanes(cfg, batch_size, lane_count)?;
 -    let repository = path.with_extension("pitr-repository");
+-    let _ = std::fs::remove_dir_all(&repository);
 +    let repository = cfg
 +        .pitr_repository
 +        .clone()
 +        .unwrap_or_else(|| path.with_extension("pitr-repository"));
-     let _ = std::fs::remove_dir_all(&repository);
++    if cfg.pitr_repository.is_some() {
++        if repository.exists() {
++            ensure!(
++                repository.is_dir(),
++                "refusing to use non-directory --pitr-repository path: {}",
++                repository.display()
++            );
++            ensure!(
++                std::fs::read_dir(&repository)?.next().is_none(),
++                "refusing to use existing non-empty --pitr-repository path: {}",
++                repository.display()
++            );
++        }
++    } else {
++        let _ = std::fs::remove_dir_all(&repository);
++    }
      ensure!(
          matches!(
-@@ -7550,7 +7605,7 @@ fn enable_pitr_for_workload(
+             engine.create_backup(BackupOptions {
+@@ -7550,7 +7620,7 @@ fn enable_pitr_for_workload(
          }
      }
      #[cfg(target_os = "linux")]
@@ -257,7 +274,7 @@ index 645c228e01001cd7adbc7a70bf83fffbcb1564de..cb775e3bc0a5cdff421612d8110b6299
          engine.wait_for_pitr_benchmark_maintenance()?;
      }
  
-@@ -7592,10 +7647,10 @@ fn enable_pitr_for_workload(
+@@ -7592,10 +7662,10 @@ fn enable_pitr_for_workload(
              "expected no active V8 DATA backend for PITR v7, but got {:?}",
              actual.v8_data_backend
          );
@@ -270,7 +287,7 @@ index 645c228e01001cd7adbc7a70bf83fffbcb1564de..cb775e3bc0a5cdff421612d8110b6299
          );
          let env_backend = std::env::var("TOYKV_WAL_V8_DATA_BACKEND")
              .ok()
-@@ -8215,6 +8270,42 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+@@ -8215,7 +8285,43 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
              let measure_start = Instant::now();
              #[cfg(feature = "bench")]
              engine.reset_rotation_flush_stall_profile_at(measure_start);
@@ -283,6 +300,7 @@ index 645c228e01001cd7adbc7a70bf83fffbcb1564de..cb775e3bc0a5cdff421612d8110b6299
 +            let sampler_stop = backlog_timeline_path
 +                .as_ref()
 +                .map(|_| Arc::new(tokio::sync::Notify::new()));
+             phase.store(1, Ordering::Release);
 +            let sampler_handle = sampler_stop.as_ref().map(|stop| {
 +                let eng = Arc::clone(&engine);
 +                let ph = Arc::clone(&phase);
@@ -297,7 +315,7 @@ index 645c228e01001cd7adbc7a70bf83fffbcb1564de..cb775e3bc0a5cdff421612d8110b6299
 +                        tokio::select! {
 +                            _ = st.notified() => break,
 +                            _ = ticker.tick() => {
-+                                if ph.load(Ordering::Acquire) != 1 {
++                                if ph.load(Ordering::Acquire) == 2 {
 +                                    break;
 +                                }
 +                                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -310,10 +328,10 @@ index 645c228e01001cd7adbc7a70bf83fffbcb1564de..cb775e3bc0a5cdff421612d8110b6299
 +                    rows
 +                })
 +            });
-             phase.store(1, Ordering::Release);
              if !measure.is_zero() {
                  tokio::time::sleep(measure).await;
-@@ -8224,6 +8315,21 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+             }
+@@ -8224,6 +8330,26 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
              phase.store(2, Ordering::Release);
              let measure_end = Instant::now();
              let window_elapsed = measure_end.duration_since(measure_start);
@@ -327,15 +345,20 @@ index 645c228e01001cd7adbc7a70bf83fffbcb1564de..cb775e3bc0a5cdff421612d8110b6299
 +            } else {
 +                Vec::new()
 +            };
++            let window_elapsed_ms = window_elapsed.as_secs_f64() * 1000.0;
++            let skip_dup_tail = backlog_rows
++                .last()
++                .is_some_and(|(last_ms, _)| (window_elapsed_ms - *last_ms).abs() < 100.0);
 +            if backlog_timeline_path.is_some()
++                && !skip_dup_tail
 +                && let Some(sample) = engine.pitr_v9_backlog_sample()
 +            {
-+                backlog_rows.push((window_elapsed.as_secs_f64() * 1000.0, sample));
++                backlog_rows.push((window_elapsed_ms, sample));
 +            }
              #[cfg(feature = "bench")]
              engine.freeze_rotation_flush_stall_window_at(measure_end);
              let stop_start = measure_end;
-@@ -8248,6 +8354,49 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+@@ -8248,6 +8374,49 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
              .context("timed_steady post-deadline drain timed out")??;
              let drain_elapsed = stop_start.elapsed();
  
@@ -385,7 +408,7 @@ index 645c228e01001cd7adbc7a70bf83fffbcb1564de..cb775e3bc0a5cdff421612d8110b6299
              #[cfg(feature = "bench")]
              let rfs_snap = Some(RotationFlushStallRecord::from(
                  engine.rotation_flush_stall_snapshot(),
-@@ -8447,6 +8596,39 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+@@ -8447,6 +8616,39 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
      let mutex_lock_diagnostics = None;
  
      let counters = collect_counter_delta(&baseline, &window_counters);
@@ -425,7 +448,7 @@ index 645c228e01001cd7adbc7a70bf83fffbcb1564de..cb775e3bc0a5cdff421612d8110b6299
      runtime.block_on(engine.close_async())?;
      cleanup.finalize()?;
  
-@@ -8498,6 +8680,7 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+@@ -8498,6 +8700,7 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
              wal_rotation_retry_wait_ms,
              rotation_flush_stall,
              wal_pipeline_includes_drain,
@@ -433,11 +456,13 @@ index 645c228e01001cd7adbc7a70bf83fffbcb1564de..cb775e3bc0a5cdff421612d8110b6299
              ..MeasurementResult::default()
          },
          counters,
-@@ -13534,7 +13717,10 @@ fn finalize_path(cfg: &HarnessConfig, path: &Path) -> Result<()> {
+@@ -13534,7 +13737,12 @@ fn finalize_path(cfg: &HarnessConfig, path: &Path) -> Result<()> {
          remove_file_if_exists(&checkpoint_target_lock_path(path))?;
  
          if cfg.pitr {
 -            let repository = path.with_extension("pitr-repository");
++            // Safe because enable_pitr_for_workload refuses existing non-empty
++            // external --pitr-repository paths (and --no-cleanup skips finalize_path).
 +            let repository = cfg
 +                .pitr_repository
 +                .clone()
@@ -445,7 +470,7 @@ index 645c228e01001cd7adbc7a70bf83fffbcb1564de..cb775e3bc0a5cdff421612d8110b6299
              remove_path(&repository)?;
              remove_file_if_exists(&incremental_backup_init_lock_path(&repository))?;
          }
-@@ -13816,8 +14002,8 @@ fn validate_config(cfg: &HarnessConfig) -> Result<()> {
+@@ -13816,8 +14024,8 @@ fn validate_config(cfg: &HarnessConfig) -> Result<()> {
      );
      if let Some(format) = cfg.pitr_format {
          anyhow::ensure!(cfg.pitr, "--pitr-format requires --pitr");
@@ -456,7 +481,7 @@ index 645c228e01001cd7adbc7a70bf83fffbcb1564de..cb775e3bc0a5cdff421612d8110b6299
          }
          if format == PitrFormatArg::V6 && cfg.wal_io_mode_explicit {
              anyhow::ensure!(
-@@ -16592,6 +16778,8 @@ mod tests {
+@@ -16592,6 +16800,8 @@ mod tests {
              wal_io_mode: WalIoModeArg::Leader,
              wal_io_mode_explicit: false,
              expected_v8_data_backend: None,
@@ -465,7 +490,7 @@ index 645c228e01001cd7adbc7a70bf83fffbcb1564de..cb775e3bc0a5cdff421612d8110b6299
              wal_sync_diagnostics: false,
              wal_durability_cycle_trace: false,
              wal_durability_cycle_client_sample_every: 16,
-@@ -19548,6 +19736,8 @@ mod tests {
+@@ -19548,6 +19758,8 @@ mod tests {
              wal_io_mode: WalIoModeArg::Leader,
              wal_io_mode_explicit: false,
              expected_v8_data_backend: None,
@@ -475,7 +500,7 @@ index 645c228e01001cd7adbc7a70bf83fffbcb1564de..cb775e3bc0a5cdff421612d8110b6299
              wal_durability_cycle_trace: false,
              wal_durability_cycle_client_sample_every: 16,
 diff --git a/kv-engine/src/lsm_storage.rs b/kv-engine/src/lsm_storage.rs
-index 8089bdfc878ce511ac7f9f17bbf76a72ebbd9ba8..7e91daf39f7f1a5185d0fb8de48a077089996682 100644
+index 8089bdfc878ce511ac7f9f17bbf76a72ebbd9ba8..71a0b3c580e558c6f1efc86bc67f7cecffbf5e4d 100644
 --- a/kv-engine/src/lsm_storage.rs
 +++ b/kv-engine/src/lsm_storage.rs
 @@ -51,6 +51,26 @@ use crate::{
@@ -517,24 +542,58 @@ index 8089bdfc878ce511ac7f9f17bbf76a72ebbd9ba8..7e91daf39f7f1a5185d0fb8de48a0770
                      v9_halted_corruption: false,
                      v9_halted_publication_unknown: false,
                      v9_reenqueue_epoch: 0,
-@@ -6612,6 +6635,89 @@ impl KvEngine {
+@@ -6612,6 +6635,123 @@ impl KvEngine {
          })
      }
  
 +    /// Return a lightweight in-memory V9 archive backlog sample without disk I/O,
 +    /// `BackupRepository::open`, or `pitr_barrier_lock` / `pitr_archive_lock` acquisition.
++    ///
++    /// Note: acquires the in-memory `pitr_manifest_state`, archive-worker, and telemetry
++    /// mutexes; retries up to 4 times so manifest state and active memtable match across
++    /// a concurrent rotation transition.
 +    #[cfg(target_os = "linux")]
 +    pub fn pitr_v9_backlog_sample(&self) -> Option<PitrV9BacklogSample> {
-+        let state = self.pitr_manifest_state.lock().clone();
-+        if !(state.wal_lane_count >= 2
-+            && state
-+                .lane_boundaries
-+                .get(&0)
-+                .is_some_and(|b| b.wal_format == crate::pitr::manifest::PitrWalFormat::V9))
-+        {
-+            return None;
-+        }
-+        let active = self.inner.state.load().memtable.clone();
++        let (state, active) = {
++            let mut consistent = None;
++            for _ in 0..4 {
++                let active_before = self.inner.state.load().memtable.clone();
++                let state = self.pitr_manifest_state.lock().clone();
++                let active_after = self.inner.state.load().memtable.clone();
++                if active_before.id() != active_after.id() {
++                    continue;
++                }
++                if !(state.wal_lane_count >= 2
++                    && state
++                        .lane_boundaries
++                        .get(&0)
++                        .is_some_and(|b| b.wal_format == crate::pitr::manifest::PitrWalFormat::V9))
++                {
++                    return None;
++                }
++                let active_seg = LsmStorageInner::pitr_segment_of(&active_before);
++                let expected_seg = state
++                    .lane_boundaries
++                    .get(&0)
++                    .map(|b| b.segment_id)
++                    .or(state.active_segment_id);
++                let matches_manifest = active_seg == expected_seg
++                    || active_seg
++                        .and_then(|id| state.obligations.get(&id))
++                        .is_some_and(|ob| {
++                            matches!(
++                                ob.state,
++                                crate::pitr::manifest::ObligationState::Sealing
++                                    | crate::pitr::manifest::ObligationState::Freezing
++                            )
++                        });
++                if matches_manifest {
++                    consistent = Some((state, active_before));
++                    break;
++                }
++            }
++            consistent?
++        };
 +        let active_wal_bytes = active.wal_logical_length().unwrap_or(0);
 +        let source_spool_bytes = active
 +            .wal_v8_reservation_owner()
