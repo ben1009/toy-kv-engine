@@ -697,6 +697,8 @@ pub(crate) struct V9FrameVerifyPool {
     thread_ids: Vec<std::thread::ThreadId>,
     #[cfg(test)]
     panic_next_task: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(test)]
+    tasks_executed: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl V9FrameVerifyPool {
@@ -709,15 +711,28 @@ impl V9FrameVerifyPool {
             }),
             available: Condvar::new(),
         });
-        let mut workers = Vec::with_capacity(count);
-        #[cfg(test)]
-        let mut thread_ids = Vec::with_capacity(count);
         #[cfg(test)]
         let panic_next_task = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        #[cfg(test)]
+        let tasks_executed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // Construct the pool before spawning so Drop stops and joins every
+        // already-created worker if a subsequent spawn returns Err.
+        let mut pool = Self {
+            inner: Arc::clone(&inner),
+            workers: Vec::with_capacity(count),
+            #[cfg(test)]
+            thread_ids: Vec::with_capacity(count),
+            #[cfg(test)]
+            panic_next_task: Arc::clone(&panic_next_task),
+            #[cfg(test)]
+            tasks_executed: Arc::clone(&tasks_executed),
+        };
         for _ in 0..count {
             let shared = Arc::clone(&inner);
             #[cfg(test)]
             let panic_flag = Arc::clone(&panic_next_task);
+            #[cfg(test)]
+            let executed_counter = Arc::clone(&tasks_executed);
             let handle = std::thread::Builder::new()
                 .name("v9-verify".into())
                 .spawn(move || {
@@ -773,6 +788,8 @@ impl V9FrameVerifyPool {
                             result: None,
                         };
                         #[cfg(test)]
+                        executed_counter.fetch_add(1, Ordering::AcqRel);
+                        #[cfg(test)]
                         let inject_panic = panic_flag.swap(false, Ordering::AcqRel);
                         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                             move || -> Result<Vec<FramePreverifyOutcome>> {
@@ -818,17 +835,10 @@ impl V9FrameVerifyPool {
                 })
                 .context("spawn v9 frame verify pool worker")?;
             #[cfg(test)]
-            thread_ids.push(handle.thread().id());
-            workers.push(handle);
+            pool.thread_ids.push(handle.thread().id());
+            pool.workers.push(handle);
         }
-        Ok(Self {
-            inner,
-            workers,
-            #[cfg(test)]
-            thread_ids,
-            #[cfg(test)]
-            panic_next_task,
-        })
+        Ok(pool)
     }
 
     pub(crate) fn worker_count(&self) -> usize {
@@ -838,6 +848,11 @@ impl V9FrameVerifyPool {
     #[cfg(test)]
     fn thread_ids(&self) -> Vec<std::thread::ThreadId> {
         self.thread_ids.clone()
+    }
+
+    #[cfg(test)]
+    fn tasks_executed(&self) -> usize {
+        self.tasks_executed.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
@@ -2271,6 +2286,14 @@ mod tests {
         header: WalV9Header,
         include_multifrag: bool,
     ) -> Result<(Vec<u8>, LogicalFrozenBoundary)> {
+        build_synthetic_v9_wal_with_packed_frames(header, include_multifrag, 24)
+    }
+
+    fn build_synthetic_v9_wal_with_packed_frames(
+        header: WalV9Header,
+        include_multifrag: bool,
+        packed_frames: usize,
+    ) -> Result<(Vec<u8>, LogicalFrozenBoundary)> {
         let header_bytes = header.encode()?;
         let phys_digest = header.physical_digest()?;
         let init_prefix = header.initial_prefix_digest()?;
@@ -2321,7 +2344,7 @@ mod tests {
         };
 
         // 24 packed frames (3 records each = 72 tickets)
-        for p in 0..24_u64 {
+        for p in 0..(packed_frames as u64) {
             let mut payloads = Vec::new();
             for r in 0..3_u64 {
                 let t = ticket + r;
@@ -2576,7 +2599,9 @@ mod tests {
             0,
             2,
         );
-        let (wal, boundary) = build_synthetic_v9_wal(header, false)?;
+        // 36 packed + 2 frontiers + 2 single-data = 40 body frames; splitting in
+        // half yields two 20-frame chunks, both >= PARALLEL_CHUNK_MIN_FRAMES (16).
+        let (wal, boundary) = build_synthetic_v9_wal_with_packed_frames(header, false, 36)?;
         let pool = V9FrameVerifyPool::new(2)?;
         let initial_threads = pool.thread_ids();
         assert_eq!(initial_threads.len(), 2);
@@ -2603,11 +2628,23 @@ mod tests {
             2,
         )?;
         let body = &wal[2 * WAL_V9_FRAME_LEN..];
-        let mid = (body.len() / 2 / WAL_V9_FRAME_LEN) * WAL_V9_FRAME_LEN;
+        let body_frames = body.len() / WAL_V9_FRAME_LEN;
+        assert!(body_frames >= 2 * PARALLEL_CHUNK_MIN_FRAMES);
+        let mid = (body_frames / 2) * WAL_V9_FRAME_LEN;
         let first_arc = Arc::new(body[..mid].to_vec());
         let second_arc = Arc::new(body[mid..].to_vec());
         pool_v.feed_chunk_arc(&first_arc, first_arc.len(), Some(&pool))?;
+        let after_first = pool.tasks_executed();
+        assert!(
+            after_first >= 2,
+            "first chunk should execute on the verify pool, executed={after_first}"
+        );
         pool_v.feed_chunk_arc(&second_arc, second_arc.len(), Some(&pool))?;
+        let after_second = pool.tasks_executed();
+        assert!(
+            after_second >= after_first + 2,
+            "second chunk should reuse the verify pool, after_first={after_first}, after_second={after_second}"
+        );
         let pooled = pool_v.finish()?;
 
         assert_eq!(seq.index_bytes, pooled.index_bytes);

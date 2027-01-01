@@ -90,6 +90,7 @@ impl std::error::Error for ArchiveThrottleWait {}
 pub(crate) enum V9DurableCommitLookup {
     CommittedMatching,
     NotPresent,
+    Busy,
 }
 
 #[cfg(target_os = "linux")]
@@ -968,11 +969,13 @@ impl PitrArchiver {
 
     pub(crate) fn committed_segment_ids_after_durability_barrier(
         &mut self,
-    ) -> Result<std::collections::BTreeSet<u64>> {
-        let _repository_lock = self.stager.lock_exclusive()?;
+    ) -> Result<Option<std::collections::BTreeSet<u64>>> {
+        let Some(_repository_lock) = self.stager.try_lock_exclusive()? else {
+            return Ok(None);
+        };
         self.sync_and_reload_catalog_durably()?;
 
-        self.committed_segment_ids()
+        self.committed_segment_ids().map(Some)
     }
 
     pub(crate) fn verify_v9_segment_durable_after_barrier(
@@ -982,7 +985,9 @@ impl PitrArchiver {
         expected_lane_count: u8,
         expected_logical_anchor_digest: [u8; 32],
     ) -> Result<V9DurableCommitLookup> {
-        let _repository_lock = self.stager.lock_exclusive()?;
+        let Some(_repository_lock) = self.stager.try_lock_exclusive()? else {
+            return Ok(V9DurableCommitLookup::Busy);
+        };
         self.sync_and_reload_catalog_durably()?;
         let replay = crate::pitr::catalog::replay_catalog(self.catalog.bytes())?;
         for record in &replay.records {
@@ -2374,7 +2379,8 @@ mod tests {
 
         let committed = archiver
             .committed_segment_ids_after_durability_barrier()
-            .unwrap();
+            .unwrap()
+            .expect("repository lock is free");
         assert!(committed.contains(&seg_id));
 
         // A freshly constructed archiver has empty unconfirmed_segment_ids, yet
@@ -2389,6 +2395,17 @@ mod tests {
             Instant::now(),
         )
         .unwrap();
+        let external_stager = ArchiveObjectStager::new(root.path()).unwrap();
+        let external_lock = external_stager.lock_exclusive().unwrap();
+        assert!(
+            fresh
+                .committed_segment_ids_after_durability_barrier()
+                .unwrap()
+                .is_none(),
+            "barrier lookup must return None immediately when repository LOCK is busy"
+        );
+        drop(external_lock);
+
         set_catalog_publication_test_mode(root.path(), 1);
         assert!(
             fresh
@@ -2413,7 +2430,8 @@ mod tests {
         );
         let settled = fresh
             .committed_segment_ids_after_durability_barrier()
-            .unwrap();
+            .unwrap()
+            .expect("repository lock is free");
         assert!(settled.contains(&seg_id));
     }
 
@@ -2486,6 +2504,17 @@ mod tests {
             Instant::now(),
         )
         .unwrap();
+
+        // Busy repository lock returns Busy immediately instead of blocking.
+        let external_stager = ArchiveObjectStager::new(root.path()).unwrap();
+        let external_lock = external_stager.lock_exclusive().unwrap();
+        assert_eq!(
+            archiver
+                .verify_v9_segment_durable_after_barrier(key, 0, 2, anchor.logical_anchor_digest)
+                .unwrap(),
+            V9DurableCommitLookup::Busy
+        );
+        drop(external_lock);
 
         // Exact identity match succeeds.
         assert_eq!(

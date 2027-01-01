@@ -3048,6 +3048,7 @@ struct PitrBackgroundArchiveState {
     v9_paused: bool,
     v9_halted_corruption: bool,
     v9_halted_publication_unknown: bool,
+    v9_reenqueue_epoch: u64,
     v9_verify_pool: Option<Arc<crate::pitr::v9_archive::V9FrameVerifyPool>>,
     v9_config_override: Option<crate::pitr::v9_archive::V9StreamingArchiveConfig>,
     v9_telemetry: Arc<crate::pitr::v9_archive::V9StreamingArchiveTelemetryTracker>,
@@ -3058,6 +3059,10 @@ struct PitrBackgroundArchiveState {
     pause_inside_archive: bool,
     #[cfg(test)]
     paused_inside_archive: bool,
+    #[cfg(test)]
+    v9_pause_after_pub_unknown_persist: bool,
+    #[cfg(test)]
+    v9_paused_after_pub_unknown_persist: bool,
     #[cfg(test)]
     archive_started_count: u64,
     #[cfg(test)]
@@ -3093,6 +3098,7 @@ impl PitrBackgroundArchiveWorker {
                     v9_paused: false,
                     v9_halted_corruption: false,
                     v9_halted_publication_unknown: false,
+                    v9_reenqueue_epoch: 0,
                     v9_verify_pool: None,
                     v9_config_override: None,
                     v9_telemetry: Arc::new(
@@ -3107,6 +3113,10 @@ impl PitrBackgroundArchiveWorker {
                     pause_inside_archive: false,
                     #[cfg(test)]
                     paused_inside_archive: false,
+                    #[cfg(test)]
+                    v9_pause_after_pub_unknown_persist: false,
+                    #[cfg(test)]
+                    v9_paused_after_pub_unknown_persist: false,
                     #[cfg(test)]
                     archive_started_count: 0,
                     #[cfg(test)]
@@ -3236,6 +3246,103 @@ impl PitrBackgroundArchiveWorker {
         }
 
         Ok(depth)
+    }
+
+    fn reenqueue_v9_generations_after_resume(
+        &self,
+        engine: std::sync::Weak<KvEngine>,
+        generations: Vec<PendingV9ArchiveGeneration>,
+    ) -> Result<()> {
+        let (lock, cvar) = &*self.shared;
+        let mut inserted_ids = Vec::with_capacity(generations.len());
+        {
+            let mut state = lock.lock();
+            if state.stop {
+                anyhow::bail!("PITR background archive worker is shutting down");
+            }
+            if state.v9_halted_corruption || state.v9_halted_publication_unknown {
+                return Ok(());
+            }
+            state.v9_reenqueue_epoch = state.v9_reenqueue_epoch.wrapping_add(1);
+            let now = std::time::Instant::now();
+            for generation in generations {
+                let lane0_seg = generation.lane0_segment_id;
+                state.v9_telemetry.record_generation_frozen(lane0_seg, now);
+                // Check only v9_frozen_queue (NOT v9_in_flight_lane0_segment_id)
+                // so a generation whose worker is about to clear its old
+                // PublicationUncertain slot is never dropped across resume.
+                let already_queued = state
+                    .v9_frozen_queue
+                    .iter()
+                    .any(|g| g.lane0_segment_id == lane0_seg);
+                if !already_queued {
+                    inserted_ids.push(lane0_seg);
+                    state.v9_frozen_queue.push_back(generation);
+                }
+            }
+            // Keep generations strictly ordered oldest-first so a successor
+            // generation can never be published ahead of an unarchived
+            // predecessor (which fails Catalog v3 predecessor validation).
+            state
+                .v9_frozen_queue
+                .make_contiguous()
+                .sort_by_key(|g| g.lane0_segment_id);
+            cvar.notify_all();
+        }
+        if inserted_ids.is_empty() {
+            return Ok(());
+        }
+
+        let mut handle_guard = self.handle.lock();
+        if handle_guard.is_none() {
+            let shared = Arc::clone(&self.shared);
+            let spawn_result = {
+                let mut state = lock.lock();
+                if state.stop {
+                    state
+                        .v9_frozen_queue
+                        .retain(|g| !inserted_ids.contains(&g.lane0_segment_id));
+                    cvar.notify_all();
+                    anyhow::bail!("PITR background archive worker is shutting down");
+                }
+                std::thread::Builder::new()
+                    .name("v8-pitr-archive".into())
+                    .spawn(move || run_v8_background_archive_worker(shared, engine))
+            };
+            match spawn_result {
+                Ok(thread) => *handle_guard = Some(thread),
+                Err(error) => {
+                    let mut state = lock.lock();
+                    state
+                        .v9_frozen_queue
+                        .retain(|g| !inserted_ids.contains(&g.lane0_segment_id));
+                    cvar.notify_all();
+                    return Err(error).context("spawn v9 PITR streaming archive worker");
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn set_v9_pause_after_pub_unknown_persist_for_test(&self, pause: bool) {
+        let (lock, cvar) = &*self.shared;
+        lock.lock().v9_pause_after_pub_unknown_persist = pause;
+        cvar.notify_all();
+    }
+
+    #[cfg(test)]
+    fn wait_until_v9_paused_after_pub_unknown_persist_for_test(&self, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let (lock, cvar) = &*self.shared;
+        let mut state = lock.lock();
+        while !state.stop && !state.v9_paused_after_pub_unknown_persist {
+            if cvar.wait_until(&mut state, deadline).timed_out() {
+                break;
+            }
+        }
+        state.v9_paused_after_pub_unknown_persist
     }
 
     fn contains_v9_segment(&self, segment_id: u64) -> bool {
@@ -4744,6 +4851,7 @@ fn run_v9_streaming_archive_generation(
     drop(prepared_lanes);
 
     if let Some(seg_id) = uncertain_seg_id {
+        let epoch_before = lock.lock().v9_reenqueue_epoch;
         let persist_res = engine.persist_pitr_lifecycle_record_from_current_state(
             PitrManifestRecord::ArchivePublicationUnknown { segment_id: seg_id },
         );
@@ -4759,8 +4867,25 @@ fn run_v9_streaming_archive_generation(
         match persist_res {
             Ok(_) => {
                 notify_spool_waiters();
+                #[cfg(test)]
+                {
+                    let mut state = lock.lock();
+                    if state.v9_pause_after_pub_unknown_persist {
+                        state.v9_paused_after_pub_unknown_persist = true;
+                        cvar.notify_all();
+                        while state.v9_pause_after_pub_unknown_persist && !state.stop {
+                            cvar.wait(&mut state);
+                        }
+                        state.v9_paused_after_pub_unknown_persist = false;
+                        cvar.notify_all();
+                    }
+                }
                 let mut state = lock.lock();
-                state.v9_frozen_queue.clear();
+                // Preserve any generations that resume_pitr() re-enqueued after
+                // this attempt persisted ArchivePublicationUnknown.
+                if state.v9_reenqueue_epoch == epoch_before {
+                    state.v9_frozen_queue.clear();
+                }
                 state.v9_in_flight_lane0_segment_id = None;
                 cvar.notify_all();
                 return;
@@ -7880,11 +8005,9 @@ impl KvEngine {
                     &state,
                 )
             {
-                for pending_gen in generations {
-                    let _ = self
-                        .pitr_archive_worker
-                        .enqueue_v9_frozen_generation(weak_engine.clone(), pending_gen);
-                }
+                let _ = self
+                    .pitr_archive_worker
+                    .reenqueue_v9_generations_after_resume(weak_engine, generations);
             }
             return Ok(crate::pitr::api::PitrResumeOutcome::Resumed);
         }
@@ -9031,13 +9154,19 @@ impl KvEngine {
                 }));
         let mut committed = std::collections::BTreeSet::new();
         if needs_legacy_committed {
-            committed.extend(
-                self.pitr_archiver
-                    .lock()
-                    .as_mut()
-                    .ok_or_else(|| anyhow!("PITR archiver is not attached"))?
-                    .committed_segment_ids_after_durability_barrier()?,
-            );
+            let Some(ids) = self
+                .pitr_archiver
+                .lock()
+                .as_mut()
+                .ok_or_else(|| anyhow!("PITR archiver is not attached"))?
+                .committed_segment_ids_after_durability_barrier()?
+            else {
+                // Repository LOCK is held externally (e.g. by a BackupRepository);
+                // defer reconciliation without advancing any obligation or holding
+                // up close().
+                return Ok(state);
+            };
+            committed.extend(ids);
         }
         let mut records = Vec::new();
         let mut reclaimable_sources = Vec::new();
@@ -9080,6 +9209,9 @@ impl KvEngine {
                     )? {
                     crate::pitr::archiver::V9DurableCommitLookup::CommittedMatching => true,
                     crate::pitr::archiver::V9DurableCommitLookup::NotPresent => false,
+                    crate::pitr::archiver::V9DurableCommitLookup::Busy => {
+                        return Ok(state);
+                    }
                 }
             } else {
                 committed.contains(&segment_id)
@@ -15807,11 +15939,9 @@ impl KvEngine {
                     &state,
                 )
             {
-                for pending_gen in generations {
-                    let _ = self
-                        .pitr_archive_worker
-                        .enqueue_v9_frozen_generation(weak_engine.clone(), pending_gen);
-                }
+                let _ = self
+                    .pitr_archive_worker
+                    .reenqueue_v9_generations_after_resume(weak_engine, generations);
             }
             let identity = state
                 .timeline_id
@@ -75709,6 +75839,7 @@ mod tests {
     fn v9_multi_lane_streaming_archive_process_kill_after_catalog_rename_enforces_durability_barrier_on_reopen()
     -> anyhow::Result<()> {
         const CHILD_DIR_ENV: &str = "TOYKV_V9_RENAME_KILL_CHILD_DIR";
+        const IO_URING_SKIP_EXIT_CODE: i32 = 42;
         if let Some(child_dir) = std::env::var_os(CHILD_DIR_ENV) {
             let root = std::path::PathBuf::from(child_dir);
             let db = root.join("db");
@@ -75724,8 +75855,7 @@ mod tests {
                 8 * 1024 * 1024,
             )?
             else {
-                // Signal skip to parent via exit 0.
-                return Ok(());
+                std::process::exit(IO_URING_SKIP_EXIT_CODE);
             };
             engine.set_v9_archive_paused_for_test(true);
             for i in 0..8_u32 {
@@ -75755,7 +75885,7 @@ mod tests {
             .env(CHILD_DIR_ENV, dir.path())
             .env("PITR_PROCESS_KILL_AFTER_CATALOG_RENAME", "1")
             .status()?;
-        if status.code() == Some(0) && !db.exists() {
+        if status.code() == Some(IO_URING_SKIP_EXIT_CODE) {
             return Ok(());
         }
         assert_eq!(
@@ -76249,6 +76379,97 @@ mod tests {
             "frozen WAL 0 must remain intact after reconciliation conflict"
         );
         reopened.close_storage()?;
+
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v9_multi_lane_streaming_archive_resume_during_pub_unknown_clear_preserves_pending_queue()
+    -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let Some(engine) = open_v9_multi_lane_test_engine(
+            &db,
+            &repo,
+            2,
+            2,
+            vec![],
+            64 * 1024,
+            8 * 1024 * 1024,
+            8 * 1024 * 1024,
+        )?
+        else {
+            return Ok(());
+        };
+        engine.set_v9_archive_paused_for_test(true);
+        let mut expected = std::collections::BTreeMap::new();
+        for i in 0..8_u32 {
+            let k = format!("v9-resume-race-{i:04}").into_bytes();
+            let v = format!("val-{i:04}").into_bytes();
+            engine.put(&k, &v)?;
+            expected.insert(k, v);
+        }
+        assert!(engine.rotate_v8_multi_lane_active_segment(None, false)?);
+        let expected_obligations = engine.pitr_manifest_state.lock().obligations.len();
+        assert!(expected_obligations >= 2);
+        while !engine.inner.state.load().imm_memtables.is_empty() {
+            engine.inner.force_flush_next_imm_memtable()?;
+        }
+
+        // Pause the worker right after ArchivePublicationUnknown is persisted,
+        // before it clears v9_frozen_queue / v9_in_flight_lane0_segment_id.
+        engine
+            .pitr_archive_worker
+            .set_v9_pause_after_pub_unknown_persist_for_test(true);
+        crate::pitr::archiver::set_catalog_publication_test_mode(&repo, 1);
+        engine.set_v9_archive_paused_for_test(false);
+        assert!(
+            engine
+                .pitr_archive_worker
+                .wait_until_v9_paused_after_pub_unknown_persist_for_test(
+                    std::time::Duration::from_secs(10)
+                ),
+            "worker did not pause after persisting ArchivePublicationUnknown"
+        );
+
+        // Resume while worker is paused: it must re-enqueue pending generations
+        // even though the old v9_in_flight_lane0_segment_id is still set.
+        let outcome = engine.resume_pitr(&repo)?;
+        assert!(
+            matches!(outcome, crate::pitr::api::PitrResumeOutcome::Resumed),
+            "expected resume_pitr to succeed, got {outcome:?}"
+        );
+        // Release worker: its stale-epoch clear must NOT discard resume's queue.
+        engine
+            .pitr_archive_worker
+            .set_v9_pause_after_pub_unknown_persist_for_test(false);
+
+        assert!(
+            engine.wait_until_v9_archive_idle_for_test(std::time::Duration::from_secs(15)),
+            "pending generations did not drain after resume during worker clear"
+        );
+        let replay =
+            crate::pitr::catalog::replay_catalog(&std::fs::read(repo.join("PITR_CATALOG_LOG"))?)?;
+        let committed = replay
+            .records
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r,
+                    crate::pitr::catalog::PitrCatalogRecord::CommitSegmentV9 { .. }
+                )
+            })
+            .count();
+        assert_eq!(
+            committed, expected_obligations,
+            "every pending V9 obligation must be archived after resume race"
+        );
+        for (k, v) in &expected {
+            assert_eq!(engine.get(k)?.as_deref(), Some(v.as_slice()));
+        }
+        engine.close()?;
 
         Ok(())
     }
