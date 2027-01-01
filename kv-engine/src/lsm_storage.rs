@@ -9010,13 +9010,27 @@ impl KvEngine {
         // state with nothing left to resolve must not demand an archiver: the
         // lifecycle is detached while disabling, and reconciliation there has
         // to stay a no-op.
-        let mut committed = std::collections::BTreeSet::new();
-        if !reclaim_only
-            && (state.mode == crate::pitr::manifest::PitrMode::PublicationUncertain
+        let uncertain_v9_segment = if !reclaim_only
+            && state.mode == crate::pitr::manifest::PitrMode::PublicationUncertain
+        {
+            state.uncertain_segment_id.and_then(|segment_id| {
+                state
+                    .obligations
+                    .get(&segment_id)
+                    .filter(|ob| ob.wal_format == crate::pitr::manifest::PitrWalFormat::V9)
+                    .map(|ob| (segment_id, ob.lane_id, ob.v9_frozen_boundary))
+            })
+        } else {
+            None
+        };
+        let needs_legacy_committed = !reclaim_only
+            && ((state.mode == crate::pitr::manifest::PitrMode::PublicationUncertain
+                && uncertain_v9_segment.is_none())
                 || state.obligations.values().any(|obligation| {
                     obligation.state == crate::pitr::manifest::ObligationState::Sealed
-                }))
-        {
+                }));
+        let mut committed = std::collections::BTreeSet::new();
+        if needs_legacy_committed {
             committed.extend(
                 self.pitr_archiver
                     .lock()
@@ -9031,9 +9045,48 @@ impl KvEngine {
             let segment_id = state
                 .uncertain_segment_id
                 .ok_or_else(|| anyhow!("PITR publication uncertainty has no segment"))?;
+            let durable = if let Some((v9_seg_id, lane_id, frozen_boundary)) = uncertain_v9_segment
+            {
+                let repository_id = state
+                    .repository_id
+                    .ok_or_else(|| anyhow!("V9 PITR reconciliation missing repository_id"))?;
+                let timeline_id = state
+                    .timeline_id
+                    .ok_or_else(|| anyhow!("V9 PITR reconciliation missing timeline_id"))?;
+                let archive_epoch_id = state
+                    .archive_epoch_id
+                    .ok_or_else(|| anyhow!("V9 PITR reconciliation missing archive_epoch_id"))?;
+                let frozen = frozen_boundary.ok_or_else(|| {
+                    anyhow!(
+                        "V9 PITR reconciliation missing frozen boundary for segment {v9_seg_id}"
+                    )
+                })?;
+                let expected_key = crate::pitr::catalog::SegmentKey {
+                    repository_id,
+                    timeline_id: crate::pitr::TimelineId(timeline_id),
+                    archive_epoch_id: crate::pitr::ArchiveEpochId(archive_epoch_id),
+                    segment_id: crate::pitr::SegmentId(v9_seg_id),
+                };
+                match self
+                    .pitr_archiver
+                    .lock()
+                    .as_mut()
+                    .ok_or_else(|| anyhow!("PITR archiver is not attached"))?
+                    .verify_v9_segment_durable_after_barrier(
+                        expected_key,
+                        lane_id,
+                        state.wal_lane_count,
+                        frozen.logical_anchor_digest,
+                    )? {
+                    crate::pitr::archiver::V9DurableCommitLookup::CommittedMatching => true,
+                    crate::pitr::archiver::V9DurableCommitLookup::NotPresent => false,
+                }
+            } else {
+                committed.contains(&segment_id)
+            };
             let record = crate::pitr::manifest::PitrManifestRecord::ArchivePublicationResolved {
                 segment_id,
-                durable: committed.contains(&segment_id),
+                durable,
             };
             state = crate::pitr::manifest::replay_pitr_records([
                 crate::pitr::manifest::PitrManifestRecord::Snapshot(Box::new(state)),
@@ -75916,6 +75969,286 @@ mod tests {
             assert_eq!(reopened.get(k)?.as_deref(), Some(v.as_slice()));
         }
         reopened.close()?;
+
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v9_multi_lane_reconciliation_ignores_same_segment_id_from_different_epoch()
+    -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let Some(engine) = open_v9_multi_lane_test_engine(
+            &db,
+            &repo,
+            2,
+            2,
+            vec![],
+            64 * 1024,
+            8 * 1024 * 1024,
+            8 * 1024 * 1024,
+        )?
+        else {
+            return Ok(());
+        };
+        engine.set_v9_archive_paused_for_test(true);
+        let mut expected = std::collections::BTreeMap::new();
+        for i in 0..8_u32 {
+            let k = format!("v9-diff-epoch-{i:04}").into_bytes();
+            let v = format!("val-{i:04}").into_bytes();
+            engine.put(&k, &v)?;
+            expected.insert(k, v);
+        }
+        assert!(engine.rotate_v8_multi_lane_active_segment(None, false)?);
+        while !engine.inner.state.load().imm_memtables.is_empty() {
+            engine.inner.force_flush_next_imm_memtable()?;
+        }
+
+        let (repo_id, timeline_id, epoch_id, real_anchor_digest) = {
+            let state = engine.pitr_manifest_state.lock();
+            let ob = &state.obligations[&0];
+            (
+                state.repository_id.expect("repo id"),
+                state.timeline_id.expect("timeline id"),
+                state.archive_epoch_id.expect("epoch id"),
+                ob.v9_frozen_boundary
+                    .expect("v9 frozen")
+                    .logical_anchor_digest,
+            )
+        };
+        engine.persist_pitr_lifecycle_record_from_current_state(
+            crate::pitr::manifest::PitrManifestRecord::V9SegmentArchiving { segment_id: 0 },
+        )?;
+        engine.persist_pitr_lifecycle_record_from_current_state(
+            crate::pitr::manifest::PitrManifestRecord::ArchivePublicationUnknown { segment_id: 0 },
+        )?;
+        engine.close_storage()?;
+        drop(engine);
+
+        // Seed PITR_CATALOG_LOG with segment_id 0 from a DIFFERENT archive epoch.
+        let mut foreign_epoch_bytes = epoch_id;
+        foreign_epoch_bytes[0] ^= 0xff;
+        let foreign_epoch = crate::pitr::ArchiveEpochId(foreign_epoch_bytes);
+        let foreign_header = crate::wal::v9::WalV9Header {
+            timeline_id: crate::pitr::TimelineId(timeline_id),
+            archive_epoch_id: foreign_epoch,
+            segment_id: crate::pitr::SegmentId(0),
+            predecessor: crate::pitr::ArchiveChainAnchor::Genesis {
+                archive_epoch_id: foreign_epoch,
+            },
+            incarnation: [0x77; 16],
+            flags: crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE,
+            lane_id: 0,
+            lane_count: 2,
+        };
+        let foreign_logical_anchor = crate::wal::v9::LogicalSegmentAnchor {
+            segment_id: 0,
+            incarnation: foreign_header.incarnation,
+            ticket_end: 0,
+            durable_end: crate::wal::v9::WAL_V9_HEADER_LEN as u64,
+            last_commit_ts: 0,
+            prefix_digest: foreign_header.initial_prefix_digest()?,
+            terminal_frontier_digest: [0x88; 32],
+        };
+        let foreign_anchor = foreign_header.segment_anchor_v9(&foreign_logical_anchor)?;
+        let foreign_meta = crate::pitr::catalog::ArchiveSegmentMetadata {
+            key: crate::pitr::catalog::SegmentKey {
+                repository_id: repo_id,
+                timeline_id: crate::pitr::TimelineId(timeline_id),
+                archive_epoch_id: foreign_epoch,
+                segment_id: crate::pitr::SegmentId(0),
+            },
+            wal_header_flags: foreign_header.flags,
+            lane_id: 0,
+            lane_count: 2,
+            logical_anchor: foreign_logical_anchor,
+            anchor: foreign_anchor,
+            predecessor: foreign_header.predecessor,
+            wal_digest: [0x99; 32],
+            index_digest: [0xaa; 32],
+            wal_bytes: (crate::wal::v9::WAL_V9_HEADER_LEN + crate::wal::v9::WAL_V9_FRAME_LEN)
+                as u64,
+            batch_count: 0,
+            logical_bytes: 0,
+            first_commit_ts: None,
+            last_commit_ts: None,
+            source_identity: [0xbb; 32],
+        };
+        let encoded = crate::pitr::catalog::encode_catalog(&[
+            crate::pitr::catalog::PitrCatalogRecord::CommitSegmentV9 {
+                metadata: Box::new(foreign_meta),
+            },
+        ])?;
+        std::fs::write(repo.join("PITR_CATALOG_LOG"), encoded)?;
+
+        let fenced_opts = LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: None,
+            pitr_writer_format: crate::PitrWriterFormat::V9,
+            wal_v8_lane_count: 2,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let reopened = crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+            KvEngine::open_with_wal_io_mode(&db, fenced_opts, crate::wal::WalIoMode::Parallel)
+        })?;
+        let outcome = reopened.resume_pitr(&repo)?;
+        assert!(
+            matches!(outcome, crate::pitr::api::PitrResumeOutcome::Resumed),
+            "expected resume_pitr to resolve foreign epoch as durable=false and resume, got {outcome:?}"
+        );
+        assert!(
+            reopened.wait_until_v9_archive_idle_for_test(std::time::Duration::from_secs(15)),
+            "reopened engine must archive real current-epoch segment 0 after durable=false resolution"
+        );
+        let replay =
+            crate::pitr::catalog::replay_catalog(&std::fs::read(repo.join("PITR_CATALOG_LOG"))?)?;
+        let found_real = replay.records.iter().any(|r| {
+            matches!(
+                r,
+                crate::pitr::catalog::PitrCatalogRecord::CommitSegmentV9 { metadata }
+                    if metadata.key.repository_id == repo_id
+                        && metadata.key.timeline_id.0 == timeline_id
+                        && metadata.key.archive_epoch_id.0 == epoch_id
+                        && metadata.key.segment_id.0 == 0
+                        && metadata.anchor.logical_anchor_digest == real_anchor_digest
+            )
+        });
+        assert!(
+            found_real,
+            "current epoch segment 0 with real logical anchor digest must be archived"
+        );
+        for (k, v) in &expected {
+            assert_eq!(reopened.get(k)?.as_deref(), Some(v.as_slice()));
+        }
+        reopened.close()?;
+
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v9_multi_lane_reconciliation_fails_closed_on_conflicting_logical_anchor()
+    -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let Some(engine) = open_v9_multi_lane_test_engine(
+            &db,
+            &repo,
+            2,
+            2,
+            vec![],
+            64 * 1024,
+            8 * 1024 * 1024,
+            8 * 1024 * 1024,
+        )?
+        else {
+            return Ok(());
+        };
+        engine.set_v9_archive_paused_for_test(true);
+        for i in 0..8_u32 {
+            engine.put(
+                format!("v9-conflict-recon-{i:04}").as_bytes(),
+                format!("val-{i:04}").as_bytes(),
+            )?;
+        }
+        assert!(engine.rotate_v8_multi_lane_active_segment(None, false)?);
+        while !engine.inner.state.load().imm_memtables.is_empty() {
+            engine.inner.force_flush_next_imm_memtable()?;
+        }
+
+        let (repo_id, timeline_id, epoch_id, wal_header) = {
+            let state = engine.pitr_manifest_state.lock();
+            let headers = LsmStorageInner::resolve_v9_obligation_expected_headers(&state)?;
+            (
+                state.repository_id.expect("repo id"),
+                state.timeline_id.expect("timeline id"),
+                state.archive_epoch_id.expect("epoch id"),
+                headers[&0],
+            )
+        };
+        engine.persist_pitr_lifecycle_record_from_current_state(
+            crate::pitr::manifest::PitrManifestRecord::V9SegmentArchiving { segment_id: 0 },
+        )?;
+        engine.persist_pitr_lifecycle_record_from_current_state(
+            crate::pitr::manifest::PitrManifestRecord::ArchivePublicationUnknown { segment_id: 0 },
+        )?;
+        engine.close_storage()?;
+        drop(engine);
+
+        let frozen_wal0 = crate::wal::v8::multi_lane::lane_wal_path(&db, &[], 0, 0);
+        assert!(frozen_wal0.exists());
+
+        // Seed PITR_CATALOG_LOG with the exact same full SegmentKey but a conflicting logical
+        // anchor.
+        let conflict_logical_anchor = crate::wal::v9::LogicalSegmentAnchor {
+            segment_id: 0,
+            incarnation: wal_header.incarnation,
+            ticket_end: 0,
+            durable_end: crate::wal::v9::WAL_V9_HEADER_LEN as u64,
+            last_commit_ts: 0,
+            prefix_digest: wal_header.initial_prefix_digest()?,
+            terminal_frontier_digest: [0x66; 32],
+        };
+        let conflict_anchor = wal_header.segment_anchor_v9(&conflict_logical_anchor)?;
+        let conflict_meta = crate::pitr::catalog::ArchiveSegmentMetadata {
+            key: crate::pitr::catalog::SegmentKey {
+                repository_id: repo_id,
+                timeline_id: crate::pitr::TimelineId(timeline_id),
+                archive_epoch_id: crate::pitr::ArchiveEpochId(epoch_id),
+                segment_id: crate::pitr::SegmentId(0),
+            },
+            wal_header_flags: wal_header.flags,
+            lane_id: 0,
+            lane_count: 2,
+            logical_anchor: conflict_logical_anchor,
+            anchor: conflict_anchor,
+            predecessor: wal_header.predecessor,
+            wal_digest: [0x77; 32],
+            index_digest: [0x88; 32],
+            wal_bytes: (crate::wal::v9::WAL_V9_HEADER_LEN + crate::wal::v9::WAL_V9_FRAME_LEN)
+                as u64,
+            batch_count: 0,
+            logical_bytes: 0,
+            first_commit_ts: None,
+            last_commit_ts: None,
+            source_identity: [0x99; 32],
+        };
+        let encoded = crate::pitr::catalog::encode_catalog(&[
+            crate::pitr::catalog::PitrCatalogRecord::CommitSegmentV9 {
+                metadata: Box::new(conflict_meta),
+            },
+        ])?;
+        std::fs::write(repo.join("PITR_CATALOG_LOG"), encoded)?;
+
+        let fenced_opts = LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: None,
+            pitr_writer_format: crate::PitrWriterFormat::V9,
+            wal_v8_lane_count: 2,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let reopened = crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+            KvEngine::open_with_wal_io_mode(&db, fenced_opts, crate::wal::WalIoMode::Parallel)
+        })?;
+        let err = reopened.resume_pitr(&repo).unwrap_err();
+        assert!(
+            err.downcast_ref::<crate::pitr::catalog::CatalogConflictError>()
+                .is_some()
+                || format!("{err:#}").contains("v9 catalog conflict"),
+            "expected catalog conflict error on mismatched logical anchor, got: {err:#}"
+        );
+        assert_eq!(
+            reopened.pitr_manifest_state.lock().mode,
+            crate::pitr::manifest::PitrMode::PublicationUncertain
+        );
+        assert!(
+            frozen_wal0.exists(),
+            "frozen WAL 0 must remain intact after reconciliation conflict"
+        );
+        reopened.close_storage()?;
 
         Ok(())
     }

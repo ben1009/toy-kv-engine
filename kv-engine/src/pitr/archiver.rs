@@ -86,6 +86,13 @@ impl std::fmt::Display for ArchiveThrottleWait {
 impl std::error::Error for ArchiveThrottleWait {}
 
 #[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum V9DurableCommitLookup {
+    CommittedMatching,
+    NotPresent,
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) struct V9StagingContext {
     pub(crate) wal_dir: std::fs::File,
     pub(crate) limiter: Arc<PitrArchiveLimiter>,
@@ -966,6 +973,47 @@ impl PitrArchiver {
         self.sync_and_reload_catalog_durably()?;
 
         self.committed_segment_ids()
+    }
+
+    pub(crate) fn verify_v9_segment_durable_after_barrier(
+        &mut self,
+        expected_key: crate::pitr::catalog::SegmentKey,
+        expected_lane_id: u8,
+        expected_lane_count: u8,
+        expected_logical_anchor_digest: [u8; 32],
+    ) -> Result<V9DurableCommitLookup> {
+        let _repository_lock = self.stager.lock_exclusive()?;
+        self.sync_and_reload_catalog_durably()?;
+        let replay = crate::pitr::catalog::replay_catalog(self.catalog.bytes())?;
+        for record in &replay.records {
+            let existing = match record {
+                crate::pitr::catalog::PitrCatalogRecord::CommitSegmentV9 { metadata }
+                    if metadata.key == expected_key =>
+                {
+                    Some(metadata.as_ref())
+                }
+                crate::pitr::catalog::PitrCatalogRecord::RetentionSnapshot(snapshot) => {
+                    snapshot.v9_segments.iter().find(|m| m.key == expected_key)
+                }
+                _ => None,
+            };
+            if let Some(existing) = existing {
+                if existing.anchor.logical_anchor_digest != expected_logical_anchor_digest
+                    || existing.lane_id != expected_lane_id
+                    || existing.lane_count != expected_lane_count
+                {
+                    return Err(anyhow::Error::new(
+                        crate::pitr::catalog::CatalogConflictError(format!(
+                            "v9 catalog conflict during reconciliation for segment {}",
+                            expected_key.segment_id.0
+                        )),
+                    ));
+                }
+                return Ok(V9DurableCommitLookup::CommittedMatching);
+            }
+        }
+
+        Ok(V9DurableCommitLookup::NotPresent)
     }
 
     fn sync_catalog_durability_barrier(&self) -> Result<()> {
@@ -2367,5 +2415,137 @@ mod tests {
             .committed_segment_ids_after_durability_barrier()
             .unwrap();
         assert!(settled.contains(&seg_id));
+    }
+
+    #[test]
+    fn verify_v9_segment_durable_after_barrier_checks_full_identity_and_rejects_conflicts() {
+        let root = tempfile::tempdir().unwrap();
+        let repository_id = [0x10; 16];
+        let timeline_id = crate::pitr::TimelineId([0x11; 16]);
+        let archive_epoch_id = crate::pitr::ArchiveEpochId([0x12; 16]);
+        let segment_id = crate::pitr::SegmentId(0);
+        let incarnation = [0x13; 16];
+        let header = crate::wal::v9::WalV9Header {
+            timeline_id,
+            archive_epoch_id,
+            segment_id,
+            predecessor: crate::pitr::ArchiveChainAnchor::Genesis { archive_epoch_id },
+            incarnation,
+            flags: crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE,
+            lane_id: 0,
+            lane_count: 2,
+        };
+        let logical_anchor = crate::wal::v9::LogicalSegmentAnchor {
+            segment_id: 0,
+            incarnation,
+            ticket_end: 0,
+            durable_end: crate::wal::v9::WAL_V9_HEADER_LEN as u64,
+            last_commit_ts: 0,
+            prefix_digest: header.initial_prefix_digest().unwrap(),
+            terminal_frontier_digest: [0x22; 32],
+        };
+        let anchor = header.segment_anchor_v9(&logical_anchor).unwrap();
+        let key = crate::pitr::catalog::SegmentKey {
+            repository_id,
+            timeline_id,
+            archive_epoch_id,
+            segment_id,
+        };
+        let v9_meta = crate::pitr::catalog::ArchiveSegmentMetadata {
+            key,
+            wal_header_flags: header.flags,
+            lane_id: 0,
+            lane_count: 2,
+            logical_anchor,
+            anchor,
+            predecessor: header.predecessor,
+            wal_digest: [0x33; 32],
+            index_digest: [0x44; 32],
+            wal_bytes: (crate::wal::v9::WAL_V9_HEADER_LEN + crate::wal::v9::WAL_V9_FRAME_LEN)
+                as u64,
+            batch_count: 0,
+            logical_bytes: 0,
+            first_commit_ts: None,
+            last_commit_ts: None,
+            source_identity: [0x55; 32],
+        };
+        let encoded = crate::pitr::catalog::encode_catalog(&[
+            crate::pitr::catalog::PitrCatalogRecord::CommitSegmentV9 {
+                metadata: Box::new(v9_meta),
+            },
+        ])
+        .unwrap();
+        std::fs::write(root.path().join("PITR_CATALOG_LOG"), encoded).unwrap();
+
+        let mut archiver = PitrArchiver::new(
+            root.path(),
+            ArchiveLimiterOptions {
+                bytes_per_second: None,
+                burst_bytes: NonZeroU64::new(4096).unwrap(),
+            },
+            Instant::now(),
+        )
+        .unwrap();
+
+        // Exact identity match succeeds.
+        assert_eq!(
+            archiver
+                .verify_v9_segment_durable_after_barrier(key, 0, 2, anchor.logical_anchor_digest)
+                .unwrap(),
+            V9DurableCommitLookup::CommittedMatching
+        );
+
+        // Same segment_id under a different epoch/timeline/repository is NotPresent.
+        let mut diff_epoch = key;
+        diff_epoch.archive_epoch_id.0[0] ^= 0xff;
+        assert_eq!(
+            archiver
+                .verify_v9_segment_durable_after_barrier(
+                    diff_epoch,
+                    0,
+                    2,
+                    anchor.logical_anchor_digest
+                )
+                .unwrap(),
+            V9DurableCommitLookup::NotPresent
+        );
+        let mut diff_timeline = key;
+        diff_timeline.timeline_id.0[0] ^= 0xff;
+        assert_eq!(
+            archiver
+                .verify_v9_segment_durable_after_barrier(
+                    diff_timeline,
+                    0,
+                    2,
+                    anchor.logical_anchor_digest
+                )
+                .unwrap(),
+            V9DurableCommitLookup::NotPresent
+        );
+        let mut diff_repo = key;
+        diff_repo.repository_id[0] ^= 0xff;
+        assert_eq!(
+            archiver
+                .verify_v9_segment_durable_after_barrier(
+                    diff_repo,
+                    0,
+                    2,
+                    anchor.logical_anchor_digest
+                )
+                .unwrap(),
+            V9DurableCommitLookup::NotPresent
+        );
+
+        // Same full key with conflicting logical anchor digest fails closed.
+        let mut bad_anchor = anchor.logical_anchor_digest;
+        bad_anchor[0] ^= 0xff;
+        let err = archiver
+            .verify_v9_segment_durable_after_barrier(key, 0, 2, bad_anchor)
+            .unwrap_err();
+        assert!(
+            err.downcast_ref::<crate::pitr::catalog::CatalogConflictError>()
+                .is_some(),
+            "expected CatalogConflictError, got: {err:#}"
+        );
     }
 }
