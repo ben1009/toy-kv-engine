@@ -2043,8 +2043,16 @@ pub(crate) fn stream_verify_and_stage_v9_lane(
     let mut sync_mode = StagedWalSyncMode::CopyTemp;
     let mut staged_file: Option<(StagedV9WalTemp, std::fs::File)> = None;
 
-    if !matches!(transfer_mode, crate::pitr::api::ArchiveTransferMode::Copy)
-        && let Some((temp_name, mut temp)) =
+    #[cfg(feature = "chaos-testing")]
+    let skip_ficlone = (|| {
+        crate::chaos::failpoint::fail_point!("pitr.v9_staging_skip_ficlone", |_| true);
+        false
+    })();
+    #[cfg(not(feature = "chaos-testing"))]
+    let skip_ficlone = false;
+
+    let ficlone_staged =
+        if !skip_ficlone && !matches!(transfer_mode, crate::pitr::api::ArchiveTransferMode::Copy) {
             crate::pitr::archive::ArchiveObjectStager::try_ficlone_staging_temp(
                 staging_dir,
                 &placeholder_stem,
@@ -2054,7 +2062,57 @@ pub(crate) fn stream_verify_and_stage_v9_lane(
                 frozen_boundary.sealed_end,
             )
             .map_err(classify_staging_io_error)?
+        } else {
+            None
+        };
+
+    #[cfg(feature = "chaos-testing")]
+    if ficlone_staged.is_none()
+        && !skip_ficlone
+        && !matches!(transfer_mode, crate::pitr::api::ArchiveTransferMode::Copy)
     {
+        let force_reflink_clone = (|| {
+            crate::chaos::failpoint::fail_point!("pitr.v9_staging_force_reflink_clone", |_| true);
+            false
+        })();
+        if force_reflink_clone {
+            let mut src = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+                .open(wal_path)
+                .context("open frozen V9 WAL for injected reflink staging")?;
+            let meta = src.metadata()?;
+            if !(meta.file_type().is_file()
+                && meta.dev() == pinned_dev
+                && meta.ino() == pinned_ino
+                && meta.len() == frozen_boundary.sealed_end)
+            {
+                return Err(verify_err(
+                    "frozen V9 WAL identity or length changed before injected reflink staging",
+                ));
+            }
+            let (temp_name, mut temp) =
+                crate::pitr::archive::ArchiveObjectStager::create_staging_temp(
+                    staging_dir,
+                    &placeholder_stem,
+                )
+                .map_err(classify_staging_io_error)?;
+            let handle = StagedV9WalTemp {
+                wal_dir: staging_dir
+                    .try_clone()
+                    .map_err(|e| classify_staging_io_error(e.into()))?,
+                temp_name,
+                consumed: false,
+            };
+            std::io::copy(&mut src, &mut temp).map_err(|e| classify_staging_io_error(e.into()))?;
+            temp.seek(SeekFrom::Start(0))
+                .map_err(|e| classify_staging_io_error(e.into()))?;
+            sync_mode = StagedWalSyncMode::ReflinkTemp;
+            staged_file = Some((handle, temp));
+        }
+    }
+
+    if let Some((temp_name, mut temp)) = ficlone_staged {
         sync_mode = StagedWalSyncMode::ReflinkTemp;
         temp.seek(SeekFrom::Start(0))
             .map_err(|e| classify_staging_io_error(e.into()))?;
@@ -2066,16 +2124,18 @@ pub(crate) fn stream_verify_and_stage_v9_lane(
             consumed: false,
         };
         staged_file = Some((handle, temp));
-    } else if matches!(
-        transfer_mode,
-        crate::pitr::api::ArchiveTransferMode::HardLink
-    ) && let Some(temp_name) =
-        crate::pitr::archive::ArchiveObjectStager::link_staging_temp_from_source(
-            staging_dir,
-            &placeholder_stem,
-            wal_path,
+    } else if staged_file.is_none()
+        && matches!(
+            transfer_mode,
+            crate::pitr::api::ArchiveTransferMode::HardLink
         )
-        .map_err(classify_staging_io_error)?
+        && let Some(temp_name) =
+            crate::pitr::archive::ArchiveObjectStager::link_staging_temp_from_source(
+                staging_dir,
+                &placeholder_stem,
+                wal_path,
+            )
+            .map_err(classify_staging_io_error)?
     {
         sync_mode = StagedWalSyncMode::HardLinkSource;
         let handle = StagedV9WalTemp {
@@ -2284,7 +2344,19 @@ pub(crate) fn stream_verify_and_stage_v9_lane(
     drop(pinned);
     let output = verifier.finish()?;
 
-    let sync_result = if let Some(temp) = write_temp.as_ref() {
+    #[cfg(feature = "chaos-testing")]
+    let injected_sync_err: Option<std::io::Error> = (|| {
+        crate::chaos::failpoint::fail_point!("pitr.v9_staging_sync_all_enospc", |_| {
+            Some(std::io::Error::from_raw_os_error(libc::ENOSPC))
+        });
+        None
+    })();
+    #[cfg(not(feature = "chaos-testing"))]
+    let injected_sync_err: Option<std::io::Error> = None;
+
+    let sync_result = if let Some(err) = injected_sync_err {
+        Err(err)
+    } else if let Some(temp) = write_temp.as_ref() {
         temp.sync_all()
     } else {
         source.sync_all()

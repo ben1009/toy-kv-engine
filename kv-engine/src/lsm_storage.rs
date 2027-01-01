@@ -79873,4 +79873,133 @@ mod tests {
 
         Ok(())
     }
+
+    #[cfg(all(target_os = "linux", feature = "chaos-testing"))]
+    #[test]
+    fn failpoint_v9_multi_lane_sync_recovery_point_reflink_and_hardlink_sync_enospc()
+    -> anyhow::Result<()> {
+        struct FailpointGuard(&'static str);
+        impl Drop for FailpointGuard {
+            fn drop(&mut self) {
+                fail::remove(self.0);
+            }
+        }
+
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let Some(engine) = open_v9_multi_lane_test_engine(
+            &db,
+            &repo,
+            2,
+            2,
+            vec![],
+            512 * 1024,
+            8 * 1024 * 1024,
+            8 * 1024 * 1024,
+        )?
+        else {
+            return Ok(());
+        };
+        suspend_pitr_maintenance_for_test(&engine);
+        engine.set_v9_archive_paused_for_test(true);
+        for i in 0..4_u32 {
+            engine.put(format!("v9-reflink-enospc-{i}").as_bytes(), b"payload")?;
+        }
+        assert!(engine.rotate_v8_multi_lane_active_segment(None, false)?);
+
+        // Phase 1: Reflink (FICLONE) staging sync_all() ENOSPC rolls back and reopens admission.
+        *engine
+            .pitr_archiver
+            .lock()
+            .as_ref()
+            .expect("archiver")
+            .v9_staging_context()?
+            .transfer_mode
+            .lock() = crate::pitr::api::ArchiveTransferMode::Auto;
+
+        const FP_FORCE_REFLINK: &str = "pitr.v9_staging_force_reflink_clone";
+        const FP_SYNC_ENOSPC: &str = "pitr.v9_staging_sync_all_enospc";
+        crate::chaos::failpoint::cfg(FP_FORCE_REFLINK, "return")
+            .map_err(|e| anyhow::anyhow!("failpoint cfg: {e}"))?;
+        let fp_reflink_guard = FailpointGuard(FP_FORCE_REFLINK);
+        crate::chaos::failpoint::cfg(FP_SYNC_ENOSPC, "return")
+            .map_err(|e| anyhow::anyhow!("failpoint cfg: {e}"))?;
+        let fp_enospc_guard = FailpointGuard(FP_SYNC_ENOSPC);
+
+        let reflink_res = engine.create_recovery_point();
+        assert!(
+            reflink_res.is_err(),
+            "expected reflink staging sync ENOSPC failure, got {reflink_res:?}"
+        );
+        assert!(
+            engine
+                .inner
+                .mvcc
+                .as_ref()
+                .expect("mvcc")
+                .commit_admission_is_open(),
+            "commit admission must reopen after reflink staging sync ENOSPC with clean rollback"
+        );
+        assert!(
+            !engine
+                .pitr_publication_unknown
+                .load(std::sync::atomic::Ordering::Acquire)
+        );
+        for ob in engine.pitr_manifest_state.lock().obligations.values() {
+            assert_eq!(
+                ob.state,
+                crate::pitr::manifest::ObligationState::Frozen,
+                "obligations must roll back to Frozen after reflink staging sync ENOSPC"
+            );
+        }
+        drop(fp_enospc_guard);
+        drop(fp_reflink_guard);
+
+        engine.put(b"after-reflink-enospc", b"ok")?;
+
+        // Phase 2: HardLink staging sync_all() ENOSPC stays fail-closed (admission remains closed).
+        *engine
+            .pitr_archiver
+            .lock()
+            .as_ref()
+            .expect("archiver")
+            .v9_staging_context()?
+            .transfer_mode
+            .lock() = crate::pitr::api::ArchiveTransferMode::HardLink;
+
+        const FP_SKIP_FICLONE: &str = "pitr.v9_staging_skip_ficlone";
+        crate::chaos::failpoint::cfg(FP_SKIP_FICLONE, "return")
+            .map_err(|e| anyhow::anyhow!("failpoint cfg: {e}"))?;
+        let fp_skip_ficlone_guard = FailpointGuard(FP_SKIP_FICLONE);
+        crate::chaos::failpoint::cfg(FP_SYNC_ENOSPC, "return")
+            .map_err(|e| anyhow::anyhow!("failpoint cfg: {e}"))?;
+        let fp_enospc_guard = FailpointGuard(FP_SYNC_ENOSPC);
+
+        let hardlink_res = engine.create_recovery_point();
+        assert!(
+            hardlink_res.is_err(),
+            "expected hardlink staging sync ENOSPC failure, got {hardlink_res:?}"
+        );
+        assert!(
+            !engine
+                .inner
+                .mvcc
+                .as_ref()
+                .expect("mvcc")
+                .commit_admission_is_open(),
+            "commit admission must stay closed after hardlink staging sync ENOSPC"
+        );
+        assert!(
+            engine.put(b"blocked-after-hardlink-enospc", b"no").is_err(),
+            "foreground write must be blocked while commit admission is closed"
+        );
+
+        drop(fp_enospc_guard);
+        drop(fp_skip_ficlone_guard);
+        engine.close_storage()?;
+        drop(engine);
+
+        Ok(())
+    }
 }
