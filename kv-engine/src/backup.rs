@@ -3303,6 +3303,94 @@ impl BackupRepository {
                     }
                 }
                 retained_lane_heads.insert((timeline_id, archive_epoch_id, lane_id), expected);
+            } else if !matches!(boundary, crate::pitr::ArchiveChainAnchor::Genesis { .. }) {
+                // No archived successor exists past `boundary` yet; retain the
+                // lane's head segment so future commits can still chain onto
+                // this epoch without failing catalog predecessor validation.
+                enum HeadSeg<'a> {
+                    Legacy(&'a crate::pitr::catalog::SegmentMetadata),
+                    V9(&'a crate::pitr::catalog::ArchiveSegmentMetadata),
+                }
+                let head = v9_chain
+                    .iter()
+                    .copied()
+                    .find(|m| {
+                        crate::pitr::ArchiveChainAnchor::LogicalSegmentV9(m.anchor) == boundary
+                    })
+                    .map(HeadSeg::V9)
+                    .or_else(|| {
+                        legacy_chain
+                            .iter()
+                            .copied()
+                            .find(|m| {
+                                crate::pitr::ArchiveChainAnchor::LegacySegment(m.anchor) == boundary
+                            })
+                            .map(HeadSeg::Legacy)
+                    })
+                    .or_else(|| match (legacy_chain.last(), v9_chain.last()) {
+                        (Some(&l), Some(&v)) => {
+                            if v.key.segment_id.0 >= l.key.segment_id.0 {
+                                Some(HeadSeg::V9(v))
+                            } else {
+                                Some(HeadSeg::Legacy(l))
+                            }
+                        }
+                        (None, Some(&v)) => Some(HeadSeg::V9(v)),
+                        (Some(&l), None) => Some(HeadSeg::Legacy(l)),
+                        (None, None) => None,
+                    });
+                if let Some(head) = head {
+                    match head {
+                        HeadSeg::Legacy(metadata) => {
+                            if !matches!(
+                                metadata.predecessor,
+                                crate::pitr::ChainAnchor::Genesis { .. }
+                            ) {
+                                if lane_count <= 1 && lane_id == 0 {
+                                    chain_starts.push(crate::pitr::catalog::RetainedChainStart {
+                                        timeline_id,
+                                        archive_epoch_id,
+                                        predecessor: metadata.predecessor,
+                                    });
+                                } else {
+                                    v9_chain_starts.push(
+                                        crate::pitr::catalog::RetainedChainStartV9 {
+                                            timeline_id,
+                                            archive_epoch_id,
+                                            lane_id,
+                                            predecessor: crate::pitr::ArchiveChainAnchor::from(
+                                                metadata.predecessor,
+                                            ),
+                                        },
+                                    );
+                                }
+                            }
+                            retained_lane_heads.insert(
+                                (timeline_id, archive_epoch_id, lane_id),
+                                crate::pitr::ArchiveChainAnchor::LegacySegment(metadata.anchor),
+                            );
+                            retained_segments.push(metadata.clone());
+                        }
+                        HeadSeg::V9(metadata) => {
+                            if !matches!(
+                                metadata.predecessor,
+                                crate::pitr::ArchiveChainAnchor::Genesis { .. }
+                            ) {
+                                v9_chain_starts.push(crate::pitr::catalog::RetainedChainStartV9 {
+                                    timeline_id,
+                                    archive_epoch_id,
+                                    lane_id,
+                                    predecessor: metadata.predecessor,
+                                });
+                            }
+                            retained_lane_heads.insert(
+                                (timeline_id, archive_epoch_id, lane_id),
+                                crate::pitr::ArchiveChainAnchor::LogicalSegmentV9(metadata.anchor),
+                            );
+                            retained_v9_segments.push(metadata.clone());
+                        }
+                    }
+                }
             }
         }
         segments = retained_segments;
@@ -3318,7 +3406,6 @@ impl BackupRepository {
             (
                 metadata.key.timeline_id.0,
                 metadata.key.archive_epoch_id.0,
-                metadata.lane_id,
                 metadata.key.segment_id.0,
             )
         });
@@ -13067,6 +13154,383 @@ mod tests {
         );
         assert_eq!(iso_db.get(b"v9-k0")?, None);
         iso_db.close()?;
+
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v9_multi_lane_purge_pitr_retains_three_generations_in_canonical_segment_key_order()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("db");
+        let repo_path = dir.path().join("repo");
+        let opts = crate::lsm_storage::LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo_path.clone()),
+            pitr_writer_format: crate::PitrWriterFormat::V9,
+            wal_v8_lane_count: 2,
+            ..crate::lsm_storage::LsmStorageOptions::default_for_test()
+        };
+        let engine = match crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+            crate::lsm_storage::KvEngine::open_with_wal_io_mode(
+                &db,
+                opts,
+                crate::wal::WalIoMode::Parallel,
+            )
+        }) {
+            Ok(e) => e,
+            Err(e) if crate::tests::harness::is_io_uring_unavailable_error(&e) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+            engine.enable_pitr(crate::pitr::api::PitrOptions {
+                repository: repo_path.clone(),
+                config: crate::pitr::api::PersistedPitrConfig {
+                    archive_interval: std::time::Duration::from_secs(3600),
+                    max_segment_bytes: 512 * 1024,
+                    max_unarchived_bytes: 16 * 1024 * 1024,
+                    max_source_spool_bytes: 16 * 1024 * 1024,
+                },
+                runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+            })
+        })?;
+        // Base 1 + G0.
+        engine.put(b"g0-k", b"g0-v")?;
+        assert!(matches!(
+            engine.create_recovery_point()?,
+            crate::pitr::api::RecoveryPointOutcome::Durable(_)
+        ));
+        let selector = {
+            let replay = crate::pitr::catalog::replay_catalog(&std::fs::read(
+                repo_path.join("PITR_CATALOG_LOG"),
+            )?)?;
+            replay
+                .records
+                .iter()
+                .find_map(|r| match r {
+                    crate::pitr::catalog::PitrCatalogRecord::CommitSegmentV9 { metadata } => {
+                        Some(crate::pitr::api::RecoverySelector {
+                            timeline_id: metadata.key.timeline_id.0,
+                            archive_epoch_id: Some(metadata.key.archive_epoch_id.0),
+                            base_backup_id: None,
+                        })
+                    }
+                    _ => None,
+                })
+                .expect("expected CommitSegmentV9 record")
+        };
+        // Base 2, followed by 3 consecutive generations (G1, G2, G3 -> 6 retained V9 segments).
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let base2 = engine.create_backup(BackupOptions {
+            repository: repo_path.clone(),
+            use_hard_links: false,
+        })?;
+        assert!(matches!(
+            base2,
+            crate::backup::CreateBackupOutcome::Committed(_)
+        ));
+        for g in 1..=3_u32 {
+            engine.put(
+                format!("gen-{g}-a").as_bytes(),
+                format!("val-{g}-a").as_bytes(),
+            )?;
+            engine.put(
+                format!("gen-{g}-b").as_bytes(),
+                format!("val-{g}-b").as_bytes(),
+            )?;
+            assert!(matches!(
+                engine.create_recovery_point()?,
+                crate::pitr::api::RecoveryPointOutcome::Durable(_)
+            ));
+        }
+        engine.close()?;
+        drop(engine);
+
+        let repo = BackupRepository::open(&repo_path)?;
+        let purge = repo.purge_pitr(crate::pitr::api::PitrRetentionPolicy {
+            minimum_window: std::time::Duration::from_secs(0),
+            retain_timelines: std::num::NonZeroUsize::new(1).unwrap(),
+            retain_base_backups: std::num::NonZeroUsize::new(1).unwrap(),
+        })?;
+        assert!(
+            matches!(purge, crate::pitr::api::PitrPurgeOutcome::Purged(_)),
+            "expected Purged, got {purge:?}"
+        );
+        let replay = crate::pitr::catalog::replay_catalog(&std::fs::read(
+            repo_path.join("PITR_CATALOG_LOG"),
+        )?)?;
+        let snap = replay
+            .records
+            .iter()
+            .find_map(|r| match r {
+                crate::pitr::catalog::PitrCatalogRecord::RetentionSnapshot(s) => Some(s),
+                _ => None,
+            })
+            .expect("expected RetentionSnapshot");
+        assert_eq!(
+            snap.v9_segments.len(),
+            6,
+            "expected 3 generations x 2 lanes = 6 retained V9 segments"
+        );
+        assert!(
+            snap.v9_segments
+                .windows(2)
+                .all(|w| w[0].key.segment_id < w[1].key.segment_id),
+            "retained V9 segments must be in strict ascending segment_id order"
+        );
+        let verify = repo.verify_pitr(crate::pitr::api::VerifyPitrOptions {
+            depth: crate::pitr::api::VerifyPitrDepth::Deep {
+                sampled_targets: std::num::NonZeroUsize::new(1).unwrap(),
+            },
+            selector: Some(selector),
+            cursor: None,
+            page_size: std::num::NonZeroUsize::new(32).unwrap(),
+        })?;
+        assert!(
+            verify.first_failure.is_none(),
+            "deep verify after 3-gen purge failed: {:?}",
+            verify.first_failure
+        );
+        let restored = dir.path().join("restored-3gen");
+        let out = repo.restore_to(
+            crate::pitr::api::RecoveryTarget::Latest,
+            &restored,
+            crate::pitr::api::PitrRestoreOptions {
+                selector,
+                implementations: crate::pitr::api::ImplementationRegistry,
+                executor_threads: std::num::NonZeroUsize::new(1).unwrap(),
+                cache_capacity: 4096,
+                storage: crate::lsm_storage::LsmStorageOptions::default_for_test(),
+            },
+        )?;
+        assert!(matches!(
+            out,
+            crate::pitr::api::RestoreToOutcome::Restored(_)
+        ));
+        let rdb = crate::lsm_storage::KvEngine::open(
+            &restored,
+            crate::lsm_storage::LsmStorageOptions::default_for_test(),
+        )?;
+        assert_eq!(rdb.get(b"g0-k")?.as_deref(), Some(b"g0-v".as_slice()));
+        for g in 1..=3_u32 {
+            assert_eq!(
+                rdb.get(format!("gen-{g}-a").as_bytes())?.as_deref(),
+                Some(format!("val-{g}-a").as_bytes())
+            );
+            assert_eq!(
+                rdb.get(format!("gen-{g}-b").as_bytes())?.as_deref(),
+                Some(format!("val-{g}-b").as_bytes())
+            );
+        }
+        rdb.close()?;
+
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v9_multi_lane_purge_pitr_after_base_with_zero_successor_generations_preserves_chain_head_for_next_write()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("db");
+        let repo_path = dir.path().join("repo");
+        let opts = crate::lsm_storage::LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo_path.clone()),
+            pitr_writer_format: crate::PitrWriterFormat::V9,
+            wal_v8_lane_count: 2,
+            ..crate::lsm_storage::LsmStorageOptions::default_for_test()
+        };
+        let engine = match crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+            crate::lsm_storage::KvEngine::open_with_wal_io_mode(
+                &db,
+                opts,
+                crate::wal::WalIoMode::Parallel,
+            )
+        }) {
+            Ok(e) => e,
+            Err(e) if crate::tests::harness::is_io_uring_unavailable_error(&e) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+            engine.enable_pitr(crate::pitr::api::PitrOptions {
+                repository: repo_path.clone(),
+                config: crate::pitr::api::PersistedPitrConfig {
+                    archive_interval: std::time::Duration::from_secs(3600),
+                    max_segment_bytes: 512 * 1024,
+                    max_unarchived_bytes: 16 * 1024 * 1024,
+                    max_source_spool_bytes: 16 * 1024 * 1024,
+                },
+                runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+            })
+        })?;
+        // Base 1 + G0 + G1.
+        engine.put(b"z-g0", b"v0")?;
+        assert!(matches!(
+            engine.create_recovery_point()?,
+            crate::pitr::api::RecoveryPointOutcome::Durable(_)
+        ));
+        let selector = {
+            let replay = crate::pitr::catalog::replay_catalog(&std::fs::read(
+                repo_path.join("PITR_CATALOG_LOG"),
+            )?)?;
+            replay
+                .records
+                .iter()
+                .find_map(|r| match r {
+                    crate::pitr::catalog::PitrCatalogRecord::CommitSegmentV9 { metadata } => {
+                        Some(crate::pitr::api::RecoverySelector {
+                            timeline_id: metadata.key.timeline_id.0,
+                            archive_epoch_id: Some(metadata.key.archive_epoch_id.0),
+                            base_backup_id: None,
+                        })
+                    }
+                    _ => None,
+                })
+                .expect("expected CommitSegmentV9 record")
+        };
+        let g0_replay = crate::pitr::catalog::replay_catalog(&std::fs::read(
+            repo_path.join("PITR_CATALOG_LOG"),
+        )?)?;
+        let g0_objects: Vec<std::path::PathBuf> = g0_replay
+            .records
+            .iter()
+            .filter_map(|r| match r {
+                crate::pitr::catalog::PitrCatalogRecord::CommitSegmentV9 { metadata } => Some([
+                    repo_path
+                        .join("wal")
+                        .join(crate::pitr::archive::archive_object_name(
+                            metadata.key.timeline_id,
+                            metadata.key.archive_epoch_id,
+                            metadata.key.segment_id,
+                            crate::pitr::archive::ArchiveObjectKind::Wal,
+                            metadata.wal_digest,
+                        )),
+                    repo_path
+                        .join("wal")
+                        .join(crate::pitr::archive::archive_object_name(
+                            metadata.key.timeline_id,
+                            metadata.key.archive_epoch_id,
+                            metadata.key.segment_id,
+                            crate::pitr::archive::ArchiveObjectKind::Index,
+                            metadata.index_digest,
+                        )),
+                ]),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        engine.put(b"z-g1", b"v1")?;
+        assert!(matches!(
+            engine.create_recovery_point()?,
+            crate::pitr::api::RecoveryPointOutcome::Durable(_)
+        ));
+        // Base 2 with ZERO archived generations after it.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let base2 = engine.create_backup(BackupOptions {
+            repository: repo_path.clone(),
+            use_hard_links: false,
+        })?;
+        assert!(matches!(
+            base2,
+            crate::backup::CreateBackupOutcome::Committed(_)
+        ));
+        engine.close()?;
+        drop(engine);
+
+        let repo = BackupRepository::open(&repo_path)?;
+        let purge = repo.purge_pitr(crate::pitr::api::PitrRetentionPolicy {
+            minimum_window: std::time::Duration::from_secs(0),
+            retain_timelines: std::num::NonZeroUsize::new(1).unwrap(),
+            retain_base_backups: std::num::NonZeroUsize::new(1).unwrap(),
+        })?;
+        assert!(matches!(
+            purge,
+            crate::pitr::api::PitrPurgeOutcome::Purged(_)
+        ));
+        for p in &g0_objects {
+            assert!(!p.exists(), "G0 object should be purged: {}", p.display());
+        }
+        let after_purge_replay = crate::pitr::catalog::replay_catalog(&std::fs::read(
+            repo_path.join("PITR_CATALOG_LOG"),
+        )?)?;
+        let snap = after_purge_replay
+            .records
+            .iter()
+            .find_map(|r| match r {
+                crate::pitr::catalog::PitrCatalogRecord::RetentionSnapshot(s) => Some(s),
+                _ => None,
+            })
+            .expect("expected RetentionSnapshot");
+        assert_eq!(
+            snap.v9_segments.len(),
+            2,
+            "both lanes must retain their G1 head segment when Base 2 has zero successors"
+        );
+        drop(repo);
+
+        // Reopen engine, write new data (G2), and verify it chains cleanly onto the retained epoch.
+        let reopen_opts = crate::lsm_storage::LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo_path.clone()),
+            pitr_writer_format: crate::PitrWriterFormat::V9,
+            wal_v8_lane_count: 2,
+            ..crate::lsm_storage::LsmStorageOptions::default_for_test()
+        };
+        let reopened = crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+            crate::lsm_storage::KvEngine::open_with_wal_io_mode(
+                &db,
+                reopen_opts,
+                crate::wal::WalIoMode::Parallel,
+            )
+        })?;
+        reopened.put(b"z-g2", b"v2")?;
+        assert!(matches!(
+            reopened.create_recovery_point()?,
+            crate::pitr::api::RecoveryPointOutcome::Durable(_)
+        ));
+        reopened.close()?;
+        drop(reopened);
+
+        let repo2 = BackupRepository::open(&repo_path)?;
+        let verify = repo2.verify_pitr(crate::pitr::api::VerifyPitrOptions {
+            depth: crate::pitr::api::VerifyPitrDepth::Deep {
+                sampled_targets: std::num::NonZeroUsize::new(1).unwrap(),
+            },
+            selector: Some(selector),
+            cursor: None,
+            page_size: std::num::NonZeroUsize::new(32).unwrap(),
+        })?;
+        assert!(
+            verify.first_failure.is_none(),
+            "deep verify after post-zero-gen-purge write failed: {:?}",
+            verify.first_failure
+        );
+        let restored = dir.path().join("restored-zero-gen");
+        let out = repo2.restore_to(
+            crate::pitr::api::RecoveryTarget::Latest,
+            &restored,
+            crate::pitr::api::PitrRestoreOptions {
+                selector,
+                implementations: crate::pitr::api::ImplementationRegistry,
+                executor_threads: std::num::NonZeroUsize::new(1).unwrap(),
+                cache_capacity: 4096,
+                storage: crate::lsm_storage::LsmStorageOptions::default_for_test(),
+            },
+        )?;
+        assert!(matches!(
+            out,
+            crate::pitr::api::RestoreToOutcome::Restored(_)
+        ));
+        let rdb = crate::lsm_storage::KvEngine::open(
+            &restored,
+            crate::lsm_storage::LsmStorageOptions::default_for_test(),
+        )?;
+        assert_eq!(rdb.get(b"z-g0")?.as_deref(), Some(b"v0".as_slice()));
+        assert_eq!(rdb.get(b"z-g1")?.as_deref(), Some(b"v1".as_slice()));
+        assert_eq!(rdb.get(b"z-g2")?.as_deref(), Some(b"v2".as_slice()));
+        rdb.close()?;
 
         Ok(())
     }

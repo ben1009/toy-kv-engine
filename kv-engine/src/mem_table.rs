@@ -5430,6 +5430,9 @@ pub struct MemTable {
     /// True when this memtable was replayed from a frozen v8 PITR WAL. V8
     /// sealed sources are read-only and retain their format identity for PITR.
     wal_v8_source: bool,
+    /// True when this memtable was replayed from a frozen or freezing v9 PITR
+    /// WAL without an active writer attached.
+    wal_v9_source: bool,
     /// Owns the recovered v8 image's persistent spool and workspace charges.
     wal_v8_reservation_owner: Option<Arc<crate::wal::v8::resource::WalV8ReservationOwner>>,
     #[cfg(target_os = "linux")]
@@ -5522,6 +5525,7 @@ impl MemTable {
             pitr_segment_id: OnceLock::new(),
             wal_v7_source: false,
             wal_v8_source: false,
+            wal_v9_source: false,
             wal_v8_reservation_owner: None,
             #[cfg(target_os = "linux")]
             v8_incremental_seal: Mutex::new(None),
@@ -6377,6 +6381,7 @@ impl MemTable {
         }
         ret.wal_path = Some(lanes[0].0.clone());
         ret.wal_v8_source = true;
+        ret.wal_v9_source = true;
         ret.recovered_recorded_at = recovered_recorded_at;
         ret.freeze_range_tombstones();
         ret.rebuild_bloom();
@@ -6429,6 +6434,7 @@ impl MemTable {
         }
         ret.wal_path = Some(lanes[0].0.clone());
         ret.wal_v8_source = true;
+        ret.wal_v9_source = true;
         ret.recovered_recorded_at = recovered_recorded_at;
         ret.freeze_range_tombstones();
         ret.rebuild_bloom();
@@ -7850,7 +7856,9 @@ impl MemTable {
 
     pub(crate) fn wal_format_version(&self) -> Option<u16> {
         self.wal.as_ref().map(Wal::format_version).or_else(|| {
-            if self.wal_v8_source {
+            if self.wal_v9_source {
+                Some(crate::wal::format::WAL_FORMAT_VERSION_V9)
+            } else if self.wal_v8_source {
                 Some(crate::wal::format::WAL_FORMAT_VERSION_V8)
             } else {
                 self.wal_v7_sealing_frontier

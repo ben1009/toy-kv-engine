@@ -3166,6 +3166,22 @@ impl PitrBackgroundArchiveWorker {
         state.v9_paused || state.v9_halted_corruption || state.v9_halted_publication_unknown
     }
 
+    fn halt_v9_publication_unknown(&self) {
+        let (lock, cvar) = &*self.shared;
+        let mut state = lock.lock();
+        state.v9_halted_publication_unknown = true;
+        state.v9_frozen_queue.clear();
+        state.v9_in_flight_lane0_segment_id = None;
+        cvar.notify_all();
+    }
+
+    fn clear_v9_frozen_queue(&self) {
+        let (lock, cvar) = &*self.shared;
+        let mut state = lock.lock();
+        state.v9_frozen_queue.clear();
+        cvar.notify_all();
+    }
+
     fn v9_telemetry(&self) -> Arc<crate::pitr::v9_archive::V9StreamingArchiveTelemetryTracker> {
         Arc::clone(&self.shared.0.lock().v9_telemetry)
     }
@@ -9147,6 +9163,7 @@ impl KvEngine {
         if let Some(manifest) = self.inner.manifest.as_ref() {
             manifest.ensure_durability_certain()?;
         }
+        let previous_state = state.clone();
         let previous_obligations = state.obligations.clone();
         // Only the sealed obligations need the repository's committed set, so a
         // state with nothing left to resolve must not demand an archiver: the
@@ -9767,7 +9784,7 @@ impl KvEngine {
                     .is_some_and(|b| b.wal_format == crate::pitr::manifest::PitrWalFormat::V9)
             {
                 let mut completed_lane0_segs = BTreeSet::new();
-                for (&seg_id, prev_ob) in &previous_obligations {
+                for (&seg_id, prev_ob) in &previous_state.obligations {
                     if prev_ob.wal_format == crate::pitr::manifest::PitrWalFormat::V9
                         && matches!(
                             prev_ob.state,
@@ -9787,9 +9804,9 @@ impl KvEngine {
                         } else {
                             let mut cur = seg_id;
                             let mut gen_steps = 0_usize;
-                            while let Some(ob) = state.obligations.get(&cur) {
+                            while let Some(ob) = previous_state.obligations.get(&cur) {
                                 if ob.successor_segment_id
-                                    == state
+                                    == previous_state
                                         .lane_boundaries
                                         .get(&prev_ob.lane_id)
                                         .map_or(u64::MAX, |b| b.segment_id)
@@ -9799,12 +9816,15 @@ impl KvEngine {
                                 gen_steps += 1;
                                 cur = ob.successor_segment_id;
                             }
-                            let mut l0_cur = state.lane_boundaries.get(&0).map(|b| b.segment_id);
+                            let mut l0_cur =
+                                previous_state.lane_boundaries.get(&0).map(|b| b.segment_id);
                             let mut l0_chain_rev = Vec::new();
                             while let Some(target_seg) = l0_cur {
-                                if let Some((&p, _)) = state.obligations.iter().find(|(_, ob)| {
-                                    ob.lane_id == 0 && ob.successor_segment_id == target_seg
-                                }) {
+                                if let Some((&p, _)) =
+                                    previous_state.obligations.iter().find(|(_, ob)| {
+                                        ob.lane_id == 0 && ob.successor_segment_id == target_seg
+                                    })
+                                {
                                     l0_chain_rev.push(p);
                                     l0_cur = Some(p);
                                 } else {
@@ -9816,7 +9836,8 @@ impl KvEngine {
                         if let Some(lane0_seg) = candidate_lane0
                             && let Ok(Some(gen_segs)) =
                                 LsmStorageInner::resolve_multi_lane_generation_segments(
-                                    &state, lane0_seg,
+                                    &previous_state,
+                                    lane0_seg,
                                 )
                             && gen_segs.iter().all(|&(_, s)| {
                                 state.obligations.get(&s).is_none_or(|ob| {
@@ -11678,6 +11699,8 @@ impl KvEngine {
             .ok_or_else(|| anyhow!("V9 PITR recovery point requires MVCC"))?;
         sequencer.stop_commit_admission_and_capture()?;
         let mut admission_reopened = false;
+        let mut transient_busy = false;
+        let busy_deadline = std::time::Instant::now() + Duration::from_millis(500);
         let result = (|| -> Result<crate::pitr::api::RecoveryPointOutcome> {
             let mut state = self.pitr_manifest_state.lock().clone();
             state = self.reconcile_durable_archive_obligations_with_reclaim(state, false)?;
@@ -11784,8 +11807,10 @@ impl KvEngine {
                     .ok_or_else(|| anyhow!("PITR archiver is not attached"))?
                     .v9_staging_context()?;
                 let mut prepared_lanes = Vec::with_capacity(to_archive.len());
+                let mut lane_started_at = std::collections::BTreeMap::new();
                 for (lane_id, seg_id, wal_path, frozen_boundary, expected_header) in to_archive {
                     check_pitr_cancellation(cancellation)?;
+                    let lane_started = std::time::Instant::now();
                     let prepared = stream_verify_and_stage_v9_lane(
                         repository_id,
                         &wal_path,
@@ -11800,12 +11825,18 @@ impl KvEngine {
                         *staging_ctx.transfer_mode.lock(),
                         cancellation,
                     )?;
-                    let _ = (lane_id, seg_id);
+                    lane_started_at.insert(seg_id, lane_started);
+                    let _ = lane_id;
                     prepared_lanes.push(prepared);
                 }
                 prepared_lanes.sort_by_key(|p| p.lane_id);
                 let mut committed_seg_ids = Vec::with_capacity(prepared_lanes.len());
+                let mut archived_telemetry = Vec::with_capacity(prepared_lanes.len());
                 for prepared in &mut prepared_lanes {
+                    let lane_started = lane_started_at
+                        .get(&prepared.segment_id)
+                        .copied()
+                        .unwrap_or_else(std::time::Instant::now);
                     loop {
                         check_pitr_cancellation(cancellation)?;
                         let outcome = self
@@ -11813,7 +11844,7 @@ impl KvEngine {
                             .lock()
                             .as_mut()
                             .ok_or_else(|| anyhow!("PITR archiver is not attached"))?
-                            .publish_prepared_v9_lane(
+                            .publish_prepared_v9_lane_try_lock(
                                 prepared,
                                 std::time::Instant::now(),
                                 cancellation,
@@ -11824,6 +11855,12 @@ impl KvEngine {
                                 ..
                             } => {
                                 committed_seg_ids.push(prepared.segment_id);
+                                archived_telemetry.push((
+                                    prepared.segment_id,
+                                    prepared.metadata.wal_bytes,
+                                    u64::try_from(lane_started.elapsed().as_nanos())
+                                        .unwrap_or(u64::MAX),
+                                ));
                                 break;
                             }
                             crate::pitr::archiver::ArchiveTransactionOutcome::RateLimited {
@@ -11833,45 +11870,156 @@ impl KvEngine {
                                 std::thread::sleep(wait.min(Duration::from_millis(50)));
                             }
                             crate::pitr::archiver::ArchiveTransactionOutcome::Busy => {
+                                if std::time::Instant::now() >= busy_deadline {
+                                    let rollback_ids: Vec<u64> = prepared_lanes
+                                        .iter()
+                                        .map(|p| p.segment_id)
+                                        .filter(|id| !committed_seg_ids.contains(id))
+                                        .collect();
+                                    if !rollback_ids.is_empty() {
+                                        let (_state_trace, state_lock) = lock_state!(
+                                            self.inner.rotation_flush_stall,
+                                            self.inner.state_lock,
+                                            crate::rotation_flush_stall::LockHolderId::BgArchiveStatePersist
+                                        );
+                                        let cur = self.inner.pitr_state.lock().clone();
+                                        if cur.mode == PitrMode::Enabled {
+                                            let recs: Vec<_> = rollback_ids
+                                                .into_iter()
+                                                .filter(|id| {
+                                                    cur.obligations.get(id).is_some_and(|ob| {
+                                                        ob.state == ObligationState::Archiving
+                                                    })
+                                                })
+                                                .map(|segment_id| {
+                                                    PitrManifestRecord::V9SegmentArchiveFailed {
+                                                        segment_id,
+                                                    }
+                                                })
+                                                .collect();
+                                            if !recs.is_empty() {
+                                                let next = recs.iter().try_fold(
+                                                    cur,
+                                                    Self::replay_pitr_lifecycle_record,
+                                                )?;
+                                                self.persist_pitr_lifecycle_locked(
+                                                    &recs, next, state_lock,
+                                                )?;
+                                            }
+                                        }
+                                    }
+                                    transient_busy = true;
+                                    anyhow::bail!(
+                                        "PITR repository LOCK is busy; retry create_recovery_point later"
+                                    );
+                                }
                                 std::thread::sleep(Duration::from_millis(10));
                             }
                             crate::pitr::archiver::ArchiveTransactionOutcome::PublishedButNotDurable {
                                 error,
                                 ..
                             } => {
-                                let _ = self.persist_pitr_lifecycle_record_from_current_state(
-                                    PitrManifestRecord::ArchivePublicationUnknown {
-                                        segment_id: prepared.segment_id,
-                                    },
-                                );
+                                *self.pitr_last_archive_error.lock() =
+                                    Some(crate::pitr::api::PitrArchiveErrorSummary {
+                                        operation: crate::pitr::api::PitrOperation::Archive,
+                                        path: self
+                                            .pitr_repository_path
+                                            .lock()
+                                            .clone()
+                                            .unwrap_or_default(),
+                                        kind: crate::pitr::api::PitrArchiveErrorKind::Unavailable,
+                                    });
+                                let persist_res = self
+                                    .persist_pitr_lifecycle_record_from_current_state(
+                                        PitrManifestRecord::ArchivePublicationUnknown {
+                                            segment_id: prepared.segment_id,
+                                        },
+                                    );
                                 let cur = self.pitr_manifest_state.lock().clone();
                                 let point = Self::v9_recovery_point_from_state(&cur)?;
-                                return Ok(
-                                    crate::pitr::api::RecoveryPointOutcome::CommitPublishedButNotDurable {
-                                        point,
-                                        error: std::io::Error::other(error),
-                                    },
-                                );
+                                return match persist_res {
+                                    Ok(_) => {
+                                        self.pitr_archive_worker.clear_v9_frozen_queue();
+                                        Ok(
+                                            crate::pitr::api::RecoveryPointOutcome::CommitPublishedButNotDurable {
+                                                point,
+                                                error: std::io::Error::other(error),
+                                            },
+                                        )
+                                    }
+                                    Err(persist_err) => {
+                                        log::error!(
+                                            "V9 sync recovery point failed to persist ArchivePublicationUnknown for segment {}: {persist_err:#}",
+                                            prepared.segment_id
+                                        );
+                                        self.pitr_publication_unknown
+                                            .store(true, Ordering::Release);
+                                        self.pitr_archive_worker.halt_v9_publication_unknown();
+                                        Ok(
+                                            crate::pitr::api::RecoveryPointOutcome::PublicationUnknown {
+                                                point,
+                                                fsync_error: std::io::Error::other(error),
+                                                revalidation_error: anyhow!(
+                                                    "failed to persist ArchivePublicationUnknown: {persist_err:#}"
+                                                ),
+                                            },
+                                        )
+                                    }
+                                };
                             }
                             crate::pitr::archiver::ArchiveTransactionOutcome::PublicationUnknown {
                                 fsync_error,
                                 revalidation_error,
                                 ..
                             } => {
-                                let _ = self.persist_pitr_lifecycle_record_from_current_state(
-                                    PitrManifestRecord::ArchivePublicationUnknown {
-                                        segment_id: prepared.segment_id,
-                                    },
-                                );
+                                *self.pitr_last_archive_error.lock() =
+                                    Some(crate::pitr::api::PitrArchiveErrorSummary {
+                                        operation: crate::pitr::api::PitrOperation::Archive,
+                                        path: self
+                                            .pitr_repository_path
+                                            .lock()
+                                            .clone()
+                                            .unwrap_or_default(),
+                                        kind: crate::pitr::api::PitrArchiveErrorKind::Unavailable,
+                                    });
+                                let persist_res = self
+                                    .persist_pitr_lifecycle_record_from_current_state(
+                                        PitrManifestRecord::ArchivePublicationUnknown {
+                                            segment_id: prepared.segment_id,
+                                        },
+                                    );
                                 let cur = self.pitr_manifest_state.lock().clone();
                                 let point = Self::v9_recovery_point_from_state(&cur)?;
-                                return Ok(
-                                    crate::pitr::api::RecoveryPointOutcome::PublicationUnknown {
-                                        point,
-                                        fsync_error: std::io::Error::other(fsync_error),
-                                        revalidation_error,
-                                    },
-                                );
+                                return match persist_res {
+                                    Ok(_) => {
+                                        self.pitr_archive_worker.clear_v9_frozen_queue();
+                                        Ok(
+                                            crate::pitr::api::RecoveryPointOutcome::PublicationUnknown {
+                                                point,
+                                                fsync_error: std::io::Error::other(fsync_error),
+                                                revalidation_error,
+                                            },
+                                        )
+                                    }
+                                    Err(persist_err) => {
+                                        log::error!(
+                                            "V9 sync recovery point failed to persist ArchivePublicationUnknown for segment {}: {persist_err:#}",
+                                            prepared.segment_id
+                                        );
+                                        self.pitr_publication_unknown
+                                            .store(true, Ordering::Release);
+                                        self.pitr_archive_worker.halt_v9_publication_unknown();
+                                        Ok(
+                                            crate::pitr::api::RecoveryPointOutcome::PublicationUnknown {
+                                                point,
+                                                fsync_error: std::io::Error::other(fsync_error),
+                                                revalidation_error: anyhow!(
+                                                    "{revalidation_error}; failed to persist ArchivePublicationUnknown: {persist_err:#}"
+                                                ),
+                                            },
+                                        )
+                                    }
+                                };
                             }
                         }
                     }
@@ -11925,6 +12073,16 @@ impl KvEngine {
                             resources.release_obligation_logical(seg_id);
                         }
                     }
+                    let now = std::time::Instant::now();
+                    for (seg_id, wal_bytes, active_duration_ns) in archived_telemetry {
+                        telemetry.record_segment_archived(
+                            pending_gen.lane0_segment_id,
+                            seg_id,
+                            wal_bytes,
+                            active_duration_ns,
+                            now,
+                        );
+                    }
                     telemetry.mark_generation_completed(pending_gen.lane0_segment_id);
                     let latest = self.pitr_manifest_state.lock().clone();
                     telemetry.record_backlog_sample(
@@ -11940,14 +12098,17 @@ impl KvEngine {
             Ok(crate::pitr::api::RecoveryPointOutcome::Durable(point))
         })();
 
-        if resume_admission_on_success
-            && matches!(
+        if resume_admission_on_success && !admission_reopened {
+            let reopen_after_busy = transient_busy
+                && !self.pitr_publication_unknown.load(Ordering::Acquire)
+                && self.pitr_manifest_state.lock().mode == PitrMode::Enabled;
+            if matches!(
                 result,
                 Ok(crate::pitr::api::RecoveryPointOutcome::Durable(_))
-            )
-            && !admission_reopened
-        {
-            sequencer.resume_commit_admission();
+            ) || reopen_after_busy
+            {
+                sequencer.resume_commit_admission();
+            }
         }
         result
     }
@@ -15830,6 +15991,7 @@ impl KvEngine {
         let mut installed_entries = BTreeMap::new();
         let mut successor_lanes = Vec::with_capacity(usize::from(lane_count));
         let mut pending_lanes = Vec::with_capacity(usize::from(lane_count));
+        let mut freezing_lane_owners = Vec::with_capacity(usize::from(lane_count));
         let mut max_entry: Option<(u64, u64, crate::pitr::RecordedAt)> = None;
         for lane_id in 0..lane_count {
             let active_boundary = *state.lane_boundaries.get(&lane_id).ok_or_else(|| {
@@ -16001,6 +16163,28 @@ impl KvEngine {
                 last_commit_ts: 0,
                 prefix_digest: successor_header.initial_prefix_digest()?,
             };
+            if !retained_resources.has_pending_successor(lane_plan.successor_segment_id)
+                && !retained_resources.has_segment_reservation(lane_plan.successor_segment_id)
+            {
+                let lane_dir = crate::wal::v8::multi_lane::lane_dir_for_lane(
+                    &self.inner.path,
+                    &self.inner.options.wal_v8_lane_dirs,
+                    lane_id,
+                );
+                let successor_spool_reservation =
+                    crate::pitr::segment::filesystem_allocation_reservation(
+                        lane_dir,
+                        successor_image_len,
+                    )?;
+                let successor_reservation = retained_resources.reserve_successor_maintenance(
+                    lane_plan.successor_segment_id,
+                    successor_spool_reservation,
+                )?;
+                retained_resources.retain_pending_successor(
+                    lane_plan.successor_segment_id,
+                    successor_reservation,
+                )?;
+            }
             let successor_wal_path = lane_wal_path(
                 &self.inner.path,
                 &self.inner.options.wal_v8_lane_dirs,
@@ -16061,6 +16245,7 @@ impl KvEngine {
             };
             successor_lanes.push((successor_wal_path, installed));
             pending_lanes.push((lane_id, segment_id, wal_path, frozen_boundary));
+            freezing_lane_owners.push((segment_id, lane_owner));
             installed_entries.insert(
                 lane_id,
                 V9GenerationInstalledEntry {
@@ -16075,12 +16260,21 @@ impl KvEngine {
         }
         self.inner.sync_multi_lane_dirs(lane_count)?;
 
+        // Stop and join old multi-lane workers before releasing recovery
+        // workspaces and transferring frozen image reservations into the
+        // segment-lifetime retained ledger.
         if let Some(multi) = multi_lane.as_ref() {
+            active_memtable.close_parallel_wal()?;
             multi.release_all_recovery_workspaces();
         } else {
             for owner in active_memtable.wal_v8_sealing_lane_owners() {
                 owner.release_recovery_workspace();
             }
+        }
+        for (segment_id, lane_owner) in &freezing_lane_owners {
+            let seal_index_tokens = retained_resources
+                .transfer_sealed_image_reservations(*segment_id, &lane_owner.image_owner())?;
+            drop(seal_index_tokens);
         }
         let workspace_bytes = crate::pitr::segment::filesystem_allocation_reservation(
             &self.inner.path,
@@ -16109,6 +16303,10 @@ impl KvEngine {
                 ))
             },
         )?;
+        for lane_id in 0..lane_count {
+            retained_resources
+                .activate_pending_successor(switch_plan.lanes[&lane_id].successor_segment_id)?;
+        }
         new_memtable.set_write_profile(self.inner.write_profile.clone())?;
 
         let last_recorded_at = max_entry.map(|(_, _, recorded_at)| PersistedRecordedAt {
@@ -16200,9 +16398,7 @@ impl KvEngine {
         drop(state_lock);
         drop(_state_trace);
 
-        if let Some(weak_engine) = self.inner.weak_engine.get().cloned()
-            && !self.pitr_archive_worker.is_v9_paused_or_halted()
-        {
+        if let Some(weak_engine) = self.inner.weak_engine.get().cloned() {
             let lane0_segment_id = switch_plan.lanes[&0].frozen_segment_id;
             let _ = self.pitr_archive_worker.enqueue_v9_frozen_generation(
                 weak_engine,
@@ -16212,6 +16408,7 @@ impl KvEngine {
                 },
             );
         }
+        self.inner.notify_background_flush_worker();
 
         Ok(installed_state)
     }
@@ -32747,6 +32944,22 @@ impl LsmStorageInner {
                 let (seg_id, frozen) = active_freezing[&lane_id];
                 let logical_wal_bytes = frozen.sealed_end.saturating_sub(fixed_v9_bytes);
                 retained_resources.reserve_obligation_logical(seg_id, logical_wal_bytes)?;
+                let lane_dir = crate::wal::v8::multi_lane::lane_dir_for_lane(
+                    path,
+                    &options.wal_v8_lane_dirs,
+                    lane_id,
+                );
+                let empty_wal_alloc = crate::pitr::segment::filesystem_allocation_reservation(
+                    lane_dir,
+                    fixed_v9_bytes,
+                )?;
+                retained_resources.reserve_segment_maintenance(
+                    seg_id,
+                    WalV7ResourceCharge {
+                        source_spool_bytes: empty_wal_alloc,
+                        ..WalV7ResourceCharge::default()
+                    },
+                )?;
                 let wal_path = &freezing_lanes[usize::from(lane_id)].0;
                 let wal_alloc = Self::filesystem_allocated_bytes(&std::fs::metadata(wal_path)?)?;
                 let owner = Arc::new(
@@ -78894,6 +79107,455 @@ mod tests {
         assert_eq!(
             committed_v9, 4,
             "create_recovery_point must archive both prior and newly rotated generations (2x2 lanes)"
+        );
+        let snap =
+            engine
+                .pitr_archive_worker
+                .v9_telemetry()
+                .snapshot(std::time::Instant::now(), 0, 0);
+        assert_eq!(
+            snap.archived_segments_total, 4,
+            "synchronous recovery point must record archived segment telemetry"
+        );
+        assert!(
+            snap.archived_generations_total >= 2,
+            "synchronous recovery point must increment archived_generations_total, got {}",
+            snap.archived_generations_total
+        );
+        engine.close()?;
+
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "chaos-testing"))]
+    #[test]
+    fn failpoint_v9_multi_lane_sync_recovery_point_catalog_fsync_and_manifest_append_failure_forbids_reclaim()
+    -> anyhow::Result<()> {
+        struct FailpointGuard(&'static str);
+        impl Drop for FailpointGuard {
+            fn drop(&mut self) {
+                fail::remove(self.0);
+            }
+        }
+
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let Some(engine) = open_v9_multi_lane_test_engine(
+            &db,
+            &repo,
+            2,
+            2,
+            vec![],
+            512 * 1024,
+            8 * 1024 * 1024,
+            8 * 1024 * 1024,
+        )?
+        else {
+            return Ok(());
+        };
+        engine.set_v9_archive_paused_for_test(true);
+        for i in 0..8_u32 {
+            engine.put(
+                format!("v9-sync-dual-fail-{i:04}").as_bytes(),
+                format!("val-{i:04}").as_bytes(),
+            )?;
+        }
+        assert!(engine.rotate_v8_multi_lane_active_segment(None, false)?);
+        let frozen_wals: Vec<std::path::PathBuf> = engine
+            .pitr_manifest_state
+            .lock()
+            .obligations
+            .iter()
+            .map(|(&seg_id, ob)| {
+                crate::wal::v8::multi_lane::lane_wal_path(&db, &[], ob.lane_id, seg_id)
+            })
+            .collect();
+        while !engine.inner.state.load().imm_memtables.is_empty() {
+            engine.inner.force_flush_next_imm_memtable()?;
+        }
+
+        const FP_NAME: &str = "pitr.manifest.archive_publication_unknown_append_failure";
+        crate::chaos::failpoint::cfg(FP_NAME, "return(injected)")
+            .map_err(|e| anyhow::anyhow!("failpoint cfg: {e}"))?;
+        let fp_guard = FailpointGuard(FP_NAME);
+        crate::pitr::archiver::set_catalog_publication_test_mode(&repo, 1);
+
+        let outcome = engine.create_recovery_point()?;
+        assert!(
+            matches!(
+                outcome,
+                crate::pitr::api::RecoveryPointOutcome::PublicationUnknown { .. }
+            ),
+            "expected PublicationUnknown on dual failure, got {outcome:?}"
+        );
+        assert!(
+            engine
+                .pitr_publication_unknown
+                .load(std::sync::atomic::Ordering::Acquire),
+            "pitr_publication_unknown must be set"
+        );
+        assert!(
+            engine
+                .pitr_archive_worker
+                .shared
+                .0
+                .lock()
+                .v9_halted_publication_unknown,
+            "v9 archive worker must be halted on publication uncertainty"
+        );
+        assert!(
+            !engine
+                .inner
+                .mvcc
+                .as_ref()
+                .expect("mvcc")
+                .commit_admission_is_open(),
+            "commit admission must remain closed on dual failure"
+        );
+        for wal in &frozen_wals {
+            assert!(
+                wal.exists(),
+                "frozen WAL must not be reclaimed after dual failure: {}",
+                wal.display()
+            );
+        }
+
+        drop(fp_guard);
+        crate::pitr::archiver::set_catalog_publication_test_mode(&repo, 0);
+        engine.close_storage()?;
+        drop(engine);
+
+        let reopen_opts = LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo),
+            pitr_writer_format: crate::PitrWriterFormat::V9,
+            wal_v8_lane_count: 2,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let reopened = crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+            KvEngine::open_with_wal_io_mode(&db, reopen_opts, crate::wal::WalIoMode::Parallel)
+        })?;
+        for i in 0..8_u32 {
+            assert_eq!(
+                reopened
+                    .get(format!("v9-sync-dual-fail-{i:04}").as_bytes())?
+                    .as_deref(),
+                Some(format!("val-{i:04}").as_bytes())
+            );
+        }
+        reopened.close()?;
+
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "chaos-testing"))]
+    #[test]
+    fn failpoint_v9_multi_lane_freezing_reopen_resume_flush_preserves_physical_spool_quota_and_v9_format()
+    -> anyhow::Result<()> {
+        struct FailpointGuard(&'static str);
+        impl Drop for FailpointGuard {
+            fn drop(&mut self) {
+                fail::remove(self.0);
+            }
+        }
+
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let Some(engine) = open_v9_multi_lane_test_engine(
+            &db,
+            &repo,
+            2,
+            2,
+            vec![],
+            512 * 1024,
+            8 * 1024 * 1024,
+            8 * 1024 * 1024,
+        )?
+        else {
+            return Ok(());
+        };
+        for i in 0..8_u32 {
+            engine.put(
+                format!("v9-spool-reopen-{i:04}").as_bytes(),
+                format!("val-{i:04}").as_bytes(),
+            )?;
+        }
+        const FP_NAME: &str = "pitr.v9_multi_lane_after_freeze_started";
+        crate::chaos::failpoint::cfg(FP_NAME, "return")
+            .map_err(|e| anyhow::anyhow!("failpoint cfg: {e}"))?;
+        let fp_guard = FailpointGuard(FP_NAME);
+        assert!(
+            engine
+                .rotate_v8_multi_lane_active_segment(None, false)
+                .is_err()
+        );
+        drop(fp_guard);
+        let frozen_segs: Vec<(u8, u64)> = {
+            let st = engine.pitr_manifest_state.lock();
+            st.obligations
+                .iter()
+                .map(|(&seg, ob)| (ob.lane_id, seg))
+                .collect()
+        };
+        engine.close_storage()?;
+        drop(engine);
+
+        let fenced_opts = LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: None,
+            pitr_writer_format: crate::PitrWriterFormat::V9,
+            wal_v8_lane_count: 2,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let reopened = crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+            KvEngine::open_with_wal_io_mode(&db, fenced_opts, crate::wal::WalIoMode::Parallel)
+        })?;
+        let status = reopened.pitr_status(crate::pitr::api::PitrStatusOptions {
+            cursor: None,
+            page_size: std::num::NonZeroUsize::new(16).unwrap(),
+        })?;
+        assert_eq!(
+            status.active_wal_format_version,
+            Some(crate::wal::format::WAL_FORMAT_VERSION_V9),
+            "pending V9 freezing source must report WAL_FORMAT_VERSION_V9"
+        );
+        reopened.set_v9_archive_paused_for_test(true);
+        assert!(matches!(
+            reopened.resume_pitr(&repo)?,
+            crate::pitr::api::PitrResumeOutcome::Resumed
+        ));
+        let active_segs: Vec<(u8, u64)> = reopened
+            .pitr_manifest_state
+            .lock()
+            .lane_boundaries
+            .iter()
+            .map(|(&lane, b)| (lane, b.segment_id))
+            .collect();
+        let retained = reopened
+            .inner
+            .state
+            .load()
+            .memtable
+            .wal_v8_reservation_owner()
+            .expect("active owner")
+            .image_owner()
+            .retained_resources()
+            .expect("retained resources");
+        let frozen_phys: u64 = frozen_segs
+            .iter()
+            .map(|&(lane, seg)| {
+                let p = crate::wal::v8::multi_lane::lane_wal_path(&db, &[], lane, seg);
+                LsmStorageInner::filesystem_allocated_bytes(&std::fs::metadata(p).expect("meta"))
+                    .expect("alloc")
+            })
+            .sum();
+        let active_phys: u64 = active_segs
+            .iter()
+            .map(|&(lane, seg)| {
+                let p = crate::wal::v8::multi_lane::lane_wal_path(&db, &[], lane, seg);
+                LsmStorageInner::filesystem_allocated_bytes(&std::fs::metadata(p).expect("meta"))
+                    .expect("alloc")
+            })
+            .sum();
+        while !reopened.inner.state.load().imm_memtables.is_empty() {
+            reopened.inner.force_flush_next_imm_memtable()?;
+        }
+        let spool_after_flush = retained.snapshot().source_spool_bytes;
+        assert!(
+            spool_after_flush >= frozen_phys + active_phys,
+            "physical spool quota lost after freezing resume + flush: got {spool_after_flush}, expected >= {} (frozen {frozen_phys} + active {active_phys})",
+            frozen_phys + active_phys
+        );
+        // Unpause archive so frozen WALs are archived & reclaimed; spool drops to active only.
+        reopened.set_v9_archive_paused_for_test(false);
+        assert!(reopened.wait_until_v9_archive_idle_for_test(std::time::Duration::from_secs(15)));
+        {
+            let _barrier = reopened.pitr_barrier_lock.lock();
+            let cur_state = reopened.pitr_manifest_state.lock().clone();
+            let _ = reopened.reclaim_reclaimable_pitr_sources(cur_state)?;
+        }
+        let spool_after_reclaim = retained.snapshot().source_spool_bytes;
+        assert_eq!(
+            spool_after_reclaim, active_phys,
+            "expected only active successor spool bytes after reclaim"
+        );
+        reopened.close()?;
+
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "chaos-testing"))]
+    #[test]
+    fn failpoint_v9_multi_lane_in_process_freezing_resume_does_not_leak_successor_quota()
+    -> anyhow::Result<()> {
+        struct FailpointGuard(&'static str);
+        impl Drop for FailpointGuard {
+            fn drop(&mut self) {
+                fail::remove(self.0);
+            }
+        }
+
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let Some(engine) = open_v9_multi_lane_test_engine(
+            &db,
+            &repo,
+            2,
+            2,
+            vec![],
+            512 * 1024,
+            8 * 1024 * 1024,
+            8 * 1024 * 1024,
+        )?
+        else {
+            return Ok(());
+        };
+        engine.set_v9_archive_paused_for_test(true);
+        for i in 0..8_u32 {
+            engine.put(
+                format!("v9-inproc-quota-{i:04}").as_bytes(),
+                format!("val-{i:04}").as_bytes(),
+            )?;
+        }
+        const FP_NAME: &str = "pitr.v9_multi_lane_after_freeze_started";
+        crate::chaos::failpoint::cfg(FP_NAME, "return")
+            .map_err(|e| anyhow::anyhow!("failpoint cfg: {e}"))?;
+        let fp_guard = FailpointGuard(FP_NAME);
+        assert!(
+            engine
+                .rotate_v8_multi_lane_active_segment(None, false)
+                .is_err()
+        );
+        drop(fp_guard);
+        let plan = engine
+            .pitr_manifest_state
+            .lock()
+            .v9_pending_switch_plan
+            .clone()
+            .expect("pending plan");
+        let retained = engine
+            .inner
+            .state
+            .load()
+            .memtable
+            .wal_v8_reservation_owner()
+            .expect("owner")
+            .image_owner()
+            .retained_resources()
+            .expect("retained");
+        for lane_plan in plan.lanes.values() {
+            assert!(
+                retained.has_pending_successor(lane_plan.successor_segment_id),
+                "pending successor must be reserved before resume"
+            );
+        }
+        assert!(matches!(
+            engine.resume_pitr(&repo)?,
+            crate::pitr::api::PitrResumeOutcome::Resumed
+        ));
+        for lane_plan in plan.lanes.values() {
+            assert!(
+                !retained.has_pending_successor(lane_plan.successor_segment_id),
+                "pending successor staging reservation must be released after resume"
+            );
+            assert!(
+                retained.has_segment_reservation(lane_plan.successor_segment_id),
+                "active successor persistent reservation must be promoted after resume"
+            );
+        }
+        let expected_spool: u64 = plan
+            .lanes
+            .iter()
+            .map(|(&lane_id, lp)| {
+                let frozen_p = crate::wal::v8::multi_lane::lane_wal_path(
+                    &db,
+                    &[],
+                    lane_id,
+                    lp.frozen_segment_id,
+                );
+                let active_p = crate::wal::v8::multi_lane::lane_wal_path(
+                    &db,
+                    &[],
+                    lane_id,
+                    lp.successor_segment_id,
+                );
+                LsmStorageInner::filesystem_allocated_bytes(
+                    &std::fs::metadata(frozen_p).expect("frozen meta"),
+                )
+                .expect("frozen alloc")
+                    + LsmStorageInner::filesystem_allocated_bytes(
+                        &std::fs::metadata(active_p).expect("active meta"),
+                    )
+                    .expect("active alloc")
+            })
+            .sum();
+        assert_eq!(
+            retained.snapshot().source_spool_bytes,
+            expected_spool,
+            "in-process resume must not leak successor staging quota"
+        );
+        engine.put(b"v9-after-inproc-resume", b"ok")?;
+        while !engine.inner.state.load().imm_memtables.is_empty() {
+            engine.inner.force_flush_next_imm_memtable()?;
+        }
+        engine.set_v9_archive_paused_for_test(false);
+        assert!(engine.wait_until_v9_archive_idle_for_test(std::time::Duration::from_secs(15)));
+        engine.close()?;
+
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v9_multi_lane_create_recovery_point_returns_bounded_error_when_repository_lock_is_held()
+    -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let Some(engine) = open_v9_multi_lane_test_engine(
+            &db,
+            &repo,
+            2,
+            2,
+            vec![],
+            512 * 1024,
+            8 * 1024 * 1024,
+            8 * 1024 * 1024,
+        )?
+        else {
+            return Ok(());
+        };
+        engine.put(b"v9-lock-busy-k", b"v1")?;
+        let held_repo = crate::backup::BackupRepository::open(&repo)?;
+        let started = std::time::Instant::now();
+        let err = engine.create_recovery_point();
+        let elapsed = started.elapsed();
+        assert!(
+            err.is_err(),
+            "create_recovery_point must fail when external repository LOCK is held"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "create_recovery_point must return bounded error, took {elapsed:?}"
+        );
+        assert!(
+            engine
+                .inner
+                .mvcc
+                .as_ref()
+                .expect("mvcc")
+                .commit_admission_is_open(),
+            "commit admission must reopen after transient LOCK Busy timeout"
+        );
+        drop(held_repo);
+        engine.put(b"v9-lock-busy-after", b"v2")?;
+        let outcome = engine.create_recovery_point()?;
+        assert!(
+            matches!(outcome, crate::pitr::api::RecoveryPointOutcome::Durable(_)),
+            "expected durable recovery point once LOCK is released, got {outcome:?}"
         );
         engine.close()?;
 

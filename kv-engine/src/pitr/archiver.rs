@@ -154,8 +154,39 @@ impl PitrArchiver {
         now: Instant,
         cancellation: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<ArchiveTransactionOutcome> {
+        self.publish_prepared_v9_lane_inner(prepared, now, cancellation, false)
+    }
+
+    /// Non-blocking repository-lock variant used by synchronous recovery points
+    /// so external `LOCK` holders surface as `ArchiveTransactionOutcome::Busy`
+    /// even when `cancellation` is `None`.
+    pub(crate) fn publish_prepared_v9_lane_try_lock(
+        &mut self,
+        prepared: &mut crate::pitr::v9_archive::PreparedV9StagedLane,
+        now: Instant,
+        cancellation: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<ArchiveTransactionOutcome> {
+        self.publish_prepared_v9_lane_inner(prepared, now, cancellation, true)
+    }
+
+    fn publish_prepared_v9_lane_inner(
+        &mut self,
+        prepared: &mut crate::pitr::v9_archive::PreparedV9StagedLane,
+        now: Instant,
+        cancellation: Option<&std::sync::atomic::AtomicBool>,
+        nonblocking_lock: bool,
+    ) -> Result<ArchiveTransactionOutcome> {
         check_archive_cancellation(cancellation)?;
-        let Some(_repository_lock) = self.try_lock_exclusive_cancellable(cancellation)? else {
+        let Some(_repository_lock) = (if nonblocking_lock {
+            let guard = self.stager.try_lock_exclusive()?;
+            if guard.is_none() {
+                check_archive_cancellation(cancellation)?;
+            }
+            Ok(guard)
+        } else {
+            self.try_lock_exclusive_cancellable(cancellation)
+        })?
+        else {
             return Ok(ArchiveTransactionOutcome::Busy);
         };
         let chunk_bytes = usize::try_from(self.limiter.burst_bytes().max(1))
