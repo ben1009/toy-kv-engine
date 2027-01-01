@@ -1,0 +1,83 @@
+{
+  "complete": true,
+  "export_complete": true,
+  "machine_type": "z3-highmem-16-highlssd",
+  "zone": "us-east1-b",
+  "fio_gate_passed": true,
+  "planned_runs": 38,
+  "completed_runs": 38,
+  "rotation_diag_runs": [
+    "p6_diag_v8_inc_on_D_ext",
+    "p6_diag_v8_inc_on_E_20s",
+    "p6_diag_v9_D_ext",
+    "p6_diag_v9_E_20s"
+  ],
+  "rotation_summaries": {
+    "p6_diag_v8_inc_on_E_20s": {
+      "total_events": 3,
+      "cross_window_excluded": 0,
+      "in_window_events": 3,
+      "adm_stopped_p50_ms": 163.65,
+      "adm_stopped_p95_ms": 168.665,
+      "adm_stopped_p99_ms": 169.111,
+      "adm_stopped_max_ms": 169.223,
+      "seal_total_p50_ms": 163.633,
+      "seal_total_p95_ms": 168.662,
+      "seal_total_p99_ms": 169.109,
+      "seal_total_max_ms": 169.221,
+      "truncate_sync_p50_ms": 0.571,
+      "create_successor_p50_ms": 2.952,
+      "persist_manifest_p50_ms": 0.853
+    },
+    "p6_diag_v9_E_20s": {
+      "total_events": 3,
+      "cross_window_excluded": 0,
+      "in_window_events": 3,
+      "adm_stopped_p50_ms": 5.908,
+      "adm_stopped_p95_ms": 6.064,
+      "adm_stopped_p99_ms": 6.078,
+      "adm_stopped_max_ms": 6.081,
+      "seal_total_p50_ms": 5.906,
+      "seal_total_p95_ms": 6.062,
+      "seal_total_p99_ms": 6.076,
+      "seal_total_max_ms": 6.079,
+      "truncate_sync_p50_ms": 0.405,
+      "create_successor_p50_ms": 2.517,
+      "persist_manifest_p50_ms": 0.441
+    },
+    "p6_diag_v8_inc_on_D_ext": {
+      "total_events": 5,
+      "cross_window_excluded": 0,
+      "in_window_events": 5,
+      "adm_stopped_p50_ms": 160.351,
+      "adm_stopped_p95_ms": 169.449,
+      "adm_stopped_p99_ms": 170.708,
+      "adm_stopped_max_ms": 171.022,
+      "seal_total_p50_ms": 160.349,
+      "seal_total_p95_ms": 169.447,
+      "seal_total_p99_ms": 170.706,
+      "seal_total_max_ms": 171.02,
+      "truncate_sync_p50_ms": 0.629,
+      "create_successor_p50_ms": 2.569,
+      "persist_manifest_p50_ms": 1.035
+    },
+    "p6_diag_v9_D_ext": {
+      "total_events": 6,
+      "cross_window_excluded": 0,
+      "in_window_events": 6,
+      "adm_stopped_p50_ms": 6.66,
+      "adm_stopped_p95_ms": 8.14,
+      "adm_stopped_p99_ms": 8.383,
+      "adm_stopped_max_ms": 8.444,
+      "seal_total_p50_ms": 6.658,
+      "seal_total_p95_ms": 8.138,
+      "seal_total_p99_ms": 8.382,
+      "seal_total_max_ms": 8.443,
+      "truncate_sync_p50_ms": 0.476,
+      "create_successor_p50_ms": 2.621,
+      "persist_manifest_p50_ms": 0.464
+    }
+  },
+  "main_sha": "0d82b5e272c21be26f5ce51dc8544481245bb88c",
+  "error": null
+}
