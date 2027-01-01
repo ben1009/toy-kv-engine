@@ -3195,6 +3195,10 @@ impl PitrBackgroundArchiveWorker {
                     .any(|g| g.lane0_segment_id == lane0_seg);
             if !already_present {
                 state.v9_frozen_queue.push_back(generation);
+                state
+                    .v9_frozen_queue
+                    .make_contiguous()
+                    .sort_by_key(|g| g.lane0_segment_id);
             }
             let depth = state.v9_frozen_queue.len()
                 + usize::from(state.v9_in_flight_lane0_segment_id.is_some());
@@ -4259,8 +4263,16 @@ fn run_v9_streaming_archive_generation(
             if requeue
                 && !state.stop
                 && let Some(pending_gen) = pending_gen
+                && !state
+                    .v9_frozen_queue
+                    .iter()
+                    .any(|g| g.lane0_segment_id == pending_gen.lane0_segment_id)
             {
                 state.v9_frozen_queue.push_front(pending_gen);
+                state
+                    .v9_frozen_queue
+                    .make_contiguous()
+                    .sort_by_key(|g| g.lane0_segment_id);
             }
             cvar.notify_all();
             if requeue && !state.stop {
@@ -15890,6 +15902,7 @@ impl KvEngine {
         // established its final boundary.
         self.inner.lifecycle.ensure_open()?;
         let mut state = self.pitr_manifest_state.lock().clone();
+        let initial_mode = state.mode;
         if !matches!(
             state.mode,
             crate::pitr::manifest::PitrMode::Enabled
@@ -15939,9 +15952,17 @@ impl KvEngine {
                     &state,
                 )
             {
-                let _ = self
-                    .pitr_archive_worker
-                    .reenqueue_v9_generations_after_resume(weak_engine, generations);
+                if initial_mode == crate::pitr::manifest::PitrMode::PublicationUncertain {
+                    let _ = self
+                        .pitr_archive_worker
+                        .reenqueue_v9_generations_after_resume(weak_engine, generations);
+                } else {
+                    for pending_gen in generations {
+                        let _ = self
+                            .pitr_archive_worker
+                            .enqueue_v9_frozen_generation(weak_engine.clone(), pending_gen);
+                    }
+                }
             }
             let identity = state
                 .timeline_id
@@ -76465,6 +76486,486 @@ mod tests {
         assert_eq!(
             committed, expected_obligations,
             "every pending V9 obligation must be archived after resume race"
+        );
+        for (k, v) in &expected {
+            assert_eq!(engine.get(k)?.as_deref(), Some(v.as_slice()));
+        }
+        engine.close()?;
+
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v9_multi_lane_resume_with_busy_repository_lock_returns_reconciliation_required_and_keeps_admission_closed()
+    -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let Some(engine) = open_v9_multi_lane_test_engine(
+            &db,
+            &repo,
+            2,
+            2,
+            vec![],
+            64 * 1024,
+            8 * 1024 * 1024,
+            8 * 1024 * 1024,
+        )?
+        else {
+            return Ok(());
+        };
+        engine.set_v9_archive_paused_for_test(true);
+        let mut expected = std::collections::BTreeMap::new();
+        for i in 0..8_u32 {
+            let k = format!("v9-busy-lock-{i:04}").into_bytes();
+            let v = format!("val-{i:04}").into_bytes();
+            engine.put(&k, &v)?;
+            expected.insert(k, v);
+        }
+        assert!(engine.rotate_v8_multi_lane_active_segment(None, false)?);
+        let frozen_wals: Vec<std::path::PathBuf> = engine
+            .pitr_manifest_state
+            .lock()
+            .obligations
+            .iter()
+            .map(|(&seg_id, ob)| {
+                crate::wal::v8::multi_lane::lane_wal_path(&db, &[], ob.lane_id, seg_id)
+            })
+            .collect();
+        while !engine.inner.state.load().imm_memtables.is_empty() {
+            engine.inner.force_flush_next_imm_memtable()?;
+        }
+
+        crate::pitr::archiver::set_catalog_publication_test_mode(&repo, 1);
+        engine.set_v9_archive_paused_for_test(false);
+        assert!(
+            engine.wait_until_v9_archive_idle_for_test(std::time::Duration::from_secs(10)),
+            "archiver must park after persisting ArchivePublicationUnknown"
+        );
+        assert_eq!(
+            engine.pitr_manifest_state.lock().mode,
+            crate::pitr::manifest::PitrMode::PublicationUncertain
+        );
+        for wal in &frozen_wals {
+            assert!(
+                wal.exists(),
+                "frozen WAL must remain while PublicationUncertain: {}",
+                wal.display()
+            );
+        }
+        engine.close_storage()?;
+        drop(engine);
+
+        let fenced_opts = LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: None,
+            pitr_writer_format: crate::PitrWriterFormat::V9,
+            wal_v8_lane_count: 2,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let reopened = crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+            KvEngine::open_with_wal_io_mode(&db, fenced_opts, crate::wal::WalIoMode::Parallel)
+        })?;
+        assert!(
+            reopened.pitr_repository_path.lock().is_none(),
+            "fenced reopen must not attach pitr_repository_path"
+        );
+        assert_eq!(
+            reopened.pitr_manifest_state.lock().mode,
+            crate::pitr::manifest::PitrMode::PublicationUncertain
+        );
+        assert!(
+            !reopened
+                .inner
+                .mvcc
+                .as_ref()
+                .expect("mvcc")
+                .commit_admission_is_open(),
+            "fenced reopen must keep commit admission closed"
+        );
+
+        // Hold pitr_barrier_lock so resume_pitr pauses strictly after
+        // BackupRepository::open() drops LOCK (and sets pitr_repository_path)
+        // and before reconcile_durable_archive_obligations() runs try_lock_exclusive().
+        let barrier_guard = reopened.pitr_barrier_lock.lock();
+        let (res_tx, res_rx) = std::sync::mpsc::channel();
+        let reopened_for_resume = Arc::clone(&reopened);
+        let repo_for_resume = repo.clone();
+        let resume_thread = std::thread::spawn(move || {
+            let res = reopened_for_resume.resume_pitr(&repo_for_resume);
+            let _ = res_tx.send(res);
+        });
+        let attach_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while reopened.pitr_repository_path.lock().is_none() {
+            assert!(
+                std::time::Instant::now() < attach_deadline,
+                "resume_pitr did not reach pitr_repository_path assignment in time"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let external_stager = crate::pitr::archive::ArchiveObjectStager::new(&repo)?;
+        let external_lock = external_stager.lock_exclusive()?;
+        drop(barrier_guard);
+
+        let busy_outcome = res_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("resume_pitr blocked while repository LOCK was busy during reconciliation")?;
+        resume_thread.join().expect("resume thread panicked");
+        assert!(
+            matches!(
+                busy_outcome,
+                crate::pitr::api::PitrResumeOutcome::ReconciliationRequired(_)
+            ),
+            "expected ReconciliationRequired when repository LOCK is busy, got {busy_outcome:?}"
+        );
+        assert_eq!(
+            reopened.pitr_manifest_state.lock().mode,
+            crate::pitr::manifest::PitrMode::PublicationUncertain
+        );
+        assert!(
+            !reopened
+                .inner
+                .mvcc
+                .as_ref()
+                .expect("mvcc")
+                .commit_admission_is_open(),
+            "busy repository LOCK must keep commit admission closed"
+        );
+        for wal in &frozen_wals {
+            assert!(
+                wal.exists(),
+                "frozen WAL must remain intact when repository LOCK is busy: {}",
+                wal.display()
+            );
+        }
+        drop(external_lock);
+
+        let resumed_outcome = reopened.resume_pitr(&repo)?;
+        assert!(
+            matches!(
+                resumed_outcome,
+                crate::pitr::api::PitrResumeOutcome::Resumed
+            ),
+            "expected resume_pitr to succeed once repository LOCK is released, got {resumed_outcome:?}"
+        );
+        assert_eq!(
+            reopened.pitr_manifest_state.lock().mode,
+            crate::pitr::manifest::PitrMode::Enabled
+        );
+        assert!(
+            reopened
+                .inner
+                .mvcc
+                .as_ref()
+                .expect("mvcc")
+                .commit_admission_is_open(),
+            "commit admission must open after resume_pitr succeeds"
+        );
+        assert!(
+            reopened.wait_until_v9_archive_idle_for_test(std::time::Duration::from_secs(15)),
+            "reopened engine must drain remaining V9 lanes after resume"
+        );
+        {
+            let _barrier = reopened.pitr_barrier_lock.lock();
+            let cur_state = reopened.pitr_manifest_state.lock().clone();
+            let _ = reopened.reclaim_reclaimable_pitr_sources(cur_state)?;
+        }
+        for wal in &frozen_wals {
+            assert!(
+                !wal.exists(),
+                "flushed WAL should be reclaimed after archive completes: {}",
+                wal.display()
+            );
+        }
+        for (k, v) in &expected {
+            assert_eq!(reopened.get(k)?.as_deref(), Some(v.as_slice()));
+        }
+        reopened.close()?;
+
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v9_multi_lane_maintenance_enqueue_deduplicates_in_flight_and_keeps_ascending_order()
+    -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let Some(engine) = open_v9_multi_lane_test_engine(
+            &db,
+            &repo,
+            2,
+            2,
+            vec![],
+            512 * 1024,
+            8 * 1024 * 1024,
+            8 * 1024 * 1024,
+        )?
+        else {
+            return Ok(());
+        };
+        assert!(
+            engine.wait_until_v9_archive_idle_for_test(std::time::Duration::from_secs(15)),
+            "initial PITR setup must drain"
+        );
+        engine.set_v9_archive_paused_for_test(true);
+        let mut expected = std::collections::BTreeMap::new();
+        for i in 0..8_u32 {
+            let k = format!("v9-maint-enqueue-{i:04}").into_bytes();
+            let v = format!("val-{i:04}").into_bytes();
+            engine.put(&k, &v)?;
+            expected.insert(k, v);
+        }
+        assert!(engine.rotate_v8_multi_lane_active_segment(None, false)?);
+        while !engine.inner.state.load().imm_memtables.is_empty() {
+            engine.inner.force_flush_next_imm_memtable()?;
+        }
+        let pending_gens = LsmStorageInner::collect_pending_v9_generations(
+            &db,
+            &[],
+            &engine.pitr_manifest_state.lock(),
+        )?;
+        assert_eq!(
+            pending_gens.len(),
+            1,
+            "expected exactly one pending generation, got gen_ids={:?}",
+            pending_gens
+                .iter()
+                .map(|g| g.lane0_segment_id)
+                .collect::<Vec<_>>()
+        );
+        let target_lane0_seg = pending_gens[0].lane0_segment_id;
+        let weak_engine = engine
+            .inner
+            .weak_engine
+            .get()
+            .cloned()
+            .expect("weak engine");
+
+        // Part A: helper matrix check while worker is paused.
+        let dummy_gen = |lane0_segment_id| crate::lsm_storage::PendingV9ArchiveGeneration {
+            lane0_segment_id,
+            lanes: Vec::new(),
+        };
+        let epoch0 = {
+            let mut state = engine.pitr_archive_worker.shared.0.lock();
+            state.v9_frozen_queue.clear();
+            state.v9_in_flight_lane0_segment_id = Some(target_lane0_seg);
+            state.v9_reenqueue_epoch
+        };
+
+        engine
+            .pitr_archive_worker
+            .enqueue_v9_frozen_generation(weak_engine.clone(), dummy_gen(target_lane0_seg))?;
+        {
+            let state = engine.pitr_archive_worker.shared.0.lock();
+            assert!(
+                state.v9_frozen_queue.is_empty(),
+                "maintenance enqueue must deduplicate against in-flight generation"
+            );
+            assert_eq!(state.v9_reenqueue_epoch, epoch0);
+        }
+
+        engine
+            .pitr_archive_worker
+            .enqueue_v9_frozen_generation(weak_engine.clone(), dummy_gen(target_lane0_seg + 4))?;
+        engine
+            .pitr_archive_worker
+            .enqueue_v9_frozen_generation(weak_engine.clone(), dummy_gen(target_lane0_seg + 2))?;
+        engine
+            .pitr_archive_worker
+            .enqueue_v9_frozen_generation(weak_engine.clone(), dummy_gen(target_lane0_seg + 2))?;
+        {
+            let state = engine.pitr_archive_worker.shared.0.lock();
+            let ids: Vec<u64> = state
+                .v9_frozen_queue
+                .iter()
+                .map(|g| g.lane0_segment_id)
+                .collect();
+            assert_eq!(ids, vec![target_lane0_seg + 2, target_lane0_seg + 4]);
+            assert_eq!(state.v9_reenqueue_epoch, epoch0);
+        }
+
+        engine
+            .pitr_archive_worker
+            .reenqueue_v9_generations_after_resume(
+                weak_engine,
+                vec![dummy_gen(target_lane0_seg + 4), dummy_gen(target_lane0_seg)],
+            )?;
+        {
+            let state = engine.pitr_archive_worker.shared.0.lock();
+            let ids: Vec<u64> = state
+                .v9_frozen_queue
+                .iter()
+                .map(|g| g.lane0_segment_id)
+                .collect();
+            assert_eq!(
+                ids,
+                vec![target_lane0_seg, target_lane0_seg + 2, target_lane0_seg + 4]
+            );
+            assert_eq!(state.v9_reenqueue_epoch, epoch0.wrapping_add(1));
+        }
+
+        // Part B: run_pitr_maintenance_inner in Enabled mode must use maintenance
+        // enqueue (in-flight dedup, no epoch bump).
+        let epoch_before = {
+            let mut state = engine.pitr_archive_worker.shared.0.lock();
+            state.v9_frozen_queue.clear();
+            state.v9_in_flight_lane0_segment_id = Some(target_lane0_seg);
+            state.v9_paused = false;
+            let epoch = state.v9_reenqueue_epoch;
+            engine.pitr_archive_worker.shared.1.notify_all();
+            epoch
+        };
+        let active_seg = engine
+            .pitr_manifest_state
+            .lock()
+            .active_segment_id
+            .expect("active seg");
+        engine.run_pitr_maintenance_inner(active_seg, false)?;
+        {
+            let state = engine.pitr_archive_worker.shared.0.lock();
+            assert_eq!(
+                state.v9_reenqueue_epoch, epoch_before,
+                "Enabled maintenance pass must not advance v9_reenqueue_epoch"
+            );
+            assert_eq!(
+                state.v9_in_flight_lane0_segment_id,
+                Some(target_lane0_seg),
+                "in-flight generation slot must remain unchanged"
+            );
+            assert!(
+                state.v9_frozen_queue.is_empty(),
+                "Enabled maintenance pass must not duplicate in-flight generation"
+            );
+        }
+        {
+            let mut state = engine.pitr_archive_worker.shared.0.lock();
+            state.v9_in_flight_lane0_segment_id = None;
+            engine.pitr_archive_worker.shared.1.notify_all();
+        }
+        engine.run_pitr_maintenance_inner(active_seg, false)?;
+        assert_eq!(
+            engine
+                .pitr_archive_worker
+                .shared
+                .0
+                .lock()
+                .v9_reenqueue_epoch,
+            epoch_before,
+            "Enabled maintenance pass must not advance v9_reenqueue_epoch when enqueuing"
+        );
+        assert!(
+            engine.wait_until_v9_archive_idle_for_test(std::time::Duration::from_secs(15)),
+            "generation {target_lane0_seg} must archive after maintenance enqueue"
+        );
+
+        // Part C: run_pitr_maintenance_inner resolving PublicationUncertain -> Enabled
+        // must keep resume race protection (advance v9_reenqueue_epoch).
+        engine.set_v9_archive_paused_for_test(true);
+        for i in 0..4_u32 {
+            let k = format!("v9-maint-pub-{i:04}").into_bytes();
+            let v = format!("val-{i:04}").into_bytes();
+            engine.put(&k, &v)?;
+            expected.insert(k, v);
+        }
+        assert!(engine.rotate_v8_multi_lane_active_segment(None, false)?);
+        let expected_obligations = {
+            let replay = crate::pitr::catalog::replay_catalog(&std::fs::read(
+                repo.join("PITR_CATALOG_LOG"),
+            )?)?;
+            let committed_before = replay
+                .records
+                .iter()
+                .filter(|r| {
+                    matches!(
+                        r,
+                        crate::pitr::catalog::PitrCatalogRecord::CommitSegmentV9 { .. }
+                    )
+                })
+                .count();
+            committed_before + engine.pitr_manifest_state.lock().obligations.len()
+        };
+        while !engine.inner.state.load().imm_memtables.is_empty() {
+            engine.inner.force_flush_next_imm_memtable()?;
+        }
+
+        engine
+            .pitr_archive_worker
+            .set_v9_pause_after_pub_unknown_persist_for_test(true);
+        crate::pitr::archiver::set_catalog_publication_test_mode(&repo, 1);
+        engine.set_v9_archive_paused_for_test(false);
+        assert!(
+            engine
+                .pitr_archive_worker
+                .wait_until_v9_paused_after_pub_unknown_persist_for_test(
+                    std::time::Duration::from_secs(10)
+                ),
+            "worker did not pause after persisting ArchivePublicationUnknown"
+        );
+        assert_eq!(
+            engine.pitr_manifest_state.lock().mode,
+            crate::pitr::manifest::PitrMode::PublicationUncertain
+        );
+        assert!(
+            engine
+                .pitr_archive_worker
+                .shared
+                .0
+                .lock()
+                .v9_in_flight_lane0_segment_id
+                .is_some()
+        );
+        let epoch_pub = engine
+            .pitr_archive_worker
+            .shared
+            .0
+            .lock()
+            .v9_reenqueue_epoch;
+        let active_seg2 = engine
+            .pitr_manifest_state
+            .lock()
+            .active_segment_id
+            .expect("active seg");
+        engine.run_pitr_maintenance_inner(active_seg2, false)?;
+        assert_eq!(
+            engine.pitr_manifest_state.lock().mode,
+            crate::pitr::manifest::PitrMode::Enabled
+        );
+        assert_eq!(
+            engine
+                .pitr_archive_worker
+                .shared
+                .0
+                .lock()
+                .v9_reenqueue_epoch,
+            epoch_pub.wrapping_add(1),
+            "PublicationUncertain -> Enabled maintenance transition must preserve resume race protection"
+        );
+        engine
+            .pitr_archive_worker
+            .set_v9_pause_after_pub_unknown_persist_for_test(false);
+        assert!(
+            engine.wait_until_v9_archive_idle_for_test(std::time::Duration::from_secs(15)),
+            "pending generations must drain after maintenance resolves PublicationUncertain"
+        );
+        let replay =
+            crate::pitr::catalog::replay_catalog(&std::fs::read(repo.join("PITR_CATALOG_LOG"))?)?;
+        let committed_after = replay
+            .records
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r,
+                    crate::pitr::catalog::PitrCatalogRecord::CommitSegmentV9 { .. }
+                )
+            })
+            .count();
+        assert_eq!(
+            committed_after, expected_obligations,
+            "all V9 obligations across both generations must be archived"
         );
         for (k, v) in &expected {
             assert_eq!(engine.get(k)?.as_deref(), Some(v.as_slice()));
