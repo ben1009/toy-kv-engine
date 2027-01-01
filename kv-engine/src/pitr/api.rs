@@ -483,6 +483,22 @@ pub struct LaneArchiveWatermarkStatus {
     pub archived_resolved_ts: Option<u64>,
 }
 
+/// Real-time telemetry for the V9 streaming background archiver.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PitrArchiveTelemetry {
+    pub archived_wal_bytes_total: u64,
+    pub archived_generations_total: u64,
+    pub archived_segments_total: u64,
+    pub archive_active_duration_us: u64,
+    pub archive_throughput_bytes_per_sec: u64,
+    pub unarchived_backlog_bytes: u64,
+    pub backlog_slope_bytes_per_sec: i64,
+    pub oldest_unarchived_generation_age: Option<Duration>,
+    pub pending_generations: u64,
+    pub active_workers: u32,
+    pub max_concurrency: u32,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PitrStatus {
     pub state: PitrArchiveState,
@@ -516,6 +532,7 @@ pub struct PitrStatus {
     pub repository_orphan_bytes: u64,
     pub next_cursor: Option<PitrStatusCursor>,
     pub last_archive_error: Option<PitrArchiveErrorSummary>,
+    pub archive_telemetry: Option<PitrArchiveTelemetry>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1099,6 +1116,7 @@ impl PitrStatus {
             repository_orphan_bytes: 0,
             next_cursor: None,
             last_archive_error: None,
+            archive_telemetry: None,
         }
     }
 }

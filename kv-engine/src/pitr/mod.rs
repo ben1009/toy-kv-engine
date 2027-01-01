@@ -19,6 +19,7 @@ pub(crate) mod migration;
 pub(crate) mod restore;
 pub(crate) mod seal;
 pub(crate) mod segment;
+pub(crate) mod v9_archive;
 
 use std::{
     borrow::Cow,

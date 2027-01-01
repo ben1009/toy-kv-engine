@@ -6014,6 +6014,25 @@ impl Manifest {
             }
         );
 
+        #[cfg(feature = "chaos-testing")]
+        {
+            let archive_pub_unknown_batch = records.iter().any(|record| {
+                matches!(
+                    record,
+                    ManifestRecord::Pitr(
+                        crate::pitr::manifest::PitrManifestRecord::ArchivePublicationUnknown { .. }
+                    )
+                )
+            });
+            crate::chaos::failpoint::fail_point!(
+                "pitr.manifest.archive_publication_unknown_append_failure",
+                archive_pub_unknown_batch,
+                |_| Err(anyhow::anyhow!(
+                    "injected ArchivePublicationUnknown manifest append failure"
+                ))
+            );
+        }
+
         file.write_all(append_bytes)?;
 
         #[cfg(feature = "chaos-testing")]

@@ -28,6 +28,7 @@ static STAGE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 pub(crate) enum ArchiveObjectKind {
     Wal,
     Seal,
+    Index,
 }
 
 pub(crate) fn archive_object_name(
@@ -43,6 +44,7 @@ pub(crate) fn archive_object_name(
     let suffix = match kind {
         ArchiveObjectKind::Wal => "wal",
         ArchiveObjectKind::Seal => "seal",
+        ArchiveObjectKind::Index => "v9idx",
     };
 
     format!("{timeline}-{epoch}-{:016x}-{digest}.{suffix}", segment_id.0)
@@ -75,7 +77,9 @@ impl SourceObjectDigest {
     pub(crate) fn for_wal_format(version: u16) -> anyhow::Result<Self> {
         if matches!(
             version,
-            crate::wal::format::WAL_FORMAT_VERSION_V7 | crate::wal::format::WAL_FORMAT_VERSION_V8
+            crate::wal::format::WAL_FORMAT_VERSION_V7
+                | crate::wal::format::WAL_FORMAT_VERSION_V8
+                | crate::wal::format::WAL_FORMAT_VERSION_V9
         ) {
             Ok(Self::WholeObject)
         } else {
@@ -524,6 +528,134 @@ impl ArchiveObjectStager {
         sync_fd(&self.wal_dir)?;
 
         Ok(())
+    }
+
+    pub(crate) fn clone_staging_dir(&self) -> anyhow::Result<File> {
+        Ok(self.wal_dir.try_clone()?)
+    }
+
+    pub(crate) fn create_staging_temp(
+        directory: &File,
+        stem: &str,
+    ) -> anyhow::Result<(CString, File)> {
+        create_temp(directory, stem)
+    }
+
+    pub(crate) fn link_staging_temp_from_source(
+        directory: &File,
+        stem: &str,
+        source_path: &Path,
+    ) -> anyhow::Result<Option<CString>> {
+        link_temp_from_source(directory, stem, source_path)
+    }
+
+    pub(crate) fn open_staging_temp_readonly(
+        directory: &File,
+        temp_name: &CString,
+    ) -> anyhow::Result<File> {
+        open_existing(directory, temp_name)
+    }
+
+    pub(crate) fn try_ficlone_staging_temp(
+        directory: &File,
+        stem: &str,
+        source_path: &Path,
+        expected_dev: u64,
+        expected_ino: u64,
+        expected_bytes: u64,
+    ) -> anyhow::Result<Option<(CString, File)>> {
+        let source = open_verified_source_regular_file(source_path, expected_bytes)?;
+        let source_meta = source.metadata()?;
+        anyhow::ensure!(
+            source_meta.dev() == expected_dev && source_meta.ino() == expected_ino,
+            "PITR source object identity changed before FICLONE"
+        );
+        if source_meta.dev() != directory.metadata()?.dev() {
+            return Ok(None);
+        }
+        let (temp_name, temp) = create_temp(directory, stem)?;
+        // SAFETY: both descriptors are open regular files valid for the duration of ioctl.
+        let clone_rc = unsafe {
+            libc::ioctl(
+                temp.as_raw_fd(),
+                LINUX_FICLONE_IOCTL as _,
+                source.as_raw_fd(),
+            )
+        };
+        if clone_rc != 0 {
+            let error = std::io::Error::last_os_error();
+            drop(temp);
+            // SAFETY: directory is open and temp_name is a live C string.
+            let _ = unsafe { libc::unlinkat(directory.as_raw_fd(), temp_name.as_ptr(), 0) };
+            if is_zero_copy_fallback_errno(&error) {
+                return Ok(None);
+            }
+            return Err(error.into());
+        }
+
+        Ok(Some((temp_name, temp)))
+    }
+
+    pub(crate) fn hint_async_writeback(fd: std::os::unix::io::RawFd, offset: u64, nbytes: u64) {
+        hint_archive_async_writeback(fd, offset, nbytes);
+    }
+
+    pub(crate) fn cleanup_staging_temp(directory: &File, temp_name: &CString) {
+        // SAFETY: directory is open and temp_name is a live C string.
+        let _ = unsafe { libc::unlinkat(directory.as_raw_fd(), temp_name.as_ptr(), 0) };
+    }
+
+    /// Publish an already-verified and `sync_all()`-ed V9 WAL staging file
+    /// together with its canonical `.v9idx` index object. Returns `true` when
+    /// `staged_wal_temp` was consumed by `renameat2(RENAME_NOREPLACE)`, or
+    /// `false` when a matching final WAL object already existed (caller must
+    /// unlink the staging temp file).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn publish_staged_v9_wal_and_index(
+        &self,
+        metadata: &crate::pitr::catalog::ArchiveSegmentMetadata,
+        staged_wal_temp: &CString,
+        index_bytes: &[u8],
+        chunk_bytes: usize,
+        priority: Option<&parking_lot::Mutex<crate::pitr::api::ArchiveIoPriority>>,
+        mut before_index_chunk: impl FnMut(u64) -> anyhow::Result<()>,
+    ) -> anyhow::Result<bool> {
+        anyhow::ensure!(chunk_bytes > 0, "archive chunk size is zero");
+        let wal_name = archive_object_name(
+            metadata.key.timeline_id,
+            metadata.key.archive_epoch_id,
+            metadata.key.segment_id,
+            ArchiveObjectKind::Wal,
+            metadata.wal_digest,
+        );
+        let index_name = archive_object_name(
+            metadata.key.timeline_id,
+            metadata.key.archive_epoch_id,
+            metadata.key.segment_id,
+            ArchiveObjectKind::Index,
+            metadata.index_digest,
+        );
+        let final_wal_name = CString::new(wal_name)?;
+        let temp_consumed = rename_temp_noreplace(
+            &self.wal_dir,
+            staged_wal_temp,
+            &final_wal_name,
+            metadata.wal_bytes,
+            metadata.wal_digest,
+            chunk_bytes,
+            priority,
+        )?;
+        publish_one_chunked(
+            &self.wal_dir,
+            &index_name,
+            index_bytes,
+            chunk_bytes,
+            priority,
+            &mut before_index_chunk,
+        )?;
+        sync_fd(&self.wal_dir)?;
+
+        Ok(temp_consumed)
     }
 
     pub(crate) fn read(&self, name: &str, expected_bytes: Option<u64>) -> anyhow::Result<Vec<u8>> {
@@ -1202,7 +1334,7 @@ fn is_archive_temp_name(name: &str) -> bool {
     };
     let fields = stem.split('-').collect::<Vec<_>>();
     if fields.len() != 4
-        || extension != "wal" && extension != "seal"
+        || (extension != "wal" && extension != "seal" && extension != "v9idx")
         || fields[0].len() != 32
         || fields[1].len() != 32
         || fields[2].len() != 16
@@ -1217,7 +1349,7 @@ fn is_archive_temp_name(name: &str) -> bool {
     }
     let mut suffix = suffix.split('-');
 
-    (object.ends_with(".wal") || object.ends_with(".seal"))
+    (object.ends_with(".wal") || object.ends_with(".seal") || object.ends_with(".v9idx"))
         && suffix
             .next()
             .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|byte| byte.is_ascii_digit()))
@@ -1487,6 +1619,56 @@ impl PitrArchiveCatalog {
                 .checked_add(records.len() as u64 - 1)
                 .ok_or_else(|| anyhow::anyhow!("catalog sequence exhausted"))?,
         })
+    }
+
+    pub(crate) fn commit_segment_v9(
+        &mut self,
+        metadata: crate::pitr::catalog::ArchiveSegmentMetadata,
+    ) -> anyhow::Result<ArchivePublicationOutcome> {
+        metadata.validate()?;
+        let replay = replay_catalog(&self.bytes)?;
+        anyhow::ensure!(
+            replay.retained_offset == self.bytes.len(),
+            "catalog has an unreconciled incomplete terminal frame"
+        );
+        match crate::pitr::catalog::reconcile_v9_segment_commit(&replay, &metadata)? {
+            crate::pitr::catalog::V9CommitReconciliation::AlreadyCommitted => {
+                let first_sequence = replay_first_sequence(&replay.records)?;
+                let index = replay
+                    .records
+                    .iter()
+                    .position(|record| match record {
+                        PitrCatalogRecord::CommitSegmentV9 { metadata: existing } => {
+                            existing.key == metadata.key
+                        }
+                        PitrCatalogRecord::RetentionSnapshot(snapshot) => {
+                            snapshot.v9_segments.iter().any(|m| m.key == metadata.key)
+                        }
+                        _ => false,
+                    })
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("reconciled V9 catalog entry disappeared during commit")
+                    })?;
+                Ok(ArchivePublicationOutcome::AlreadyCommitted {
+                    sequence: first_sequence
+                        .checked_add(index as u64)
+                        .ok_or_else(|| anyhow::anyhow!("catalog sequence exhausted"))?,
+                })
+            }
+            crate::pitr::catalog::V9CommitReconciliation::NotPresent => {
+                let mut records = replay.records;
+                records.push(PitrCatalogRecord::CommitSegmentV9 {
+                    metadata: Box::new(metadata),
+                });
+                self.bytes = encode_catalog(&records)?;
+                let first_sequence = replay_first_sequence(&records)?;
+                Ok(ArchivePublicationOutcome::Committed {
+                    sequence: first_sequence
+                        .checked_add(records.len() as u64 - 1)
+                        .ok_or_else(|| anyhow::anyhow!("catalog sequence exhausted"))?,
+                })
+            }
+        }
     }
 
     pub(crate) fn bytes(&self) -> &[u8] {
