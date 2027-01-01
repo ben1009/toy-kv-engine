@@ -117,7 +117,15 @@ WORKLOADS = (
 )
 
 
-def run_cmd(cmd, *, cwd=None, env=None, capture=False, check=True):
+def run_cmd(
+    cmd,
+    *,
+    cwd=None,
+    env=None,
+    capture=False,
+    check=True,
+    timeout: float | None = 300.0,
+):
     return subprocess.run(
         cmd,
         cwd=str(cwd) if cwd else None,
@@ -125,6 +133,8 @@ def run_cmd(cmd, *, cwd=None, env=None, capture=False, check=True):
         text=True,
         capture_output=capture,
         check=check,
+        timeout=timeout,
+        shell=False,
     )
 
 
@@ -210,8 +220,8 @@ def read_cpu_model() -> str:
 
 
 def verify_mount(mount: Path) -> tuple[str, str, int]:
-    src = run_cmd(["findmnt", "-no", "SOURCE", str(mount)], capture=True).stdout.strip()
-    fs, opts = run_cmd(["findmnt", "-no", "FSTYPE,OPTIONS", str(mount)], capture=True).stdout.split()
+    src = run_cmd(["findmnt", "-no", "SOURCE", str(mount)], capture=True, timeout=30.0).stdout.strip()
+    fs, opts = run_cmd(["findmnt", "-no", "FSTYPE,OPTIONS", str(mount)], capture=True, timeout=30.0).stdout.split()
     if fs != "ext4" or "noatime" not in opts.split(","):
         raise RuntimeError(f"Expected ext4 rw,noatime at {mount}, got {fs} {opts}")
     resolved = Path(src).resolve(strict=True).name
@@ -268,7 +278,15 @@ def device_metrics(delta: dict[str, int], dt_s: float) -> dict:
     }
 
 
+def flush_filesystems() -> None:
+    mounts = [str(m) for m in (SSD0_MOUNT, SSD1_MOUNT) if m.exists()]
+    if mounts:
+        run_cmd(["sync", "-f", *mounts], timeout=60.0)
+
+
 def wait_idle(devs: list[str], quiet_s: float = 0.75, timeout_s: float = 60.0) -> None:
+    # Flush delayed ext4 metadata writeback from prior-run directory removal before polling diskstats.
+    flush_filesystems()
     deadline = time.time() + timeout_s
     prev = read_all_diskstats(devs)
     quiet_start = None
@@ -471,6 +489,7 @@ def run_fio(label: str, directory: Path) -> dict:
                 "--output-format=json",
             ],
             capture=True,
+            timeout=180.0,
         )
         data = json.loads(proc.stdout)
         job = data["jobs"][0]
@@ -574,11 +593,11 @@ def build_release_binary(args) -> dict:
     BIN_DIR.mkdir(parents=True, exist_ok=True)
     if REPO_MAIN.exists():
         shutil.rmtree(REPO_MAIN)
-    run_cmd(["git", "clone", "--no-checkout", REPO_URL, str(REPO_MAIN)])
-    run_cmd(["git", "checkout", "--force", "--detach", args.main_sha], cwd=REPO_MAIN)
-    rustc_ver = run_cmd(["rustc", "--version"], cwd=REPO_MAIN, capture=True).stdout.strip()
-    run_cmd(["git", "apply", "--check", str(p_cli)], cwd=REPO_MAIN)
-    run_cmd(["git", "apply", str(p_cli)], cwd=REPO_MAIN)
+    run_cmd(["git", "clone", "--no-checkout", REPO_URL, str(REPO_MAIN)], timeout=300.0)
+    run_cmd(["git", "checkout", "--force", "--detach", args.main_sha], cwd=REPO_MAIN, timeout=120.0)
+    rustc_ver = run_cmd(["rustc", "--version"], cwd=REPO_MAIN, capture=True, timeout=30.0).stdout.strip()
+    run_cmd(["git", "apply", "--check", str(p_cli)], cwd=REPO_MAIN, timeout=60.0)
+    run_cmd(["git", "apply", str(p_cli)], cwd=REPO_MAIN, timeout=60.0)
 
     t0 = time.monotonic()
     run_cmd(
@@ -594,6 +613,7 @@ def build_release_binary(args) -> dict:
             "write-perf",
         ],
         cwd=REPO_MAIN,
+        timeout=1200.0,
     )
     secs = round(time.monotonic() - t0, 2)
     src = REPO_MAIN / "target" / "release" / "write-perf"
@@ -764,7 +784,7 @@ def execute_run(
         wait_idle(devs, quiet_s=float(row["quiet_s"]), timeout_s=60.0)
         with stdout_path.open("w") as stdout_f, stderr_path.open("w") as stderr_f:
             t_start = time.monotonic()
-            signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT})
+            prev_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT})
             try:
                 proc = subprocess.Popen(
                     cmd,
@@ -772,11 +792,13 @@ def execute_run(
                     stderr=stderr_f,
                     env=env,
                     text=True,
+                    shell=False,
                     start_new_session=True,
+                    preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_SETMASK, prev_mask),
                 )
                 _ACTIVE_PROC = proc
             finally:
-                signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM, signal.SIGINT})
+                signal.pthread_sigmask(signal.SIG_SETMASK, prev_mask)
 
             t_spawn = None
             spawn_deadline = t_start + 30.0
@@ -954,6 +976,11 @@ def execute_run(
         tps = float(res["ops_per_sec"])
         proc_cpu_us_per_op = (res["process_cpu_user_ms"] + res["process_cpu_system_ms"]) * 1000.0 / ops if ops > 0 else None
 
+        # Note: process_cpu_us_per_op uses write-perf's full measurement-window getrusage over full ops.
+        # Per-group cpu_us_per_op and device_wa are interior-window rate estimates (sample_dt_s inside
+        # measure_secs to exclude warmup/drain edges) normalized by full-window tps.
+        sample_window_ratio = round(dt_s / float(measure_s), 4) if measure_s > 0 else None
+
         def pct_to_us(pct: float) -> float | None:
             return (pct / 100.0) * 1e6 / tps if tps > 0 else None
 
@@ -996,6 +1023,7 @@ def execute_run(
             "rc": rc,
             "elapsed_s": round(elapsed, 2),
             "sample_dt_s": round(dt_s, 4),
+            "sample_window_ratio": sample_window_ratio,
             "sample_polls": sample_polls,
             "sample_start_utc": sample_start_utc,
             "sample_end_utc": sample_end_utc,
@@ -1063,6 +1091,7 @@ def execute_run(
             "ru_maxrss_mib": ru_maxrss_mib,
             "peak_rss_mib": round(peak_rss_mib, 2),
             "sample_dt_s": round(dt_s, 4),
+            "sample_window_ratio": sample_window_ratio,
             "sample_polls": sample_polls,
             "ssd0_read_mib_s": m0["read_mib_s"],
             "ssd0_write_mib_s": m0["write_mib_s"],
@@ -1108,6 +1137,10 @@ def execute_run(
             _ACTIVE_PROC = None
         shutil.rmtree(run_dir0, ignore_errors=True)
         shutil.rmtree(run_dir1, ignore_errors=True)
+        try:
+            flush_filesystems()
+        except Exception as exc:
+            print(f"WARN: post-run sync failed: {exc!r}", flush=True)
 
 
 def compute_scaling_summary(rows: list[dict]) -> dict:
@@ -1215,7 +1248,7 @@ def main() -> int:
     if ssd0_dev == ssd1_dev or ssd0_st_dev == ssd1_st_dev:
         raise RuntimeError(f"Expected distinct NVMe devices, got {ssd0_dev} / {ssd1_dev}")
 
-    rustc_ver = run_cmd(["rustc", "--version"], capture=True).stdout.strip()
+    rustc_ver = run_cmd(["rustc", "--version"], capture=True, timeout=30.0).stdout.strip()
 
     if RESULTS_DIR.exists():
         raise RuntimeError(f"Refusing to overwrite existing RESULTS_DIR: {RESULTS_DIR}")
@@ -1282,7 +1315,13 @@ def main() -> int:
             )
             rows_out.append(out_row)
             telemetry_out.extend(t_rows)
-            completed += 1
+            if out_row.get("status") == "ok":
+                completed += 1
+            else:
+                print(
+                    f"RUN_NON_OK: {row['run_id']} status={out_row.get('status')}",
+                    flush=True,
+                )
             write_csv(RESULTS_DIR / "runs.partial.csv", rows_out)
             write_csv(RESULTS_DIR / "thread_telemetry.partial.csv", telemetry_out)
 
@@ -1290,50 +1329,72 @@ def main() -> int:
         write_csv(RESULTS_DIR / "runs.csv", rows_out)
         write_csv(RESULTS_DIR / "thread_telemetry.csv", telemetry_out)
         export_complete = True
-        print("=== ALL RUNS COMPLETE ===", flush=True)
+        non_ok_ids = [r["run_id"] for r in rows_out if r.get("status") != "ok"]
+        if non_ok_ids:
+            err_msg = f"non-ok runs recorded: {non_ok_ids}"
+            print(f"RUN_INCOMPLETE: {err_msg}", flush=True)
+        else:
+            print("=== ALL RUNS COMPLETE ===", flush=True)
     except BaseException as exc:
         err_msg = repr(exc)
         print(f"RUN_ERROR: {err_msg}", flush=True)
         raise
     finally:
-        ok = fio_gate_passed and completed == len(plan) and export_complete and err_msg is None
-        (RESULTS_DIR / "summary.json").write_text(
-            json.dumps(
-                {
-                    "complete": ok,
-                    "export_complete": export_complete,
-                    "machine_type": machine_type,
-                    "zone": zone,
-                    "fio_gate_passed": fio_gate_passed,
-                    "planned_runs": len(plan),
-                    "completed_runs": completed,
-                    "scaling_summary": scaling_summary,
-                    "main_sha": args.main_sha,
-                    "patch_sha256": args.patch_sha256,
-                    "error": err_msg,
-                },
-                indent=2,
+        def write_status_files(is_ok: bool, error_text: str | None) -> None:
+            (RESULTS_DIR / "summary.json").write_text(
+                json.dumps(
+                    {
+                        "complete": is_ok,
+                        "export_complete": export_complete,
+                        "machine_type": machine_type,
+                        "zone": zone,
+                        "fio_gate_passed": fio_gate_passed,
+                        "planned_runs": len(plan),
+                        "completed_runs": completed,
+                        "non_ok_runs": [r["run_id"] for r in rows_out if r.get("status") != "ok"],
+                        "scaling_summary": scaling_summary,
+                        "main_sha": args.main_sha,
+                        "patch_sha256": args.patch_sha256,
+                        "error": error_text,
+                    },
+                    indent=2,
+                )
+                + "\n"
             )
-            + "\n"
-        )
-        (RESULTS_DIR / "remote-exit.json").write_text(
-            json.dumps(
-                {
-                    "failed": not ok,
-                    "runs_started": started,
-                    "runs_completed": completed,
-                    "export_complete": export_complete,
-                    "fio_gate_passed": fio_gate_passed,
-                    "error": err_msg,
-                },
-                indent=2,
+            (RESULTS_DIR / "remote-exit.json").write_text(
+                json.dumps(
+                    {
+                        "failed": not is_ok,
+                        "runs_started": started,
+                        "runs_completed": completed,
+                        "export_complete": export_complete,
+                        "fio_gate_passed": fio_gate_passed,
+                        "error": error_text,
+                    },
+                    indent=2,
+                )
+                + "\n"
             )
-            + "\n"
+
+        ok_runs = sum(1 for r in rows_out if r.get("status") == "ok")
+        ok = (
+            fio_gate_passed
+            and completed == len(plan)
+            and ok_runs == len(plan)
+            and export_complete
+            and err_msg is None
         )
+        write_status_files(ok, err_msg)
         if ok:
-            digest = create_archive()
+            try:
+                digest = create_archive()
+            except BaseException as arch_exc:
+                err_msg = f"archive creation failed: {arch_exc!r}"
+                print(f"RUN_ERROR: {err_msg}", flush=True)
+                write_status_files(False, err_msg)
+                raise
             print(f"ARCHIVE_READY: {ARCHIVE_PATH} sha256={digest}", flush=True)
-    return 0
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":
