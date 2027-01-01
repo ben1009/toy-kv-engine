@@ -77148,6 +77148,7 @@ mod tests {
         else {
             return Ok(());
         };
+        suspend_pitr_maintenance_for_test(&engine);
         engine.set_v9_archive_paused_for_test(true);
         let mut expected = std::collections::BTreeMap::new();
         for i in 0..8_u32 {
@@ -77388,6 +77389,7 @@ mod tests {
         let reopened = crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
             KvEngine::open_with_wal_io_mode(&db, reopen_opts, crate::wal::WalIoMode::Parallel)
         })?;
+        suspend_pitr_maintenance_for_test(&reopened);
         assert!(
             reopened.wait_until_v9_archive_idle_for_test(std::time::Duration::from_secs(10)),
             "reopened engine should transition to PublicationUncertain and stop retrying"
@@ -77870,6 +77872,7 @@ mod tests {
         else {
             return Ok(());
         };
+        suspend_pitr_maintenance_for_test(&engine);
         engine.set_v9_archive_paused_for_test(true);
         let mut expected = std::collections::BTreeMap::new();
         for i in 0..8_u32 {
@@ -77961,6 +77964,7 @@ mod tests {
         else {
             return Ok(());
         };
+        suspend_pitr_maintenance_for_test(&engine);
         engine.set_v9_archive_paused_for_test(true);
         let mut expected = std::collections::BTreeMap::new();
         for i in 0..8_u32 {
@@ -78013,6 +78017,7 @@ mod tests {
         let reopened = crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
             KvEngine::open_with_wal_io_mode(&db, fenced_opts, crate::wal::WalIoMode::Parallel)
         })?;
+        suspend_pitr_maintenance_for_test(&reopened);
         assert!(
             reopened.pitr_repository_path.lock().is_none(),
             "fenced reopen must not attach pitr_repository_path"
@@ -79001,6 +79006,7 @@ mod tests {
         else {
             return Ok(());
         };
+        suspend_pitr_maintenance_for_test(&engine);
         engine.set_v9_archive_paused_for_test(true);
         for i in 0..8_u32 {
             engine.put(
@@ -79214,6 +79220,7 @@ mod tests {
         else {
             return Ok(());
         };
+        suspend_pitr_maintenance_for_test(&engine);
         engine.set_v9_archive_paused_for_test(true);
         for i in 0..8_u32 {
             engine.put(
