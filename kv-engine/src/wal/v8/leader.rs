@@ -68,12 +68,14 @@ use super::parallel::{
 };
 
 #[cfg(test)]
+use super::codec::WalV8Header;
+#[cfg(test)]
 use super::parallel::MAX_PARALLEL_INFLIGHT_TICKETS;
 use super::{
     WAL_V8_HEADER_LEN,
     codec::{
-        WAL_V8_FRAME_LEN, WalV8Frontier, WalV8Header, decode_frame_structural,
-        encode_frontier_successor, frame_record_digest,
+        WAL_V8_FRAME_LEN, WalV8Frontier, decode_frame_structural, encode_frontier_successor,
+        frame_record_digest,
     },
     digest,
     install::WalV8InstalledRecovery,
@@ -304,7 +306,7 @@ pub(crate) struct WalV8LeaderCommitGroup {
 pub(crate) struct WalV8LeaderWriter {
     write_file: File,
     sync_file: File,
-    header: WalV8Header,
+    header: crate::wal::v9::WalEmbeddedHeader,
     physical_header_digest: [u8; 32],
     initial_prefix_digest: digest::WalV8Digest,
     coordinator: WalV8ParallelCoordinator,
@@ -364,7 +366,7 @@ pub(crate) struct WalV8ParallelWriter {
     worker_sync_fdatasync_calls: Arc<AtomicU64>,
     frontier_file: File,
     sync_file: File,
-    header: WalV8Header,
+    header: crate::wal::v9::WalEmbeddedHeader,
     physical_header_digest: [u8; 32],
     initial_prefix_digest: digest::WalV8Digest,
     coordinator: WalV8ParallelCoordinator,
@@ -18442,7 +18444,7 @@ struct PreparedParallelLaneParts {
     requested_segment_driver_enabled: bool,
     frontier_file: File,
     sync_file: File,
-    header: WalV8Header,
+    header: crate::wal::v9::WalEmbeddedHeader,
     physical_header_digest: [u8; 32],
     initial_prefix_digest: digest::WalV8Digest,
     coordinator: WalV8ParallelCoordinator,
@@ -18530,7 +18532,7 @@ pub(crate) struct WalV8PendingSharedParallelWriter {
     requested_segment_driver_enabled: bool,
     frontier_file: File,
     sync_file: File,
-    header: WalV8Header,
+    header: crate::wal::v9::WalEmbeddedHeader,
     physical_header_digest: [u8; 32],
     initial_prefix_digest: digest::WalV8Digest,
     coordinator: WalV8ParallelCoordinator,
@@ -18781,7 +18783,7 @@ impl WalV8LeaderWriter {
 
         let header_bytes = read_exact_at::<WAL_V8_HEADER_LEN>(&write_file, 0)
             .context("read v8 WAL header before writer startup")?;
-        let header = WalV8Header::decode(&header_bytes)?;
+        let header = crate::wal::v9::WalEmbeddedHeader::decode(&header_bytes)?;
         ensure!(
             header.encode()? == header_bytes && header == installed.selection.header,
             "v8 WAL header differs from the installed recovery identity"
@@ -18826,7 +18828,7 @@ impl WalV8LeaderWriter {
             .unwrap_or(base_max_inflight_tickets);
         #[cfg(not(test))]
         let max_inflight_tickets = base_max_inflight_tickets;
-        let coordinator = WalV8ParallelCoordinator::new(
+        let coordinator = WalV8ParallelCoordinator::new_embedded(
             header,
             WalV8ParallelConfig {
                 next_ticket: installed.next_ticket,
@@ -19419,7 +19421,7 @@ impl WalV8LeaderWriter {
         let effective_max_inflight_tickets = resolved_max_inflight_tickets;
         self.coordinator = self
             .coordinator
-            .with_progress_mode_and_max_inflight_tickets(
+            .with_progress_mode_and_max_inflight_tickets_embedded(
                 self.header,
                 effective_config.progress_mode,
                 effective_max_inflight_tickets,
@@ -20379,7 +20381,7 @@ impl WalV8LeaderWriter {
             ensure!(
                 completion.assignment.segment_ticket == expected_ticket
                     && completion.digest_ready.segment_ticket == expected_ticket
-                    && completion.digest_ready.segment_incarnation == self.header.incarnation,
+                    && completion.digest_ready.segment_incarnation == self.header.incarnation(),
                 "v8 producer completion does not match its admitted ticket"
             );
         }
@@ -20542,7 +20544,7 @@ impl WalV8LeaderWriter {
     }
 
     pub(crate) fn segment_id(&self) -> crate::pitr::SegmentId {
-        self.header.segment_id
+        self.header.segment_id()
     }
 
     pub(crate) fn active_boundaries(
@@ -20552,18 +20554,18 @@ impl WalV8LeaderWriter {
         crate::pitr::manifest::ActiveBoundary,
     )> {
         let empty = crate::pitr::manifest::ActiveBoundary {
-            timeline_id: self.header.timeline_id.0,
-            archive_epoch_id: self.header.archive_epoch_id.0,
-            segment_id: self.header.segment_id.0,
-            incarnation: self.header.incarnation,
-            wal_format: crate::pitr::manifest::PitrWalFormat::V8,
-            wal_header_flags: self.header.flags,
+            timeline_id: self.header.timeline_id().0,
+            archive_epoch_id: self.header.archive_epoch_id().0,
+            segment_id: self.header.segment_id().0,
+            incarnation: self.header.incarnation(),
+            wal_format: self.header.wal_format(),
+            wal_header_flags: self.header.flags(),
             ticket_end: 0,
             durable_end: HEADER_LEN_U64,
             last_commit_ts: 0,
             prefix_digest: self.initial_prefix_digest,
-            lane_id: self.header.lane_id,
-            lane_count: self.header.lane_count,
+            lane_id: self.header.lane_id(),
+            lane_count: self.header.lane_count(),
         };
         let active = crate::pitr::manifest::ActiveBoundary {
             ticket_end: self.frontier.ticket_end,
@@ -20701,7 +20703,7 @@ impl WalV8ParallelWriter {
     }
 
     pub(crate) fn header_flags(&self) -> u16 {
-        self.header.flags
+        self.header.flags()
     }
 
     #[cfg(test)]
@@ -20988,7 +20990,7 @@ impl WalV8ParallelWriter {
             .worker_durability_counters
             .packed_encode_cpu_ns
             .load(Ordering::Relaxed);
-        diagnostics.worker_v8_header_flags = self.header.flags;
+        diagnostics.worker_v8_header_flags = self.header.flags();
         diagnostics.worker_critical_path_enabled =
             self.effective_config.worker_critical_path_enabled;
         diagnostics.worker_critical_path_snapshot = self
@@ -24250,7 +24252,7 @@ impl WalV8ParallelWriter {
         self.coordinator.published_cursor()
     }
 
-    pub(crate) fn header(&self) -> WalV8Header {
+    pub(crate) fn header(&self) -> crate::wal::v9::WalEmbeddedHeader {
         self.header
     }
 
@@ -24355,7 +24357,7 @@ impl WalV8ParallelWriter {
     }
 
     pub(crate) fn segment_id(&self) -> crate::pitr::SegmentId {
-        self.header.segment_id
+        self.header.segment_id()
     }
 
     pub(crate) fn active_boundaries(
@@ -24366,18 +24368,18 @@ impl WalV8ParallelWriter {
     )> {
         let frontier = self.frontier.lock();
         let empty = crate::pitr::manifest::ActiveBoundary {
-            timeline_id: self.header.timeline_id.0,
-            archive_epoch_id: self.header.archive_epoch_id.0,
-            segment_id: self.header.segment_id.0,
-            incarnation: self.header.incarnation,
-            wal_format: crate::pitr::manifest::PitrWalFormat::V8,
-            wal_header_flags: self.header.flags,
+            timeline_id: self.header.timeline_id().0,
+            archive_epoch_id: self.header.archive_epoch_id().0,
+            segment_id: self.header.segment_id().0,
+            incarnation: self.header.incarnation(),
+            wal_format: self.header.wal_format(),
+            wal_header_flags: self.header.flags(),
             ticket_end: 0,
             durable_end: HEADER_LEN_U64,
             last_commit_ts: 0,
             prefix_digest: self.initial_prefix_digest,
-            lane_id: self.header.lane_id,
-            lane_count: self.header.lane_count,
+            lane_id: self.header.lane_id(),
+            lane_count: self.header.lane_count(),
         };
         let active = crate::pitr::manifest::ActiveBoundary {
             ticket_end: frontier.frontier.ticket_end,
@@ -24390,6 +24392,62 @@ impl WalV8ParallelWriter {
         active.validate()?;
 
         Ok((empty, active))
+    }
+
+    /// Capture the immutable terminal boundary of a drained V9 segment
+    /// strictly from in-memory durable `FRONTIER` state without scanning the
+    /// WAL file.
+    pub(crate) fn terminal_v9_freeze_snapshot(
+        &self,
+    ) -> Result<(
+        crate::pitr::manifest::ActiveBoundary,
+        crate::pitr::manifest::ActiveBoundary,
+        [u8; 32],
+        Option<crate::pitr::RecordedAt>,
+    )> {
+        ensure!(
+            self.header.wal_format() == crate::pitr::manifest::PitrWalFormat::V9,
+            "terminal_v9_freeze_snapshot requires a V9 WAL header"
+        );
+        let frontier = self.frontier.lock();
+        ensure!(
+            frontier.offset == frontier.frontier.durable_end,
+            "v9 terminal FRONTIER offset ({}) does not match durable_end ({})",
+            frontier.offset,
+            frontier.frontier.durable_end
+        );
+        let empty = crate::pitr::manifest::ActiveBoundary {
+            timeline_id: self.header.timeline_id().0,
+            archive_epoch_id: self.header.archive_epoch_id().0,
+            segment_id: self.header.segment_id().0,
+            incarnation: self.header.incarnation(),
+            wal_format: crate::pitr::manifest::PitrWalFormat::V9,
+            wal_header_flags: self.header.flags(),
+            ticket_end: 0,
+            durable_end: HEADER_LEN_U64,
+            last_commit_ts: 0,
+            prefix_digest: self.initial_prefix_digest,
+            lane_id: self.header.lane_id(),
+            lane_count: self.header.lane_count(),
+        };
+        let active = crate::pitr::manifest::ActiveBoundary {
+            ticket_end: frontier.frontier.ticket_end,
+            durable_end: frontier.frontier.durable_end,
+            last_commit_ts: frontier.frontier.last_commit_ts,
+            prefix_digest: frontier.frontier.prefix_digest,
+            ..empty
+        };
+        let terminal_frontier_digest = frontier.digest;
+        drop(frontier);
+        empty.validate()?;
+        active.validate()?;
+        let last_recorded_at = self.coordinator.last_recorded_at();
+        ensure!(
+            (active.ticket_end == 0) == last_recorded_at.is_none(),
+            "v9 terminal freeze snapshot ticket/timestamp mismatch"
+        );
+
+        Ok((empty, active, terminal_frontier_digest, last_recorded_at))
     }
 }
 
@@ -27488,7 +27546,7 @@ mod tests {
         })?;
         let retained = WalV7RetainedResources::new(ledger);
         retained.reserve_segment(
-            installed.selection.header.segment_id.0,
+            installed.selection.header.segment_id().0,
             WalV7ResourceCharge {
                 source_spool_bytes: HEADER_LEN_U64 + FRAME_LEN_U64,
                 ..WalV7ResourceCharge::default()

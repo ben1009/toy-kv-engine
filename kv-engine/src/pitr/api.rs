@@ -39,6 +39,8 @@ pub enum PitrWriterFormat {
     /// Default format with encode-time BLAKE3 and composable prefix links.
     #[default]
     V8,
+    /// Lightweight-seal embedded-frontier format with decoupled streaming archive (RFC 042).
+    V9,
 }
 
 impl PitrWriterFormat {
@@ -47,6 +49,7 @@ impl PitrWriterFormat {
             Self::V6 => 6,
             Self::V7 => 7,
             Self::V8 => 8,
+            Self::V9 => 9,
         }
     }
 }

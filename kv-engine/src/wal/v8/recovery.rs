@@ -142,7 +142,7 @@ struct PrefixFrontier {
 /// retains a compact ticket index and streams decoded batches into the
 /// memtable.
 pub(crate) struct WalV8RecoverySelection {
-    pub(crate) header: WalV8Header,
+    pub(crate) header: crate::wal::v9::WalEmbeddedHeader,
     pub(crate) header_bytes: [u8; HEADER_LEN],
     pub(crate) physical_header_digest: [u8; 32],
     pub(crate) initial_prefix_digest: WalV8Digest,
@@ -382,6 +382,55 @@ pub(crate) fn select_active_candidate_for_validation<R: Read + Seek>(
     Ok(selection)
 }
 
+/// Verify an Active v9 boundary while retaining only the compact per-ticket
+/// replay index. The decoded key/value batches are streamed into the memtable
+/// after the normalized image is durably installed.
+pub(crate) fn select_active_candidate_v9_for_replay<R: Read + Seek>(
+    reader: &mut R,
+    file_len: u64,
+    discovery: &WalV8FrontierDiscovery,
+    anchors: &[ActiveBoundary],
+    expected_predecessor: crate::pitr::ArchiveChainAnchor,
+    limits: WalV5Limits,
+) -> Result<(WalV8RecoverySelection, Vec<WalV8SealTicket>)> {
+    select_active_candidate_embedded_inner(
+        reader,
+        file_len,
+        discovery,
+        anchors,
+        expected_predecessor,
+        crate::pitr::manifest::PitrWalFormat::V9,
+        limits,
+        SelectionPayload::RecoveryIndex,
+        None,
+    )
+}
+
+/// Verify an already normalized Active v9 image without retaining replay
+/// batches or building a ticket index.
+pub(crate) fn select_active_candidate_v9_for_validation<R: Read + Seek>(
+    reader: &mut R,
+    file_len: u64,
+    discovery: &WalV8FrontierDiscovery,
+    anchors: &[ActiveBoundary],
+    expected_predecessor: crate::pitr::ArchiveChainAnchor,
+    limits: WalV5Limits,
+) -> Result<WalV8RecoverySelection> {
+    let (selection, _) = select_active_candidate_embedded_inner(
+        reader,
+        file_len,
+        discovery,
+        anchors,
+        expected_predecessor,
+        crate::pitr::manifest::PitrWalFormat::V9,
+        limits,
+        SelectionPayload::ValidationOnly,
+        None,
+    )?;
+
+    Ok(selection)
+}
+
 /// Verify a frozen v8 boundary and return only its compact ticket index.
 pub(crate) fn select_active_candidate_for_seal<R: Read + Seek>(
     reader: &mut R,
@@ -404,7 +453,10 @@ pub(crate) fn select_active_candidate_for_seal<R: Read + Seek>(
     )?;
 
     Ok(WalV8SealSelection {
-        header: selection.header,
+        header: selection
+            .header
+            .as_v8()
+            .ok_or_else(|| anyhow::anyhow!("v8 seal selection received a non-v8 WAL header"))?,
         candidate: selection.candidate,
         active_boundary: selection.active_boundary,
         tickets,
@@ -445,6 +497,39 @@ fn select_active_candidate_inner<R: Read + Seek>(
     payload: SelectionPayload,
     max_verified_tickets: Option<u64>,
 ) -> Result<(WalV8RecoverySelection, Vec<WalV8SealTicket>)> {
+    let expected_predecessor = match expected_predecessor {
+        crate::pitr::ChainAnchor::Genesis { archive_epoch_id } => {
+            crate::pitr::ArchiveChainAnchor::Genesis { archive_epoch_id }
+        }
+        crate::pitr::ChainAnchor::Segment(anchor) => {
+            crate::pitr::ArchiveChainAnchor::LegacySegment(anchor)
+        }
+    };
+    select_active_candidate_embedded_inner(
+        reader,
+        file_len,
+        discovery,
+        anchors,
+        expected_predecessor,
+        crate::pitr::manifest::PitrWalFormat::V8,
+        limits,
+        payload,
+        max_verified_tickets,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_active_candidate_embedded_inner<R: Read + Seek>(
+    reader: &mut R,
+    file_len: u64,
+    discovery: &WalV8FrontierDiscovery,
+    anchors: &[ActiveBoundary],
+    expected_predecessor: crate::pitr::ArchiveChainAnchor,
+    expected_format: crate::pitr::manifest::PitrWalFormat,
+    limits: WalV5Limits,
+    payload: SelectionPayload,
+    max_verified_tickets: Option<u64>,
+) -> Result<(WalV8RecoverySelection, Vec<WalV8SealTicket>)> {
     ensure!(
         !anchors.is_empty(),
         "v8 Active recovery requires a durable anchor"
@@ -462,19 +547,27 @@ fn select_active_candidate_inner<R: Read + Seek>(
     reader
         .read_exact(&mut header_bytes)
         .context("read v8 Active WAL header")?;
-    let header = WalV8Header::decode(&header_bytes)?;
+    let header = match expected_format {
+        crate::pitr::manifest::PitrWalFormat::V8 => {
+            crate::wal::v9::WalEmbeddedHeader::V8(WalV8Header::decode(&header_bytes)?)
+        }
+        crate::pitr::manifest::PitrWalFormat::V9 => crate::wal::v9::WalEmbeddedHeader::V9(
+            crate::wal::v9::WalV9Header::decode(&header_bytes)?,
+        ),
+        other => anyhow::bail!("unsupported embedded WAL format {other:?}"),
+    };
     ensure!(
         header.encode()? == header_bytes,
         "v8 Active WAL header is not canonical"
     );
     ensure!(
-        header.predecessor == expected_predecessor,
+        header.predecessor_archive_anchor() == expected_predecessor,
         "v8 WAL predecessor differs from authoritative segment identity"
     );
     for anchor in anchors {
         anchor.validate()?;
         ensure!(
-            anchor.matches_v8_header_identity(&header),
+            anchor.matches_embedded_header_identity(&header),
             "v8 Active durable anchor identifies a different segment"
         );
         ensure!(
@@ -1096,14 +1189,14 @@ fn select_active_candidate_inner<R: Read + Seek>(
         Vec::new()
     };
     let active_boundary = ActiveBoundary {
-        timeline_id: header.timeline_id.0,
-        archive_epoch_id: header.archive_epoch_id.0,
-        segment_id: header.segment_id.0,
-        incarnation: header.incarnation,
-        wal_format: crate::pitr::manifest::PitrWalFormat::V8,
-        wal_header_flags: header.flags,
-        lane_id: header.lane_id,
-        lane_count: header.lane_count,
+        timeline_id: header.timeline_id().0,
+        archive_epoch_id: header.archive_epoch_id().0,
+        segment_id: header.segment_id().0,
+        incarnation: header.incarnation(),
+        wal_format: header.wal_format(),
+        wal_header_flags: header.flags(),
+        lane_id: header.lane_id(),
+        lane_count: header.lane_count(),
         ticket_end: candidate.frontier.ticket_end,
         durable_end: candidate.frontier.durable_end,
         last_commit_ts: candidate.frontier.last_commit_ts,

@@ -220,6 +220,16 @@ impl ActiveBoundary {
             && self.lane_count == header.lane_count
     }
 
+    pub(crate) fn matches_embedded_header_identity(
+        &self,
+        header: &crate::wal::v9::WalEmbeddedHeader,
+    ) -> bool {
+        match header {
+            crate::wal::v9::WalEmbeddedHeader::V8(v8) => self.matches_v8_header_identity(v8),
+            crate::wal::v9::WalEmbeddedHeader::V9(v9) => self.matches_v9_header_identity(v9),
+        }
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         ensure!(
             matches!(

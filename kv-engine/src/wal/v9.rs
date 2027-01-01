@@ -500,6 +500,153 @@ impl PinnedV9WalFile {
     }
 }
 
+/// Shared 4 KiB header representation for embedded-frontier WAL formats (V8 and
+/// V9) that share framing, BLAKE3 prefix digests, and the Parallel WAL I/O
+/// pipeline.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WalEmbeddedHeader {
+    V8(crate::wal::v8::codec::WalV8Header),
+    V9(WalV9Header),
+}
+
+impl WalEmbeddedHeader {
+    /// Decode either a V8 or V9 embedded-frontier 4 KiB WAL header strictly
+    /// according to its version field.
+    pub(crate) fn decode(input: &[u8]) -> Result<Self> {
+        ensure!(
+            input.len() >= WAL_V9_HEADER_LEN,
+            "truncated embedded WAL header"
+        );
+        let version = u16::from_be_bytes(input[4..6].try_into()?);
+        match version {
+            crate::wal::format::WAL_FORMAT_VERSION_V8 => {
+                Ok(Self::V8(crate::wal::v8::codec::WalV8Header::decode(input)?))
+            }
+            WAL_FORMAT_VERSION_V9 => Ok(Self::V9(WalV9Header::decode(input)?)),
+            other => bail!("unsupported embedded WAL header version {other}"),
+        }
+    }
+
+    pub(crate) fn encode(self) -> Result<[u8; WAL_V9_HEADER_LEN]> {
+        match self {
+            Self::V8(header) => header.encode(),
+            Self::V9(header) => header.encode(),
+        }
+    }
+
+    pub(crate) fn physical_digest(self) -> Result<[u8; 32]> {
+        match self {
+            Self::V8(header) => header.physical_digest(),
+            Self::V9(header) => header.physical_digest(),
+        }
+    }
+
+    pub(crate) fn initial_prefix_digest(self) -> Result<WalV8Digest> {
+        match self {
+            Self::V8(header) => header.initial_prefix_digest(),
+            Self::V9(header) => header.initial_prefix_digest(),
+        }
+    }
+
+    pub(crate) const fn wal_format(self) -> crate::pitr::manifest::PitrWalFormat {
+        match self {
+            Self::V8(_) => crate::pitr::manifest::PitrWalFormat::V8,
+            Self::V9(_) => crate::pitr::manifest::PitrWalFormat::V9,
+        }
+    }
+
+    pub(crate) const fn timeline_id(self) -> TimelineId {
+        match self {
+            Self::V8(header) => header.timeline_id,
+            Self::V9(header) => header.timeline_id,
+        }
+    }
+
+    pub(crate) const fn archive_epoch_id(self) -> ArchiveEpochId {
+        match self {
+            Self::V8(header) => header.archive_epoch_id,
+            Self::V9(header) => header.archive_epoch_id,
+        }
+    }
+
+    pub(crate) const fn segment_id(self) -> SegmentId {
+        match self {
+            Self::V8(header) => header.segment_id,
+            Self::V9(header) => header.segment_id,
+        }
+    }
+
+    pub(crate) const fn incarnation(self) -> [u8; 16] {
+        match self {
+            Self::V8(header) => header.incarnation,
+            Self::V9(header) => header.incarnation,
+        }
+    }
+
+    pub(crate) const fn flags(self) -> u16 {
+        match self {
+            Self::V8(header) => header.flags,
+            Self::V9(header) => header.flags,
+        }
+    }
+
+    pub(crate) const fn lane_id(self) -> u8 {
+        match self {
+            Self::V8(header) => header.lane_id,
+            Self::V9(header) => header.lane_id,
+        }
+    }
+
+    pub(crate) const fn lane_count(self) -> u8 {
+        match self {
+            Self::V8(header) => header.lane_count,
+            Self::V9(header) => header.lane_count,
+        }
+    }
+
+    pub(crate) const fn supports_packed_data(self) -> bool {
+        match self {
+            Self::V8(header) => header.supports_packed_data(),
+            Self::V9(header) => header.supports_packed_data(),
+        }
+    }
+
+    pub(crate) const fn is_multi_lane(self) -> bool {
+        match self {
+            Self::V8(header) => header.flags & WAL_V8_HEADER_FLAG_MULTI_LANE != 0,
+            Self::V9(header) => header.is_multi_lane(),
+        }
+    }
+
+    pub(crate) const fn predecessor_archive_anchor(self) -> ArchiveChainAnchor {
+        match self {
+            Self::V8(header) => match header.predecessor {
+                crate::pitr::ChainAnchor::Genesis { archive_epoch_id } => {
+                    ArchiveChainAnchor::Genesis { archive_epoch_id }
+                }
+                crate::pitr::ChainAnchor::Segment(anchor) => {
+                    ArchiveChainAnchor::LegacySegment(anchor)
+                }
+            },
+            Self::V9(header) => header.predecessor,
+        }
+    }
+
+    pub(crate) const fn as_v8(self) -> Option<crate::wal::v8::codec::WalV8Header> {
+        match self {
+            Self::V8(header) => Some(header),
+            Self::V9(_) => None,
+        }
+    }
+
+    pub(crate) const fn as_v9(self) -> Option<WalV9Header> {
+        match self {
+            Self::V8(_) => None,
+            Self::V9(header) => Some(header),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

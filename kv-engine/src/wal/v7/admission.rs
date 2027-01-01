@@ -218,6 +218,9 @@ struct WalV7ResourceLedgerInner {
     limits: WalV7ResourceLimits,
     /// Buffer headroom ordinary admissions cannot consume.
     maintenance_buffer_memory_reserve: u64,
+    /// Source-spool headroom reserved for V9 rotation, archive workspace,
+    /// crash recovery, and in-flight drain (RFC 042 §4).
+    v9_source_spool_headroom: u64,
     #[cfg(test)]
     test_max_seal_index_bytes: AtomicU64,
     state: Mutex<LedgerState>,
@@ -1362,9 +1365,39 @@ impl WalV7ResourceLedger {
         limits: WalV7ResourceLimits,
         maintenance_buffer_memory_reserve: u64,
     ) -> Result<Self, WalV7ReservationError> {
+        Self::new_inner(limits, maintenance_buffer_memory_reserve, 0)
+    }
+
+    /// Construct a ledger with both maintenance buffer memory and explicit
+    /// four-category V9 source-spool headroom protected from ordinary
+    /// foreground writes (RFC 042 §4).
+    pub(crate) fn new_with_maintenance_and_v9_spool_headroom(
+        limits: WalV7ResourceLimits,
+        maintenance_buffer_memory_reserve: u64,
+        headroom: crate::pitr::backpressure::V9SpoolHeadroom,
+    ) -> Result<Self, WalV7ReservationError> {
+        headroom
+            .validate()
+            .map_err(|_| WalV7ReservationError::InvalidLimits)?;
+        let total_headroom = headroom
+            .total_bytes()
+            .map_err(|_| WalV7ReservationError::InvalidLimits)?;
+        if total_headroom >= limits.max_source_spool_bytes {
+            return Err(WalV7ReservationError::InvalidLimits);
+        }
+
+        Self::new_inner(limits, maintenance_buffer_memory_reserve, total_headroom)
+    }
+
+    fn new_inner(
+        limits: WalV7ResourceLimits,
+        maintenance_buffer_memory_reserve: u64,
+        v9_source_spool_headroom: u64,
+    ) -> Result<Self, WalV7ReservationError> {
         if limits.max_logical_wal_bytes == 0
             || limits.max_source_spool_bytes == 0
             || limits.max_recovery_workspace_bytes > limits.max_source_spool_bytes
+            || v9_source_spool_headroom >= limits.max_source_spool_bytes
             || maintenance_buffer_memory_reserve > limits.max_buffer_memory_bytes
         {
             return Err(WalV7ReservationError::InvalidLimits);
@@ -1374,6 +1407,7 @@ impl WalV7ResourceLedger {
             inner: Arc::new(WalV7ResourceLedgerInner {
                 limits,
                 maintenance_buffer_memory_reserve,
+                v9_source_spool_headroom,
                 #[cfg(test)]
                 test_max_seal_index_bytes: AtomicU64::new(u64::MAX),
                 state: Mutex::new(LedgerState {
@@ -1389,6 +1423,17 @@ impl WalV7ResourceLedger {
                 source_spool_waiters: AtomicU64::new(0),
             }),
         })
+    }
+
+    pub(crate) fn v9_source_spool_headroom(&self) -> u64 {
+        self.inner.v9_source_spool_headroom
+    }
+
+    pub(crate) fn effective_foreground_source_spool_limit(&self) -> u64 {
+        self.inner
+            .limits
+            .max_source_spool_bytes
+            .saturating_sub(self.inner.v9_source_spool_headroom)
     }
 
     /// Atomically charge every resource before a caller assigns WAL coordinates.
@@ -1469,11 +1514,19 @@ impl WalV7ResourceLedger {
         if next.logical_wal_bytes > self.inner.limits.max_logical_wal_bytes {
             return Err(WalV7ReservationError::LogicalWalLimit);
         }
+        let source_spool_limit = if maintenance {
+            self.inner.limits.max_source_spool_bytes
+        } else {
+            self.inner
+                .limits
+                .max_source_spool_bytes
+                .saturating_sub(self.inner.v9_source_spool_headroom)
+        };
         if next
             .source_spool_bytes
             .checked_add(next.recovery_workspace_bytes)
             .ok_or(WalV7ReservationError::ArithmeticOverflow)?
-            > self.inner.limits.max_source_spool_bytes
+            > source_spool_limit
         {
             return Err(WalV7ReservationError::SourceSpoolLimit {
                 generation: source_spool_generation,
@@ -2241,15 +2294,40 @@ impl WalV7RetainedResources {
         self.ledger.clone()
     }
 
+    pub(crate) fn v9_source_spool_headroom(&self) -> u64 {
+        self.ledger.v9_source_spool_headroom()
+    }
+
     pub(crate) fn reserve_segment(
         &self,
         segment_id: u64,
         charge: WalV7ResourceCharge,
     ) -> Result<(), WalV7ReservationError> {
+        self.reserve_segment_inner(segment_id, charge, false)
+    }
+
+    pub(crate) fn reserve_segment_maintenance(
+        &self,
+        segment_id: u64,
+        charge: WalV7ResourceCharge,
+    ) -> Result<(), WalV7ReservationError> {
+        self.reserve_segment_inner(segment_id, charge, true)
+    }
+
+    fn reserve_segment_inner(
+        &self,
+        segment_id: u64,
+        charge: WalV7ResourceCharge,
+        maintenance: bool,
+    ) -> Result<(), WalV7ReservationError> {
         if charge.is_empty() {
             return Ok(());
         }
-        let reservation = self.ledger.reserve(charge)?;
+        let reservation = if maintenance {
+            self.ledger.reserve_maintenance(charge)?
+        } else {
+            self.ledger.reserve(charge)?
+        };
         self.state
             .lock()
             .by_segment
@@ -2348,6 +2426,26 @@ impl WalV7RetainedResources {
         segment_id: u64,
         source_spool_bytes: u64,
     ) -> Result<WalV7SuccessorReservation, WalV7ReservationError> {
+        self.reserve_successor_inner(segment_id, source_spool_bytes, false)
+    }
+
+    /// Reserve a V9 successor image and its atomic staging extent using the
+    /// protected maintenance/headroom spool budget so rotation still completes
+    /// when ordinary foreground spool quota is saturated.
+    pub(crate) fn reserve_successor_maintenance(
+        &self,
+        segment_id: u64,
+        source_spool_bytes: u64,
+    ) -> Result<WalV7SuccessorReservation, WalV7ReservationError> {
+        self.reserve_successor_inner(segment_id, source_spool_bytes, true)
+    }
+
+    fn reserve_successor_inner(
+        &self,
+        segment_id: u64,
+        source_spool_bytes: u64,
+        maintenance: bool,
+    ) -> Result<WalV7SuccessorReservation, WalV7ReservationError> {
         if source_spool_bytes == 0 {
             return Err(WalV7ReservationError::EmptyReservation);
         }
@@ -2363,8 +2461,14 @@ impl WalV7RetainedResources {
             source_spool_bytes,
             ..WalV7ResourceCharge::default()
         };
-        let persistent = self.ledger.reserve(charge)?;
-        let staging = self.ledger.reserve(charge)?;
+        let (persistent, staging) = if maintenance {
+            (
+                self.ledger.reserve_maintenance(charge)?,
+                self.ledger.reserve_maintenance(charge)?,
+            )
+        } else {
+            (self.ledger.reserve(charge)?, self.ledger.reserve(charge)?)
+        };
 
         Ok(WalV7SuccessorReservation {
             persistent,
@@ -5000,5 +5104,73 @@ mod tests {
         retained.release_segment(9);
         assert!(!retained.has_segment_reservation(9));
         assert_eq!(ledger.snapshot(), WalV7ResourceCharge::default());
+    }
+
+    #[test]
+    fn v9_spool_headroom_blocks_foreground_early_and_allows_successor_maintenance() {
+        let headroom = crate::pitr::backpressure::V9SpoolHeadroom {
+            next_gen_wal_init_bytes: 16 * 1024,
+            archive_workspace_bytes: 8 * 1024,
+            crash_recovery_bytes: 8 * 1024,
+            inflight_drain_bytes: 8 * 1024,
+        };
+        let total_headroom = headroom.total_bytes().unwrap();
+        let limits = WalV7ResourceLimits {
+            max_logical_wal_bytes: 1024 * 1024,
+            max_source_spool_bytes: 100 * 1024,
+            max_recovery_workspace_bytes: 8 * 1024,
+            max_buffer_memory_bytes: 1024 * 1024,
+            max_seal_index_bytes: 1024 * 1024,
+        };
+        let ledger =
+            WalV7ResourceLedger::new_with_maintenance_and_v9_spool_headroom(limits, 0, headroom)
+                .unwrap();
+        assert_eq!(ledger.v9_source_spool_headroom(), total_headroom);
+        assert_eq!(
+            ledger.effective_foreground_source_spool_limit(),
+            limits.max_source_spool_bytes - total_headroom
+        );
+        let retained = WalV7RetainedResources::new(ledger.clone());
+        assert_eq!(retained.v9_source_spool_headroom(), total_headroom);
+
+        // Foreground fills right up to limit - headroom.
+        let fg_max = limits.max_source_spool_bytes - total_headroom;
+        let _fg = ledger
+            .reserve(WalV7ResourceCharge {
+                source_spool_bytes: fg_max,
+                ..WalV7ResourceCharge::default()
+            })
+            .unwrap();
+        assert!(matches!(
+            ledger.reserve(WalV7ResourceCharge {
+                source_spool_bytes: 1,
+                ..WalV7ResourceCharge::default()
+            }),
+            Err(WalV7ReservationError::SourceSpoolLimit { .. })
+        ));
+        assert!(matches!(
+            retained.reserve_successor(2, 8 * 1024),
+            Err(WalV7ReservationError::SourceSpoolLimit { .. })
+        ));
+
+        // Maintenance successor reservation succeeds inside reserved headroom.
+        let succ = retained.reserve_successor_maintenance(2, 8 * 1024).unwrap();
+        retained.retain_pending_successor(2, succ).unwrap();
+        retained.activate_pending_successor(2).unwrap();
+        assert!(retained.has_segment_reservation(2));
+
+        // Headroom >= max_source_spool_bytes fails closed.
+        assert_eq!(
+            WalV7ResourceLedger::new_with_maintenance_and_v9_spool_headroom(
+                WalV7ResourceLimits {
+                    max_source_spool_bytes: total_headroom,
+                    ..limits
+                },
+                0,
+                headroom,
+            )
+            .unwrap_err(),
+            WalV7ReservationError::InvalidLimits
+        );
     }
 }
