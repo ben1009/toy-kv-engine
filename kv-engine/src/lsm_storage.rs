@@ -77420,6 +77420,7 @@ mod tests {
         else {
             return Ok(());
         };
+        suspend_pitr_maintenance_for_test(&engine);
         engine.set_v9_archive_paused_for_test(true);
         let mut expected = std::collections::BTreeMap::new();
         for i in 0..8_u32 {
@@ -77474,6 +77475,7 @@ mod tests {
         let reopened = crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
             KvEngine::open_with_wal_io_mode(&db, fenced_opts, crate::wal::WalIoMode::Parallel)
         })?;
+        suspend_pitr_maintenance_for_test(&reopened);
         assert_eq!(
             reopened.pitr_manifest_state.lock().mode,
             crate::pitr::manifest::PitrMode::PublicationUncertain
