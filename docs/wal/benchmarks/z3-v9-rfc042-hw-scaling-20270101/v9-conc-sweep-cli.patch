@@ -1,0 +1,965 @@
+diff --git a/kv-engine/src/bin/write-perf.rs b/kv-engine/src/bin/write-perf.rs
+index 645c228e01001cd7adbc7a70bf83fffbcb1564de..fd7ce5a4e08abe8393879a0981507caac221075f 100644
+--- a/kv-engine/src/bin/write-perf.rs
++++ b/kv-engine/src/bin/write-perf.rs
+@@ -554,6 +554,8 @@ enum PitrFormatArg {
+     V7,
+     #[value(name = "v8")]
+     V8,
++    #[value(name = "v9")]
++    V9,
+ }
+ 
+ impl PitrFormatArg {
+@@ -562,6 +564,7 @@ impl PitrFormatArg {
+             Self::V6 => 6,
+             Self::V7 => 7,
+             Self::V8 => 8,
++            Self::V9 => 9,
+         }
+     }
+ }
+@@ -619,7 +622,7 @@ impl WalRunInfo {
+     }
+ 
+     fn runtime_counters_available(self) -> bool {
+-        cfg!(feature = "bench") && matches!(self.format_version, 4..=8)
++        cfg!(feature = "bench") && matches!(self.format_version, 4..=9)
+     }
+ }
+ 
+@@ -631,7 +634,7 @@ fn effective_wal_v8_durability_sample_every(
+     progress_ring_enabled: bool,
+ ) -> Option<u64> {
+     explicit_sample_every.or_else(|| {
+-        (wal_run_info.format_version == 8
++        (matches!(wal_run_info.format_version, 8 | 9)
+             && wal_run_info.io_mode == "parallel"
+             && !progress_ring_enabled)
+             .then_some(cpu_attribution_sample_every)
+@@ -799,6 +802,13 @@ mod cli_args {
+         /// lanes).
+         #[arg(long, requires = "pitr")]
+         pub(super) pitr_max_unarchived_bytes: Option<u64>,
++        /// Explicit PITR archive repository directory override (defaults to
++        /// `<db>.pitr-repository`).
++        #[arg(long, requires = "pitr")]
++        pub(super) pitr_repository: Option<PathBuf>,
++        /// Comma-separated per-lane directories for multi-lane V8 WAL placement.
++        #[arg(long, value_delimiter = ',', requires = "pitr")]
++        pub(super) wal_v8_lane_dirs: Vec<PathBuf>,
+         /// Run `wal_async_point` in fixed-window timed steady-state mode using `--warmup-secs` and
+         /// `--measurement-secs`, separating in-window ops from post-deadline drain.
+         #[arg(long)]
+@@ -901,6 +911,8 @@ struct HarnessConfig {
+     pitr_format: Option<PitrFormatArg>,
+     pitr_max_segment_bytes: Option<u64>,
+     pitr_max_unarchived_bytes: Option<u64>,
++    pitr_repository: Option<PathBuf>,
++    wal_v8_lane_dirs: Vec<PathBuf>,
+     timed_steady: bool,
+     clients: usize,
+     warmup_secs: u64,
+@@ -1038,6 +1050,8 @@ impl HarnessConfig {
+             pitr_format: args.pitr_format,
+             pitr_max_segment_bytes: args.pitr_max_segment_bytes,
+             pitr_max_unarchived_bytes: args.pitr_max_unarchived_bytes,
++            pitr_repository: args.pitr_repository,
++            wal_v8_lane_dirs: args.wal_v8_lane_dirs,
+             timed_steady: args.timed_steady,
+             clients: args.clients.unwrap_or(clients),
+             warmup_secs: args.warmup_secs.unwrap_or(warmup_secs),
+@@ -1111,6 +1125,7 @@ impl HarnessConfig {
+                 PitrFormatArg::V6 => kv_engine::pitr::api::PitrWriterFormat::V6,
+                 PitrFormatArg::V7 => kv_engine::pitr::api::PitrWriterFormat::V7,
+                 PitrFormatArg::V8 => kv_engine::pitr::api::PitrWriterFormat::V8,
++                PitrFormatArg::V9 => kv_engine::pitr::api::PitrWriterFormat::V9,
+             },
+             serializable: false,
+             value_separation: if enable_vlog {
+@@ -1130,6 +1145,7 @@ impl HarnessConfig {
+             block_cache_capacity: self.cache_capacity,
+             enable_cache_backfill: true,
+             prefix_bloom: PrefixBloomOptions::default(),
++            wal_v8_lane_dirs: self.wal_v8_lane_dirs.clone(),
+             ..Default::default()
+         }
+     }
+@@ -1703,6 +1719,37 @@ struct MeasurementResult {
+     rotation_flush_stall: Option<RotationFlushStallRecord>,
+     #[serde(skip_serializing_if = "Option::is_none")]
+     wal_pipeline_includes_drain: Option<bool>,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pitr_status_summary: Option<PitrStatusSummaryRecord>,
++}
++
++#[derive(Clone, Serialize)]
++struct PitrArchiveTelemetryRecord {
++    archived_wal_bytes_total: u64,
++    archived_generations_total: u64,
++    archived_segments_total: u64,
++    archive_active_duration_us: u64,
++    archive_throughput_bytes_per_sec: u64,
++    unarchived_backlog_bytes: u64,
++    backlog_slope_bytes_per_sec: i64,
++    oldest_unarchived_generation_age_ms: Option<f64>,
++    pending_generations: u64,
++    active_workers: u32,
++    max_concurrency: u32,
++}
++
++#[derive(Clone, Serialize)]
++struct PitrStatusSummaryRecord {
++    active_wal_bytes: u64,
++    sealed_unarchived_wal_bytes: u64,
++    source_spool_bytes: u64,
++    archive_lag_commits: u64,
++    archive_lag_bytes: u64,
++    archive_lag_duration_ms: Option<f64>,
++    repository_staging_bytes: u64,
++    repository_orphan_bytes: u64,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    archive_telemetry: Option<PitrArchiveTelemetryRecord>,
+ }
+ 
+ #[derive(Clone, Serialize)]
+@@ -3966,7 +4013,7 @@ struct WalV8DigestRecord {
+ 
+ #[cfg(feature = "bench")]
+ fn wal_v8_digest_record(engine: &KvEngine, wal_run_info: WalRunInfo) -> Option<WalV8DigestRecord> {
+-    if wal_run_info.format_version != 8 {
++    if !matches!(wal_run_info.format_version, 8 | 9) {
+         return None;
+     }
+ 
+@@ -4162,18 +4209,19 @@ fn wal_pipeline_record(
+                 .map(WalCompletionHandoffTimelineRecord::from)
+                 .collect(),
+         });
+-    let v8_completion_timeline = (completion_timeline_enabled && wal_run_info.format_version == 8)
+-        .then(|| WalV8CompletionTimelineRunRecord {
+-            sample_every: profile
+-                .wal_v8_completion_timeline_sample_every
+-                .unwrap_or_default(),
+-            dropped_samples: engine.wal_v8_completion_timeline_dropped_samples(),
+-            samples: engine
+-                .wal_v8_completion_timeline_observations()
+-                .into_iter()
+-                .map(WalV8CompletionTimelineRecord::from)
+-                .collect(),
+-        });
++    let v8_completion_timeline = (completion_timeline_enabled
++        && matches!(wal_run_info.format_version, 8 | 9))
++    .then(|| WalV8CompletionTimelineRunRecord {
++        sample_every: profile
++            .wal_v8_completion_timeline_sample_every
++            .unwrap_or_default(),
++        dropped_samples: engine.wal_v8_completion_timeline_dropped_samples(),
++        samples: engine
++            .wal_v8_completion_timeline_observations()
++            .into_iter()
++            .map(WalV8CompletionTimelineRecord::from)
++            .collect(),
++    });
+     let v8_durability_diagnostics = profile.wal_v8_durability_sample_every.map(|sample_every| {
+         let counts = engine.wal_v8_durability_diagnostic_counts();
+         WalV8DurabilityDiagnosticsRunRecord {
+@@ -4279,7 +4327,7 @@ fn wal_pipeline_record(
+         commit_solo_groups: profile.wal_commit_solo_groups,
+         commit_buffers: profile.wal_commit_buffers,
+         commit_bytes: profile.wal_commit_bytes,
+-        worker_group_sizes: (wal_run_info.format_version == 8
++        worker_group_sizes: (matches!(wal_run_info.format_version, 8 | 9)
+             && wal_run_info.io_mode == "parallel"
+             && profile.wal_worker_group_size_histogram_enabled)
+             .then_some(WalWorkerGroupSizesRecord {
+@@ -4289,7 +4337,7 @@ fn wal_pipeline_record(
+                 five_to_eight_tickets: profile.wal_worker_group_size_five_to_eight_tickets,
+                 nine_or_more_tickets: profile.wal_worker_group_size_nine_or_more_tickets,
+             }),
+-        v8_data_submit_order: (wal_run_info.format_version == 8
++        v8_data_submit_order: (matches!(wal_run_info.format_version, 8 | 9)
+             && wal_run_info.io_mode == "parallel")
+             .then(
+                 || match std::env::var("TOYKV_BENCH_V8_DATA_SUBMIT_ORDER").as_deref() {
+@@ -4297,7 +4345,7 @@ fn wal_pipeline_record(
+                     _ => "ticket_prefix",
+                 },
+             ),
+-        v8_point_direct_frame_enabled: (wal_run_info.format_version == 8
++        v8_point_direct_frame_enabled: (matches!(wal_run_info.format_version, 8 | 9)
+             && wal_run_info.io_mode == "parallel")
+             .then_some(
+                 cfg!(feature = "bench")
+@@ -4329,7 +4377,7 @@ fn wal_pipeline_record(
+         v8_data_group_size_5_8_count: profile.v8_data_group_size_5_8_count,
+         v8_data_group_size_9_16_count: profile.v8_data_group_size_9_16_count,
+         v8_data_group_size_17_plus_count: profile.v8_data_group_size_17_plus_count,
+-        v8_hol_diagnostics_enabled: (wal_run_info.format_version == 8
++        v8_hol_diagnostics_enabled: (matches!(wal_run_info.format_version, 8 | 9)
+             && wal_run_info.io_mode == "parallel")
+             .then_some(hol_diagnostics_enabled),
+         v8_completion_timeline,
+@@ -4678,8 +4726,8 @@ mod bench_cpu_affinity {
+                 "{MODE_ENV} must be none, wal, or wal_writers"
+             );
+             ensure!(
+-                matches!(format_version, 7 | 8),
+-                "CPU affinity experiment supports only V7/V8 PITR WAL"
++                matches!(format_version, 7..=9),
++                "CPU affinity experiment supports only V7/V8/V9 PITR WAL"
+             );
+             let report_path = std::env::var_os(REPORT_ENV)
+                 .map(PathBuf::from)
+@@ -7464,9 +7512,13 @@ fn pitr_wal_run_info(
+     pitr_max_unarchived_bytes: Option<u64>,
+     pitr_wal_lane_count: Option<u8>,
+ ) -> Result<WalRunInfo> {
+-    let format_version = status
+-        .active_wal_format_version
+-        .context("PITR status did not report an Active WAL format")?;
++    let format_version = if status.archive_telemetry.is_some() {
++        9
++    } else {
++        status
++            .active_wal_format_version
++            .context("PITR status did not report an Active WAL format")?
++    };
+     let io_mode = status
+         .active_wal_io_mode
+         .context("PITR status did not report an Active WAL I/O mode")?;
+@@ -7497,18 +7549,38 @@ fn enable_pitr_for_workload(
+     path: &Path,
+     options: LsmStorageOptions,
+     batch_size: usize,
++    cleanup: &mut CleanupPathOnDrop<'_>,
+ ) -> Result<(Arc<KvEngine>, WalRunInfo)> {
+     let requested_format = cfg.pitr_format.unwrap_or(PitrFormatArg::V8);
+     let expected_version = requested_format.version();
+     ensure!(
+-        expected_version == 8 || cfg.expected_v8_data_backend.is_none(),
+-        "--expected-v8-data-backend requires PITR v8"
++        matches!(expected_version, 8 | 9) || cfg.expected_v8_data_backend.is_none(),
++        "--expected-v8-data-backend requires PITR v8 or v9"
+     );
+     let engine = KvEngine::open_with_wal_io_mode(path, options.clone(), cfg.wal_io_mode.into())?;
+     let lane_count = resolve_pitr_wal_lane_count_from_env()?;
+     let (segment, budget) = pitr_workload_limits_for_lanes(cfg, batch_size, lane_count)?;
+-    let repository = path.with_extension("pitr-repository");
+-    let _ = std::fs::remove_dir_all(&repository);
++    let repository = cfg
++        .pitr_repository
++        .clone()
++        .unwrap_or_else(|| path.with_extension("pitr-repository"));
++    if cfg.pitr_repository.is_some() {
++        if repository.exists() {
++            ensure!(
++                repository.is_dir(),
++                "refusing to use non-directory --pitr-repository path: {}",
++                repository.display()
++            );
++            ensure!(
++                std::fs::read_dir(&repository)?.next().is_none(),
++                "refusing to use existing non-empty --pitr-repository path: {}",
++                repository.display()
++            );
++        }
++    } else {
++        let _ = std::fs::remove_dir_all(&repository);
++    }
++    cleanup.claim_pitr_repository(repository.clone());
+     ensure!(
+         matches!(
+             engine.create_backup(BackupOptions {
+@@ -7550,7 +7622,7 @@ fn enable_pitr_for_workload(
+         }
+     }
+     #[cfg(target_os = "linux")]
+-    if requested_format == PitrFormatArg::V8 {
++    if matches!(requested_format, PitrFormatArg::V8 | PitrFormatArg::V9) {
+         engine.wait_for_pitr_benchmark_maintenance()?;
+     }
+ 
+@@ -7592,10 +7664,10 @@ fn enable_pitr_for_workload(
+             "expected no active V8 DATA backend for PITR v7, but got {:?}",
+             actual.v8_data_backend
+         );
+-    } else if expected_version == 8 {
++    } else if matches!(expected_version, 8 | 9) {
+         ensure!(
+             actual.io_mode != "parallel" || actual.v8_data_backend.is_some(),
+-            "active V8 Parallel WAL did not report a DATA backend"
++            "active V8/V9 Parallel WAL did not report a DATA backend"
+         );
+         let env_backend = std::env::var("TOYKV_WAL_V8_DATA_BACKEND")
+             .ok()
+@@ -7622,10 +7694,10 @@ fn enable_pitr_for_workload(
+ fn run_wal_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+     let workload = "wal_concurrent";
+     let path = prepare_path(cfg, workload)?;
+-    let cleanup = CleanupPathOnDrop::new(cfg, &path);
++    let mut cleanup = CleanupPathOnDrop::new(cfg, &path);
+     let options = cfg.build_options(true, false);
+     let (engine, wal_run_info) = if cfg.pitr {
+-        enable_pitr_for_workload(cfg, &path, options.clone(), 1)?
++        enable_pitr_for_workload(cfg, &path, options.clone(), 1, &mut cleanup)?
+     } else {
+         (
+             KvEngine::open_with_wal_io_mode(&path, options.clone(), cfg.wal_io_mode.into())?,
+@@ -7995,10 +8067,10 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+     let workload = "wal_async_point";
+     anyhow::ensure!(cfg.tokio_threads > 0, "--tokio-threads must be > 0");
+     let path = prepare_path(cfg, workload)?;
+-    let cleanup = CleanupPathOnDrop::new(cfg, &path);
++    let mut cleanup = CleanupPathOnDrop::new(cfg, &path);
+     let options = cfg.build_options(true, false);
+     let (engine, wal_run_info) = if cfg.pitr {
+-        enable_pitr_for_workload(cfg, &path, options.clone(), 1)?
++        enable_pitr_for_workload(cfg, &path, options.clone(), 1, &mut cleanup)?
+     } else {
+         (
+             KvEngine::open_with_wal_io_mode(&path, options.clone(), cfg.wal_io_mode.into())?,
+@@ -8215,7 +8287,43 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+             let measure_start = Instant::now();
+             #[cfg(feature = "bench")]
+             engine.reset_rotation_flush_stall_profile_at(measure_start);
++            let backlog_timeline_path = cfg.pitr.then(|| {
++                std::env::var("TOYKV_BENCH_PITR_BACKLOG_TIMELINE_PATH")
++                    .ok()
++                    .filter(|v| !v.trim().is_empty())
++                    .map(PathBuf::from)
++            }).flatten();
++            let sampler_stop = backlog_timeline_path
++                .as_ref()
++                .map(|_| Arc::new(tokio::sync::Notify::new()));
+             phase.store(1, Ordering::Release);
++            let sampler_handle = sampler_stop.as_ref().map(|stop| {
++                let eng = Arc::clone(&engine);
++                let ph = Arc::clone(&phase);
++                let st = Arc::clone(stop);
++                let t0 = measure_start;
++                tokio::spawn(async move {
++                    let mut rows: Vec<(f64, kv_engine::lsm_storage::PitrV9BacklogSample)> =
++                        Vec::new();
++                    let mut ticker = tokio::time::interval(Duration::from_secs(1));
++                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
++                    loop {
++                        tokio::select! {
++                            _ = st.notified() => break,
++                            _ = ticker.tick() => {
++                                if ph.load(Ordering::Acquire) == 2 {
++                                    break;
++                                }
++                                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
++                                if let Some(sample) = eng.pitr_v9_backlog_sample() {
++                                    rows.push((elapsed_ms, sample));
++                                }
++                            }
++                        }
++                    }
++                    rows
++                })
++            });
+             if !measure.is_zero() {
+                 tokio::time::sleep(measure).await;
+             }
+@@ -8224,6 +8332,26 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+             phase.store(2, Ordering::Release);
+             let measure_end = Instant::now();
+             let window_elapsed = measure_end.duration_since(measure_start);
++            if let Some(stop) = sampler_stop {
++                stop.notify_one();
++            }
++            let mut backlog_rows = if let Some(handle) = sampler_handle {
++                handle
++                    .await
++                    .context("PITR backlog timeline sampler task panicked")?
++            } else {
++                Vec::new()
++            };
++            let window_elapsed_ms = window_elapsed.as_secs_f64() * 1000.0;
++            let skip_dup_tail = backlog_rows
++                .last()
++                .is_some_and(|(last_ms, _)| (window_elapsed_ms - *last_ms).abs() < 100.0);
++            if backlog_timeline_path.is_some()
++                && !skip_dup_tail
++                && let Some(sample) = engine.pitr_v9_backlog_sample()
++            {
++                backlog_rows.push((window_elapsed_ms, sample));
++            }
+             #[cfg(feature = "bench")]
+             engine.freeze_rotation_flush_stall_window_at(measure_end);
+             let stop_start = measure_end;
+@@ -8248,6 +8376,49 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+             .context("timed_steady post-deadline drain timed out")??;
+             let drain_elapsed = stop_start.elapsed();
+ 
++            if let Some(path) = backlog_timeline_path {
++                use std::fmt::Write as _;
++                let mut csv = String::from(
++                    "elapsed_ms,active_wal_bytes,sealed_unarchived_wal_bytes,source_spool_bytes,\
++                     archive_lag_bytes,unarchived_obligations,pending_generations,\
++                     oldest_unarchived_generation_age_ms,archived_generations_total,\
++                     archived_segments_total,archived_wal_bytes_total,\
++                     archive_throughput_bytes_per_sec,backlog_slope_bytes_per_sec,\
++                     active_workers,max_concurrency\n",
++                );
++                for (elapsed_ms, s) in &backlog_rows {
++                    let age = s
++                        .oldest_unarchived_generation_age_ms
++                        .map(|v| format!("{v:.3}"))
++                        .unwrap_or_default();
++                    let _ = writeln!(
++                        csv,
++                        "{elapsed_ms:.3},{},{},{},{},{},{},{age},{},{},{},{},{},{},{}",
++                        s.active_wal_bytes,
++                        s.sealed_unarchived_wal_bytes,
++                        s.source_spool_bytes,
++                        s.archive_lag_bytes,
++                        s.unarchived_obligations,
++                        s.pending_generations,
++                        s.archived_generations_total,
++                        s.archived_segments_total,
++                        s.archived_wal_bytes_total,
++                        s.archive_throughput_bytes_per_sec,
++                        s.backlog_slope_bytes_per_sec,
++                        s.active_workers,
++                        s.max_concurrency,
++                    );
++                }
++                if let Some(parent) = path.parent()
++                    && !parent.as_os_str().is_empty()
++                {
++                    std::fs::create_dir_all(parent)?;
++                }
++                std::fs::write(&path, csv).with_context(|| {
++                    format!("failed to write backlog timeline CSV: {}", path.display())
++                })?;
++            }
++
+             #[cfg(feature = "bench")]
+             let rfs_snap = Some(RotationFlushStallRecord::from(
+                 engine.rotation_flush_stall_snapshot(),
+@@ -8447,6 +8618,39 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+     let mutex_lock_diagnostics = None;
+ 
+     let counters = collect_counter_delta(&baseline, &window_counters);
++    let pitr_status_summary = if cfg.pitr {
++        let st = engine.pitr_status(PitrStatusOptions {
++            cursor: None,
++            page_size: MAX_STATUS_PAGE_SIZE,
++        })?;
++        Some(PitrStatusSummaryRecord {
++            active_wal_bytes: st.active_wal_bytes,
++            sealed_unarchived_wal_bytes: st.sealed_unarchived_wal_bytes,
++            source_spool_bytes: st.source_spool_bytes,
++            archive_lag_commits: st.archive_lag_commits,
++            archive_lag_bytes: st.archive_lag_bytes,
++            archive_lag_duration_ms: st.archive_lag_duration.map(|d| d.as_secs_f64() * 1000.0),
++            repository_staging_bytes: st.repository_staging_bytes,
++            repository_orphan_bytes: st.repository_orphan_bytes,
++            archive_telemetry: st.archive_telemetry.map(|t| PitrArchiveTelemetryRecord {
++                archived_wal_bytes_total: t.archived_wal_bytes_total,
++                archived_generations_total: t.archived_generations_total,
++                archived_segments_total: t.archived_segments_total,
++                archive_active_duration_us: t.archive_active_duration_us,
++                archive_throughput_bytes_per_sec: t.archive_throughput_bytes_per_sec,
++                unarchived_backlog_bytes: t.unarchived_backlog_bytes,
++                backlog_slope_bytes_per_sec: t.backlog_slope_bytes_per_sec,
++                oldest_unarchived_generation_age_ms: t
++                    .oldest_unarchived_generation_age
++                    .map(|d| d.as_secs_f64() * 1000.0),
++                pending_generations: t.pending_generations,
++                active_workers: t.active_workers,
++                max_concurrency: t.max_concurrency,
++            }),
++        })
++    } else {
++        None
++    };
+     runtime.block_on(engine.close_async())?;
+     cleanup.finalize()?;
+ 
+@@ -8498,6 +8702,7 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+             wal_rotation_retry_wait_ms,
+             rotation_flush_stall,
+             wal_pipeline_includes_drain,
++            pitr_status_summary,
+             ..MeasurementResult::default()
+         },
+         counters,
+@@ -8519,10 +8724,16 @@ struct WalWriterResult {
+ fn run_wal_batch_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+     let workload = "wal_batch_concurrent";
+     let path = prepare_path(cfg, workload)?;
+-    let cleanup = CleanupPathOnDrop::new(cfg, &path);
++    let mut cleanup = CleanupPathOnDrop::new(cfg, &path);
+     let options = cfg.build_options(true, false);
+     let (engine, wal_run_info) = if cfg.pitr {
+-        enable_pitr_for_workload(cfg, &path, options.clone(), cfg.wal_batch_size)?
++        enable_pitr_for_workload(
++            cfg,
++            &path,
++            options.clone(),
++            cfg.wal_batch_size,
++            &mut cleanup,
++        )?
+     } else {
+         (
+             KvEngine::open_with_wal_io_mode(&path, options.clone(), cfg.wal_io_mode.into())?,
+@@ -8832,10 +9043,10 @@ fn run_wal_mixed_point_batch(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement
+     let batch_size = cfg.wal_batch_size;
+ 
+     let path = prepare_path(cfg, workload)?;
+-    let cleanup = CleanupPathOnDrop::new(cfg, &path);
++    let mut cleanup = CleanupPathOnDrop::new(cfg, &path);
+     let options = cfg.build_options(true, false);
+     let (engine, wal_run_info) = if cfg.pitr {
+-        enable_pitr_for_workload(cfg, &path, options.clone(), 1)?
++        enable_pitr_for_workload(cfg, &path, options.clone(), 1, &mut cleanup)?
+     } else {
+         (
+             KvEngine::open_with_wal_io_mode(&path, options.clone(), cfg.wal_io_mode.into())?,
+@@ -13529,11 +13740,22 @@ fn prepare_path(cfg: &HarnessConfig, workload: &str) -> Result<PathBuf> {
+ }
+ 
+ fn finalize_path(cfg: &HarnessConfig, path: &Path) -> Result<()> {
++    finalize_path_with_claimed_pitr_repository(cfg, path, None)
++}
++
++fn finalize_path_with_claimed_pitr_repository(
++    cfg: &HarnessConfig,
++    path: &Path,
++    claimed_pitr_repository: Option<&Path>,
++) -> Result<()> {
+     if cfg.cleanup {
+         remove_path(path)?;
+         remove_file_if_exists(&checkpoint_target_lock_path(path))?;
+ 
+-        if cfg.pitr {
++        if let Some(repository) = claimed_pitr_repository {
++            remove_path(repository)?;
++            remove_file_if_exists(&incremental_backup_init_lock_path(repository))?;
++        } else if cfg.pitr && cfg.pitr_repository.is_none() {
+             let repository = path.with_extension("pitr-repository");
+             remove_path(&repository)?;
+             remove_file_if_exists(&incremental_backup_init_lock_path(&repository))?;
+@@ -13546,6 +13768,7 @@ fn finalize_path(cfg: &HarnessConfig, path: &Path) -> Result<()> {
+ struct CleanupPathOnDrop<'a> {
+     cfg: &'a HarnessConfig,
+     path: &'a Path,
++    claimed_pitr_repository: Option<PathBuf>,
+     armed: bool,
+ }
+ 
+@@ -13554,12 +13777,21 @@ impl<'a> CleanupPathOnDrop<'a> {
+         Self {
+             cfg,
+             path,
++            claimed_pitr_repository: None,
+             armed: true,
+         }
+     }
+ 
++    fn claim_pitr_repository(&mut self, repository: PathBuf) {
++        self.claimed_pitr_repository = Some(repository);
++    }
++
+     fn finalize(mut self) -> Result<()> {
+-        let result = finalize_path(self.cfg, self.path);
++        let result = finalize_path_with_claimed_pitr_repository(
++            self.cfg,
++            self.path,
++            self.claimed_pitr_repository.as_deref(),
++        );
+         self.armed = result.is_err();
+ 
+         result
+@@ -13569,7 +13801,11 @@ impl<'a> CleanupPathOnDrop<'a> {
+ impl Drop for CleanupPathOnDrop<'_> {
+     fn drop(&mut self) {
+         if self.armed
+-            && let Err(error) = finalize_path(self.cfg, self.path)
++            && let Err(error) = finalize_path_with_claimed_pitr_repository(
++                self.cfg,
++                self.path,
++                self.claimed_pitr_repository.as_deref(),
++            )
+         {
+             eprintln!("write-perf cleanup failed: {error:#}");
+         }
+@@ -13816,8 +14052,8 @@ fn validate_config(cfg: &HarnessConfig) -> Result<()> {
+     );
+     if let Some(format) = cfg.pitr_format {
+         anyhow::ensure!(cfg.pitr, "--pitr-format requires --pitr");
+-        if format == PitrFormatArg::V8 {
+-            anyhow::ensure!(cfg!(target_os = "linux"), "PITR v8 requires Linux");
++        if matches!(format, PitrFormatArg::V8 | PitrFormatArg::V9) {
++            anyhow::ensure!(cfg!(target_os = "linux"), "PITR v8/v9 requires Linux");
+         }
+         if format == PitrFormatArg::V6 && cfg.wal_io_mode_explicit {
+             anyhow::ensure!(
+@@ -13836,9 +14072,9 @@ fn validate_config(cfg: &HarnessConfig) -> Result<()> {
+                 && cfg.wal_io_mode == WalIoModeArg::Parallel
+                 && matches!(
+                     cfg.pitr_format.unwrap_or(PitrFormatArg::V8),
+-                    PitrFormatArg::V7 | PitrFormatArg::V8
++                    PitrFormatArg::V7 | PitrFormatArg::V8 | PitrFormatArg::V9
+                 ),
+-            "--wal-sync-diagnostics requires PITR V7 or V8 Parallel I/O"
++            "--wal-sync-diagnostics requires PITR V7, V8, or V9 Parallel I/O"
+         );
+     }
+     if cfg.wal_hol_diagnostics {
+@@ -13847,9 +14083,11 @@ fn validate_config(cfg: &HarnessConfig) -> Result<()> {
+             "--wal-hol-diagnostics requires a bench build"
+         );
+         anyhow::ensure!(
+-            cfg.pitr_format.unwrap_or(PitrFormatArg::V8) == PitrFormatArg::V8
+-                && cfg.wal_io_mode == WalIoModeArg::Parallel,
+-            "--wal-hol-diagnostics requires PITR V8 Parallel I/O"
++            matches!(
++                cfg.pitr_format.unwrap_or(PitrFormatArg::V8),
++                PitrFormatArg::V8 | PitrFormatArg::V9
++            ) && cfg.wal_io_mode == WalIoModeArg::Parallel,
++            "--wal-hol-diagnostics requires PITR V8 or V9 Parallel I/O"
+         );
+     }
+     if cfg.wal_durability_cycle_trace {
+@@ -13859,9 +14097,12 @@ fn validate_config(cfg: &HarnessConfig) -> Result<()> {
+         );
+         anyhow::ensure!(
+             cfg.pitr
+-                && cfg.pitr_format.unwrap_or(PitrFormatArg::V8) == PitrFormatArg::V8
++                && matches!(
++                    cfg.pitr_format.unwrap_or(PitrFormatArg::V8),
++                    PitrFormatArg::V8 | PitrFormatArg::V9
++                )
+                 && cfg.wal_io_mode == WalIoModeArg::Parallel,
+-            "--wal-durability-cycle-trace requires PITR V8 Parallel I/O"
++            "--wal-durability-cycle-trace requires PITR V8 or V9 Parallel I/O"
+         );
+         anyhow::ensure!(
+             cfg.wal_durability_cycle_client_sample_every > 0,
+@@ -13876,9 +14117,9 @@ fn validate_config(cfg: &HarnessConfig) -> Result<()> {
+         anyhow::ensure!(
+             matches!(
+                 cfg.pitr_format.unwrap_or(PitrFormatArg::V8),
+-                PitrFormatArg::V7 | PitrFormatArg::V8
++                PitrFormatArg::V7 | PitrFormatArg::V8 | PitrFormatArg::V9
+             ) && cfg.wal_io_mode == WalIoModeArg::Parallel,
+-            "--wal-completion-timeline requires PITR V7 or V8 Parallel I/O"
++            "--wal-completion-timeline requires PITR V7, V8, or V9 Parallel I/O"
+         );
+     }
+     if let Some(sample_every) = cfg.wal_completion_timeline_sample_every {
+@@ -13905,9 +14146,11 @@ fn validate_config(cfg: &HarnessConfig) -> Result<()> {
+             "--wal-v8-durability-sample-every requires a bench build"
+         );
+         anyhow::ensure!(
+-            cfg.pitr_format.unwrap_or(PitrFormatArg::V8) == PitrFormatArg::V8
+-                && cfg.wal_io_mode == WalIoModeArg::Parallel,
+-            "--wal-v8-durability-sample-every requires PITR V8 Parallel I/O"
++            matches!(
++                cfg.pitr_format.unwrap_or(PitrFormatArg::V8),
++                PitrFormatArg::V8 | PitrFormatArg::V9
++            ) && cfg.wal_io_mode == WalIoModeArg::Parallel,
++            "--wal-v8-durability-sample-every requires PITR V8 or V9 Parallel I/O"
+         );
+     }
+     if let Some(sample_every) = cfg.wal_cpu_attribution_sample_every {
+@@ -13923,10 +14166,10 @@ fn validate_config(cfg: &HarnessConfig) -> Result<()> {
+             cfg.pitr
+                 && matches!(
+                     cfg.pitr_format.unwrap_or(PitrFormatArg::V8),
+-                    PitrFormatArg::V7 | PitrFormatArg::V8
++                    PitrFormatArg::V7 | PitrFormatArg::V8 | PitrFormatArg::V9
+                 )
+                 && cfg.wal_io_mode == WalIoModeArg::Parallel,
+-            "--wal-cpu-attribution-sample-every requires PITR V7/V8 Parallel I/O"
++            "--wal-cpu-attribution-sample-every requires PITR V7/V8/V9 Parallel I/O"
+         );
+     }
+     if cfg.producer_stage_probe_sample_every.is_some() {
+@@ -14535,6 +14778,96 @@ mod tests {
+         assert!(init_lock.exists());
+     }
+ 
++    #[test]
++    fn pitr_cleanup_guard_preserves_rejected_non_empty_external_repository() {
++        let tmp = tempfile::tempdir().expect("create temporary directory");
++        let db_path = tmp.path().join("wal_async_point");
++        let external_repo = tmp.path().join("existing-repo");
++        let sentinel = external_repo.join("sentinel.txt");
++        fs::create_dir(&db_path).expect("create benchmark database");
++        fs::create_dir(&external_repo).expect("create external repository");
++        fs::write(&sentinel, b"keep-me").expect("write sentinel file");
++
++        let mut cfg = legacy_cfg();
++        cfg.num = 100;
++        cfg.pitr = true;
++        cfg.cleanup = true;
++        cfg.wal_io_mode = WalIoModeArg::Leader;
++        cfg.pitr_repository = Some(external_repo.clone());
++        let options = cfg.build_options(true, false);
++
++        let err = {
++            let mut cleanup = CleanupPathOnDrop::new(&cfg, &db_path);
++            enable_pitr_for_workload(&cfg, &db_path, options, 1, &mut cleanup)
++                .err()
++                .expect("non-empty external repository must be rejected")
++        };
++        assert!(
++            err.to_string()
++                .contains("refusing to use existing non-empty --pitr-repository"),
++            "unexpected error: {err:#}"
++        );
++        assert!(!db_path.exists(), "database dir should be cleaned up");
++        assert!(
++            external_repo.exists(),
++            "rejected external repository must not be deleted"
++        );
++        assert_eq!(
++            fs::read(&sentinel).expect("read sentinel"),
++            b"keep-me",
++            "sentinel inside rejected external repository must survive"
++        );
++
++        let claimed_repo = tmp.path().join("claimed-repo");
++        fs::create_dir(&db_path).expect("recreate benchmark database");
++        fs::create_dir(&claimed_repo).expect("create claimed repository");
++        {
++            let mut cleanup = CleanupPathOnDrop::new(&cfg, &db_path);
++            cleanup.claim_pitr_repository(claimed_repo.clone());
++        }
++        assert!(!db_path.exists());
++        assert!(
++            !claimed_repo.exists(),
++            "claimed repository should be cleaned"
++        );
++
++        fs::create_dir(&db_path).expect("recreate benchmark database for no-cleanup");
++        fs::create_dir(&claimed_repo).expect("recreate claimed repository for no-cleanup");
++        cfg.cleanup = false;
++        {
++            let mut cleanup = CleanupPathOnDrop::new(&cfg, &db_path);
++            cleanup.claim_pitr_repository(claimed_repo.clone());
++        }
++        assert!(db_path.exists());
++        assert!(
++            claimed_repo.exists(),
++            "claimed repository must be kept when cleanup is disabled"
++        );
++    }
++
++    #[cfg(all(feature = "bench", target_os = "linux"))]
++    #[test]
++    fn v9_pitr_diagnostic_flags_pass_validate_config() {
++        let cfg = HarnessConfig::from_args(
++            Args::try_parse_from([
++                "write-perf",
++                "--pitr",
++                "--pitr-format",
++                "v9",
++                "--wal-sync-diagnostics",
++                "--wal-hol-diagnostics",
++                "--wal-durability-cycle-trace",
++                "--wal-completion-timeline",
++                "--wal-v8-durability-sample-every",
++                "64",
++                "--wal-cpu-attribution-sample-every",
++                "64",
++            ])
++            .expect("parse V9 diagnostic args"),
++        );
++        validate_config(&cfg).expect("V9 should pass diagnostic flag validation");
++    }
++
+     #[test]
+     fn pitr_format_controls_select_scheduler_without_relabeling_v7() {
+         let cfg = legacy_cfg();
+@@ -16592,6 +16925,8 @@ mod tests {
+             wal_io_mode: WalIoModeArg::Leader,
+             wal_io_mode_explicit: false,
+             expected_v8_data_backend: None,
++            pitr_repository: None,
++            wal_v8_lane_dirs: Vec::new(),
+             wal_sync_diagnostics: false,
+             wal_durability_cycle_trace: false,
+             wal_durability_cycle_client_sample_every: 16,
+@@ -19548,6 +19883,8 @@ mod tests {
+             wal_io_mode: WalIoModeArg::Leader,
+             wal_io_mode_explicit: false,
+             expected_v8_data_backend: None,
++            pitr_repository: None,
++            wal_v8_lane_dirs: Vec::new(),
+             wal_sync_diagnostics: false,
+             wal_durability_cycle_trace: false,
+             wal_durability_cycle_client_sample_every: 16,
+diff --git a/kv-engine/src/lsm_storage.rs b/kv-engine/src/lsm_storage.rs
+index 8089bdfc878ce511ac7f9f17bbf76a72ebbd9ba8..71a0b3c580e558c6f1efc86bc67f7cecffbf5e4d 100644
+--- a/kv-engine/src/lsm_storage.rs
++++ b/kv-engine/src/lsm_storage.rs
+@@ -51,6 +51,26 @@ use crate::{
+ // Re-export the BlockCache wrapper (TinyUFO-backed with reverse-index invalidation).
+ pub use crate::cache::{BlockCache, CacheAdmission};
+ 
++/// Lightweight in-memory snapshot of V9 streaming archive backlog and telemetry.
++/// Reads only in-memory state with zero disk I/O and no repository/barrier locks.
++#[derive(Clone, Debug)]
++pub struct PitrV9BacklogSample {
++    pub active_wal_bytes: u64,
++    pub sealed_unarchived_wal_bytes: u64,
++    pub source_spool_bytes: u64,
++    pub archive_lag_bytes: u64,
++    pub unarchived_obligations: usize,
++    pub pending_generations: u64,
++    pub oldest_unarchived_generation_age_ms: Option<f64>,
++    pub archived_generations_total: u64,
++    pub archived_segments_total: u64,
++    pub archived_wal_bytes_total: u64,
++    pub archive_throughput_bytes_per_sec: u64,
++    pub backlog_slope_bytes_per_sec: i64,
++    pub active_workers: u32,
++    pub max_concurrency: u32,
++}
++
+ /// A CAS entry: (key, old_value, old_kind, new_value, new_kind).
+ pub type CasEntry = (Vec<u8>, Vec<u8>, KvKind, Vec<u8>, KvKind);
+ 
+@@ -3095,7 +3115,10 @@ impl PitrBackgroundArchiveWorker {
+                     in_flight_segment_id: None,
+                     v9_in_flight_lane0_segment_id: None,
+                     v9_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+-                    v9_paused: false,
++                    v9_paused: std::env::var("TOYKV_BENCH_V9_ARCHIVE_PAUSED")
++                        .ok()
++                        .as_deref()
++                        == Some("1"),
+                     v9_halted_corruption: false,
+                     v9_halted_publication_unknown: false,
+                     v9_reenqueue_epoch: 0,
+@@ -6612,6 +6635,123 @@ impl KvEngine {
+         })
+     }
+ 
++    /// Return a lightweight in-memory V9 archive backlog sample without disk I/O,
++    /// `BackupRepository::open`, or `pitr_barrier_lock` / `pitr_archive_lock` acquisition.
++    ///
++    /// Note: acquires the in-memory `pitr_manifest_state`, archive-worker, and telemetry
++    /// mutexes; retries up to 4 times so manifest state and active memtable match across
++    /// a concurrent rotation transition.
++    #[cfg(target_os = "linux")]
++    pub fn pitr_v9_backlog_sample(&self) -> Option<PitrV9BacklogSample> {
++        let (state, active) = {
++            let mut consistent = None;
++            for _ in 0..4 {
++                let active_before = self.inner.state.load().memtable.clone();
++                let state = self.pitr_manifest_state.lock().clone();
++                let active_after = self.inner.state.load().memtable.clone();
++                if active_before.id() != active_after.id() {
++                    continue;
++                }
++                if !(state.wal_lane_count >= 2
++                    && state
++                        .lane_boundaries
++                        .get(&0)
++                        .is_some_and(|b| b.wal_format == crate::pitr::manifest::PitrWalFormat::V9))
++                {
++                    return None;
++                }
++                let active_seg = LsmStorageInner::pitr_segment_of(&active_before);
++                let expected_seg = state
++                    .lane_boundaries
++                    .get(&0)
++                    .map(|b| b.segment_id)
++                    .or(state.active_segment_id);
++                let matches_manifest = active_seg == expected_seg
++                    || active_seg
++                        .and_then(|id| state.obligations.get(&id))
++                        .is_some_and(|ob| {
++                            matches!(
++                                ob.state,
++                                crate::pitr::manifest::ObligationState::Sealing
++                                    | crate::pitr::manifest::ObligationState::Freezing
++                            )
++                        });
++                if matches_manifest {
++                    consistent = Some((state, active_before));
++                    break;
++                }
++            }
++            consistent?
++        };
++        let active_wal_bytes = active.wal_logical_length().unwrap_or(0);
++        let source_spool_bytes = active
++            .wal_v8_reservation_owner()
++            .and_then(|owner| owner.image_owner().retained_resources())
++            .map(|r| r.ledger().snapshot().source_spool_bytes)
++            .unwrap_or(0);
++        let mut sealed_unarchived_wal_bytes = 0_u64;
++        let mut unarchived_obligations = 0_usize;
++        for obligation in state.obligations.values() {
++            if matches!(
++                obligation.state,
++                crate::pitr::manifest::ObligationState::Sealing
++                    | crate::pitr::manifest::ObligationState::Sealed
++                    | crate::pitr::manifest::ObligationState::Freezing
++                    | crate::pitr::manifest::ObligationState::Frozen
++                    | crate::pitr::manifest::ObligationState::Archiving
++            ) {
++                sealed_unarchived_wal_bytes =
++                    sealed_unarchived_wal_bytes.saturating_add(obligation.logical_length);
++                unarchived_obligations = unarchived_obligations.saturating_add(1);
++            }
++        }
++        let active_is_sealing = LsmStorageInner::pitr_segment_of(&active)
++            .and_then(|id| state.obligations.get(&id))
++            .is_some_and(|obligation| {
++                matches!(
++                    obligation.state,
++                    crate::pitr::manifest::ObligationState::Sealing
++                        | crate::pitr::manifest::ObligationState::Freezing
++                )
++            });
++        let archive_lag_bytes = sealed_unarchived_wal_bytes.saturating_add(if active_is_sealing {
++            0
++        } else {
++            active_wal_bytes
++        });
++        let pending_generations =
++            u64::try_from(self.pitr_archive_worker.pending_v9_generation_count_any())
++                .unwrap_or(u64::MAX);
++        let telemetry = self.pitr_archive_worker.v9_telemetry().snapshot(
++            std::time::Instant::now(),
++            archive_lag_bytes,
++            pending_generations,
++        );
++        Some(PitrV9BacklogSample {
++            active_wal_bytes,
++            sealed_unarchived_wal_bytes,
++            source_spool_bytes,
++            archive_lag_bytes,
++            unarchived_obligations,
++            pending_generations: telemetry.pending_generations,
++            oldest_unarchived_generation_age_ms: telemetry
++                .oldest_unarchived_generation_age
++                .map(|d| d.as_secs_f64() * 1000.0),
++            archived_generations_total: telemetry.archived_generations_total,
++            archived_segments_total: telemetry.archived_segments_total,
++            archived_wal_bytes_total: telemetry.archived_wal_bytes_total,
++            archive_throughput_bytes_per_sec: telemetry.archive_throughput_bytes_per_sec,
++            backlog_slope_bytes_per_sec: telemetry.backlog_slope_bytes_per_sec,
++            active_workers: telemetry.active_workers,
++            max_concurrency: telemetry.max_concurrency,
++        })
++    }
++
++    #[cfg(not(target_os = "linux"))]
++    pub fn pitr_v9_backlog_sample(&self) -> Option<PitrV9BacklogSample> {
++        None
++    }
++
+     #[cfg(target_os = "linux")]
+     fn pitr_v7_migration_capacity_status(
+         &self,
