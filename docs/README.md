@@ -60,6 +60,8 @@ Native Async durability-pipeline optimization and default-promotion plan.
 
 ## Benchmark reports
 
+- [RFC 042 Z3 Dual-SSD V9 Archive Concurrency Sweep & 180 s Backlog Validation (2027-01-01)](wal/benchmarks/z3-v9-rfc042-archive-concurrency-20270101/README.md)
+- [RFC 042 PR 7/8 Z3 Dual-SSD V9 Lightweight Seal Qualification (2027-01-01)](wal/benchmarks/z3-v9-rfc042-pr7-qualification-20270101/README.md)
 - [RFC 039 M7c A/B v3 Proactive Extent Lookahead & Window Sweep (25 formal + 5 diagnostic runs on GCP `c4-standard-24-lssd`, 16 vCPUs pinned, 2026-12-16)](wal/benchmarks/rfc-039-m7c-ab3-gcp-20261216/README.md)
 - [RFC 039 M7c A/B v2 Extent-Wait Coalescing Verification (50 formal + 4 diagnostic runs on GCP `c4-standard-24-lssd`, 16 vCPUs pinned, 2026-12-16)](wal/benchmarks/rfc-039-m7c-ab2-gcp-20261216/README.md)
 - [RFC 039 M7c Direct Tokio Point Producer A/B Verification (50 formal + 2 diagnostic runs on GCP `c4-standard-24-lssd`, 16 vCPUs pinned, 2026-12-16)](wal/benchmarks/rfc-039-m7c-ab-gcp-20261216/README.md)
