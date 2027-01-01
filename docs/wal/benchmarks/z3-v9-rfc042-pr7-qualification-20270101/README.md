@@ -27,19 +27,22 @@ against the **V8 Incremental Sealing** baseline (`--pitr-format v8`,
 | `E_20s` TPS (20 s, `C=1024`, rotations) | `294,531.2` | **`301,555.4`** | **+2.39% (3/3)** | improve | **PASS** |
 | Concurrency ladder TPS (`C=1 / C=16 / C=128`) | `7.5k / 62.7k / 197.7k` | **`9.3k / 77.3k / 233.2k`** | **+24.8% / +23.3% / +17.9% (6/6)** | no regression | **PASS** |
 | Archive-paused rotation (`V9_paused`, 15 s, `256 MiB`/lane) | — | **`358,956.7 TPS`**, 13 pending gens | `0.0 MiB/s` read | bounded spool | **PASS** |
-| Archive catch-up (`D_ext`, 45 s) | `24 / 24` WAL | **`24 / 24` WAL + `24` `.v9idx`**, `624 ms` age | `pend=1.0` | keeps up | **PASS** |
+| Archive catch-up / sustainability (`D_ext`, 45 s) | `24` segs archived | **`24` archived segments (6 gens) + `24` `.v9idx`; `1` gen pending** (`3,607–3,685 MiB` sealed unarchived, `430–894 ms` age) | pending tail | non-growing backlog | **PENDING** |
 | Steady P99 under active archival (`E_20s` / `D_ext` / `C=128`) | `7.10 / 7.81 / 1.85 ms` | `8.90 / 9.25 / 2.89 ms` | `+25.4% / +18.4% / +56.5%` | monitor | **WATCH** |
 
 ### Summary Takeaway
 
-1. **V9 meets every structural, latency-pause, short-run, and archive-sustainability gate**:
+1. **V9 meets the structural, rotation-pause, short-run, and concurrency-ladder gates**:
    all 8 independent seal threads and all seal-side NVMe reads drop to **0**, rotation pauses fall
    **24–28×** from `160–171 ms` to **`5.9–8.4 ms`** (Max strictly `<10 ms`), `E` recovers to
-   **`393,652.8 TPS`** (matching `#973` parity), and `V9` wins **18/18 paired Release throughput
-   comparisons** across `E`, `E_20s`, `D_ext`, `C=1`, `C=16`, and `C=128`.
+   **`393,652.8 TPS`** (matching `#973` parity), and `V9` wins **16/16 paired Release throughput
+   comparisons** (`E`: 4, `E_20s`: 3, `D_ext`: 3, `C=1`: 2, `C=16`: 2, `C=128`: 2; the 2 `V9_paused`
+   runs have no V8 control). Long-run archive sustainability remains **Pending long-run validation**
+   (180 s time-series backlog check).
 2. **Total background CPU and NVMe reads drop by one-third in `D_ext`**, from
-   `8.62 → 5.63 µs/op` (**−34.6%**) and `753.3 → 499.7 MiB/s` (**−33.7%**), eliminating V8's
-   `1.58×` incremental-seal read amplification.
+   `8.62 → 5.63 µs/op` (**−34.6%**, based on `/proc` polling; see telemetry caveat below) and
+   `753.3 → 499.7 MiB/s` (**−33.7%**), eliminating V8's `1.58×` incremental-seal read
+   amplification.
 3. **Why `D_ext` lands at `290.0k` (below the `310–350k` target) and P99 rises under active
    archival**: unlike V8's continuous 1-thread archive reading warm page cache (`1.8 MiB/s`
    physical), V9's single-pass archive runs **`5` threads (`1` `v8-pitr-archive` + `4`
@@ -143,6 +146,17 @@ write BW: `>= 1,000 MiB/s` on both devices.
 Every V9 and `V9_paused` run recorded **`inc_seal_threads_max = 0`** and
 **`inc_aux_threads_max = 0`**. Every `v8_inc_on` run recorded `4` and `4`.
 
+**Telemetry polling caveat (`v9_archive` scoped workers)**: V9 creates scoped lane archive workers
+via `std::thread::scope` per generation and joins them after each batch. Because
+`run_z3_v9_qualification.py` polls `/proc/<pid>/task` every 50 ms, a worker that finishes and exits
+between two snapshots loses its final partial-interval CPU and I/O deltas from the `v9_archive`
+bucket. In `D_ext`, sampled thread-group CPU sums to **`39.66 µs/op`** vs exact process CPU
+(`getrusage`) **`40.04 µs/op`** (`0.39 µs/op` / **`0.97%`** gap) for V9, and **`43.24 µs/op`** vs
+**`43.71 µs/op`** (`0.48 µs/op` / **`1.09%`** gap) for V8. Exact process CPU (**−8.40%** in
+`D_ext`), TPS, latency, and device-wide `/proc/diskstats` I/O statistics are unaffected.
+`run_z3_v9_qualification.py` is preserved unchanged as the historical runner; future qualification
+runners should capture per-worker counters before exit or retain persistent archive workers.
+
 ### V9 Archive Stability & Spool Telemetry
 
 | Phase (`v9` / `v9_paused`) | Archived Gens / Segs | `.v9idx` Files | Pending Gens | Oldest Gen Age (ms) | Spool Used (MiB / % of 20 GiB) | Per-Lane Active Tput (MiB/s)* | Aggregate `rchar` / `read_bytes` (MiB/s) |
@@ -156,12 +170,20 @@ Every V9 and `V9_paused` run recorded **`inc_seal_threads_max = 0`** and
 
 \*`archive_throughput_bytes_per_sec` sums **per-lane** `active_duration_ns` in the denominator
 (`record_segment_archived` in `kv-engine/src/pitr/v9_archive.rs`), so it reports single-lane
-streaming verification throughput (`246–275 MiB/s`). Because up to 4 lanes archive concurrently,
-aggregate archive throughput matches `rchar` / `read_bytes` (`404–565 MiB/s`), which fully keeps up
-with WAL generation (`24/24` segments archived in `D_ext`, `12/12` in `E_20s`, `pending <= 1`).
+streaming verification throughput (`246–275 MiB/s`). Read rates (`rchar` / `read_bytes`) are **not**
+committed archive throughput, and the 45 s end-of-run snapshots alone do not establish long-run
+non-growing backlog. Per-round `D_ext` end-of-run state in `runs.csv`:
+
+| Round | Archived Gens / Segs | Pending Gens | Sealed Unarchived (MiB) | Oldest Gen Age (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| `r1` | `6` / `24` | `1` | `3,685.0` | `430.2` |
+| `r2` | `6` / `24` | `1` | `3,617.0` | `894.1` |
+| `r3` | `6` / `24` | `1` | `3,606.9` | `547.5` |
+
 Because `pitr_status_summary` is sampled at the end of each run while the active WAL fills up
 between rotations, end-of-run `backlog_slope` reflects the active-WAL sawtooth fill rate
-(`~590–633 MiB/s`) rather than unbounded archive lag.
+(`~590–633 MiB/s`). Long-run archive sustainability is therefore marked **Pending long-run
+validation** (to be tested via a 180 s sustained run with 1 s backlog time-series sampling).
 
 ## 3. Diagnostic Rotation-Pause Breakdown (Phase 6, 4 `bench` Runs)
 
@@ -190,15 +212,33 @@ In Phase 6 diagnostic runs, TPS was `283,973.8 → 292,663.0 (+3.06%)` on `E_20s
 2. **Why `D_ext` P99 rose `+18.4%` (`E_20s` `+25.4%`, `C=128` `+56.5%`) and TPS stopped at `290.0k`**:
    Right after each coordinated rotation, `v9_archive` activates **5 threads (`1` `v8-pitr-archive`
    + `4` `v9-verify`)** doing bursty CPU verification and cold NVMe reads (`~500–566 MiB/s`),
-   competing with foreground `tokio` / `worker` threads. In `V9_paused` (`0` archive work), V9
-   sustains **`358,956.7 TPS`** (`30.32 µs/op`, `P99 = 6.21 ms`).
-3. **Recommended follow-ups before PR 8 (default promotion)**:
-   - **Bound/pace V9 archive burstiness**: sweep `TOYKV_PITR_V9_ARCHIVE_MAX_CONCURRENCY` (`1`, `2`,
-     `4`) and optional rate limiting on Z3 Dual-SSD to test whether smoothing post-rotation archive
-     bursts recovers P99 (`≤ V8`) and pushes sustained `D_ext` past `300–310k+ TPS` while keeping
-     archive backlog bounded.
-   - **Fix `active_wal_format_version` reporting on live Active V9 WALs**: update `Wal::format_version()`
-     / `MemTable::wal_format_version()` (and the `Wal::is_v8()` call sites) so live Active V9
-     multi-lane MemTables report `Some(9)` instead of `Some(8)` without relying on
-     `archive_telemetry.is_some()`.
-   - **Keep `PitrWriterFormat::V8` as default** until the P99/burst-pacing follow-up is resolved.
+   competing with foreground `tokio` / `worker` threads. Note that the `~69k TPS` gap between
+   `D_ext` (`290,010 TPS`, `45 s`, `1 GiB`/lane segment, `2 GiB` target SST) and `V9_paused`
+   (`358,957 TPS`, `15 s`, `256 MiB`/lane segment, `512 MiB` target SST) is **confounded** by
+   measurement duration, segment size, and SST size, so it cannot be attributed solely to archival
+   without a controlled single-variable comparison.
+3. **Recommended next-round single-variable experiment before PR 8 (default promotion)**:
+   Stop further Seal-side optimization and focus on Archive scheduling and traffic smoothing.
+   Keep `4L2W`, `T10`, `C=1024`, `1 KiB`, and identical `1 GiB`/lane segment and `2 GiB` target
+   SST across 4 interleaved arms (`45 s` × 3 rounds):
+
+   | Arm | Configuration |
+   | --- | --- |
+   | A | V8 `inc_on` |
+   | B | V9 `TOYKV_PITR_V9_ARCHIVE_MAX_CONCURRENCY=1` |
+   | C | V9 `TOYKV_PITR_V9_ARCHIVE_MAX_CONCURRENCY=2` |
+   | D | V9 `TOYKV_PITR_V9_ARCHIVE_MAX_CONCURRENCY=4` |
+
+   Follow up with a **180 s sustained run** on the best V9 arm sampling archive backlog bytes and
+   oldest pending generation age every 1 s.
+
+   **PR 8 default-promotion gates**:
+   - Sustained TPS `≥ 310k`
+   - P99 `≤ V8`
+   - Rotation Max `< 10 ms`
+   - Archive backlog shows no sustained growth over 180 s
+
+   Additionally, fix `Wal::format_version()` / `MemTable::wal_format_version()` (and the
+   `Wal::is_v8()` call sites) so live Active V9 multi-lane MemTables report `Some(9)` instead of
+   `Some(8)` without relying on `archive_telemetry.is_some()`. **Keep `PitrWriterFormat::V8` as
+   production default** until these gates pass.
