@@ -5,6 +5,14 @@ set -euo pipefail
 # before stopping any RAID array or running any destructive formatting.
 sudo -n bash -s <<'EOF'
 set -euo pipefail
+shopt -s nullglob
+
+# Serialize concurrent invocations before inspecting, stopping, formatting, or mounting disks.
+exec 9>/var/lock/toykv-split-ssds.lock
+if ! flock -n 9; then
+  echo "ERROR: another split_ssds.sh invocation holds /var/lock/toykv-split-ssds.lock" >&2
+  exit 1
+fi
 
 by_id_0="/dev/disk/by-id/google-local-nvme-ssd-0"
 by_id_1="/dev/disk/by-id/google-local-nvme-ssd-1"
@@ -41,18 +49,60 @@ for dev in "$dev0" "$dev1"; do
   fi
 done
 
-if mountpoint -q /mnt/test-ssd; then
-  umount /mnt/test-ssd
-fi
-if test -e /dev/md/test-ssd; then
-  mdadm --stop /dev/md/test-ssd
+# Verify /dev/md/test-ssd membership before unmounting /mnt/test-ssd or stopping the array.
+md_dev=""
+if [[ -e /dev/md/test-ssd ]]; then
+  md_dev="$(readlink -f /dev/md/test-ssd)"
+  md_name="$(basename "$md_dev")"
+  slaves=( "/sys/block/${md_name}/slaves/"* )
+  if (( ${#slaves[@]} == 0 )); then
+    echo "ERROR: /dev/md/test-ssd ($md_dev) has no member devices to verify" >&2
+    exit 1
+  fi
+  for slave in "${slaves[@]}"; do
+    slave_dev="/dev/$(basename "$slave")"
+    if [[ "$slave_dev" != "$dev0" && "$slave_dev" != "$dev1" ]]; then
+      echo "ERROR: /dev/md/test-ssd ($md_dev) contains unexpected member $slave_dev (expected only $dev0/$dev1)" >&2
+      exit 1
+    fi
+  done
 fi
 
+if mountpoint -q /mnt/test-ssd; then
+  mnt_src="$(readlink -f "$(findmnt -no SOURCE /mnt/test-ssd)")"
+  if [[ "$mnt_src" != "$dev0" && "$mnt_src" != "$dev1" && ( -z "$md_dev" || "$mnt_src" != "$md_dev" ) ]]; then
+    echo "ERROR: /mnt/test-ssd is mounted from unexpected source $mnt_src" >&2
+    exit 1
+  fi
+  umount /mnt/test-ssd
+fi
+
+if [[ -n "$md_dev" ]]; then
+  mdadm --stop "$md_dev"
+fi
+
+# Verify neither SSD nor any child partition/holder is mounted or owned by an active stack.
 for dev in "$dev0" "$dev1"; do
-  if findmnt -no TARGET "$dev" >/dev/null 2>&1; then
+  dev_name="$(basename "$dev")"
+  if findmnt -nr -o TARGET "$dev" >/dev/null 2>&1; then
     echo "ERROR: device $dev is still mounted" >&2
     exit 1
   fi
+  holders=( "/sys/block/${dev_name}/holders/"* )
+  if (( ${#holders[@]} > 0 )); then
+    echo "ERROR: device $dev is still held by: ${holders[*]}" >&2
+    exit 1
+  fi
+  while read -r name mnt dtype; do
+    if [[ -n "$mnt" ]]; then
+      echo "ERROR: device/partition $name on $dev is still mounted at $mnt" >&2
+      exit 1
+    fi
+    if [[ "$name" != "$dev" && ( "$dtype" == "md" || "$dtype" == "lvm" || "$dtype" == "crypt" || "$dtype" == "dm" ) ]]; then
+      echo "ERROR: device $dev has active stacked child $name (type=$dtype)" >&2
+      exit 1
+    fi
+  done < <(lsblk -nrpo NAME,MOUNTPOINT,TYPE "$dev")
 done
 
 for dev in "$dev0" "$dev1"; do

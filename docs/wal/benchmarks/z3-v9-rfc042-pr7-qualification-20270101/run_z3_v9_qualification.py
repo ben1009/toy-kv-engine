@@ -32,6 +32,7 @@ import os
 import platform
 import re
 import shutil
+import signal
 import subprocess
 import time
 import urllib.request
@@ -401,6 +402,19 @@ def read_rss_mib(pid: int) -> float:
     return 0.0
 
 
+_ACTIVE_PROC: subprocess.Popen | None = None
+
+
+def _signal_proc_group(proc: subprocess.Popen, sig: int) -> None:
+    try:
+        os.killpg(proc.pid, sig)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.send_signal(sig)
+        except OSError:
+            pass
+
+
 def wait4_with_timeout(proc: subprocess.Popen, timeout_s: float) -> tuple[int, int]:
     deadline = time.monotonic() + timeout_s
     killed = False
@@ -420,17 +434,11 @@ def wait4_with_timeout(proc: subprocess.Popen, timeout_s: float) -> tuple[int, i
             return rc, int(rusage.ru_maxrss)
         if time.monotonic() >= deadline:
             if not killed:
-                try:
-                    proc.terminate()
-                except OSError:
-                    pass
+                _signal_proc_group(proc, signal.SIGTERM)
                 killed = True
                 deadline = time.monotonic() + 10.0
             else:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
+                _signal_proc_group(proc, signal.SIGKILL)
                 _, status, rusage = os.wait4(proc.pid, 0)
                 rc = -os.WTERMSIG(status) if os.WIFSIGNALED(status) else os.WEXITSTATUS(status)
                 proc.returncode = rc
@@ -442,11 +450,11 @@ def stop_and_reap(proc: subprocess.Popen | None, timeout_s: float = 10.0) -> Non
     if proc is None or proc.returncode is not None:
         return
     try:
-        proc.terminate()
+        _signal_proc_group(proc, signal.SIGTERM)
         wait4_with_timeout(proc, timeout_s)
     except BaseException:
         try:
-            proc.kill()
+            _signal_proc_group(proc, signal.SIGKILL)
             os.wait4(proc.pid, 0)
         except OSError as exc:
             if exc.errno != errno.ECHILD:
@@ -937,11 +945,20 @@ def execute_run(
     grp_max_threads = {g: 0 for g in THREAD_GROUPS}
     proc: subprocess.Popen | None = None
 
+    global _ACTIVE_PROC
     try:
         wait_idle(devs, quiet_s=float(row["quiet_s"]), timeout_s=60.0)
         with stdout_path.open("w") as stdout_f, stderr_path.open("w") as stderr_f:
             t_start = time.monotonic()
-            proc = subprocess.Popen(cmd, stdout=stdout_f, stderr=stderr_f, env=env, text=True)
+            proc = subprocess.Popen(
+                cmd,
+                stdout=stdout_f,
+                stderr=stderr_f,
+                env=env,
+                text=True,
+                start_new_session=True,
+            )
+            _ACTIVE_PROC = proc
 
             t_spawn = None
             spawn_deadline = t_start + 30.0
@@ -1238,6 +1255,8 @@ def execute_run(
         return out_row, telemetry_rows, ev_rows, rot_summary
     finally:
         stop_and_reap(proc)
+        if _ACTIVE_PROC is proc:
+            _ACTIVE_PROC = None
         shutil.rmtree(run_dir0, ignore_errors=True)
         shutil.rmtree(run_dir1, ignore_errors=True)
 
@@ -1257,16 +1276,22 @@ def write_csv(path: Path, rows: list[dict]) -> None:
 
 
 def main() -> int:
+    def _handle_termination(signum, _frame):
+        if _ACTIVE_PROC is not None and _ACTIVE_PROC.returncode is None:
+            _signal_proc_group(_ACTIVE_PROC, signal.SIGTERM)
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, _handle_termination)
+    signal.signal(signal.SIGINT, _handle_termination)
+
     parser = argparse.ArgumentParser()
     parser.add_argument("--main-sha", required=True)
     parser.add_argument("--patch-main-cli", type=Path, required=True)
     parser.add_argument("--patch-main-cli-sha256", required=True)
     args = parser.parse_args()
 
-    if RESULTS_DIR.exists():
-        raise RuntimeError(f"Refusing to overwrite existing RESULTS_DIR: {RESULTS_DIR}")
-    RESULTS_DIR.mkdir(parents=True, exist_ok=False)
-
+    # Run all read-only preflight checks before creating RESULTS_DIR so a failed
+    # preflight never blocks retries with a stale output directory.
     machine_type = gcp_metadata("instance/machine-type").rsplit("/", 1)[-1]
     zone = gcp_metadata("instance/zone").rsplit("/", 1)[-1]
     if machine_type != EXPECTED_MACHINE_TYPE:
@@ -1282,25 +1307,34 @@ def main() -> int:
         raise RuntimeError(f"Expected distinct NVMe devices, got {ssd0_dev} / {ssd1_dev}")
 
     rustc_ver = run_cmd(["rustc", "--version"], capture=True).stdout.strip()
-    host_meta = {
-        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
-        "machine_type": machine_type,
-        "zone": zone,
-        "cpu_model": read_cpu_model(),
-        "cpu_count": os.cpu_count(),
-        "effective_cpus": sorted(aff),
-        "kernel": platform.release(),
-        "arch": platform.machine(),
-        "rustc_version": rustc_ver,
-        "ssd0": {"source": ssd0_src, "dev": ssd0_dev, "st_dev": ssd0_st_dev},
-        "ssd1": {"source": ssd1_src, "dev": ssd1_dev, "st_dev": ssd1_st_dev},
-        "main_sha": args.main_sha,
-        "patch_main_cli_sha256": args.patch_main_cli_sha256,
-    }
-    (RESULTS_DIR / "host-metadata.json").write_text(json.dumps(host_meta, indent=2) + "\n")
 
-    plan = build_plan()
-    (RESULTS_DIR / "plan.json").write_text(json.dumps(plan, indent=2) + "\n")
+    if RESULTS_DIR.exists():
+        raise RuntimeError(f"Refusing to overwrite existing RESULTS_DIR: {RESULTS_DIR}")
+    RESULTS_DIR.mkdir(parents=True, exist_ok=False)
+
+    try:
+        host_meta = {
+            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            "machine_type": machine_type,
+            "zone": zone,
+            "cpu_model": read_cpu_model(),
+            "cpu_count": os.cpu_count(),
+            "effective_cpus": sorted(aff),
+            "kernel": platform.release(),
+            "arch": platform.machine(),
+            "rustc_version": rustc_ver,
+            "ssd0": {"source": ssd0_src, "dev": ssd0_dev, "st_dev": ssd0_st_dev},
+            "ssd1": {"source": ssd1_src, "dev": ssd1_dev, "st_dev": ssd1_st_dev},
+            "main_sha": args.main_sha,
+            "patch_main_cli_sha256": args.patch_main_cli_sha256,
+        }
+        (RESULTS_DIR / "host-metadata.json").write_text(json.dumps(host_meta, indent=2) + "\n")
+
+        plan = build_plan()
+        (RESULTS_DIR / "plan.json").write_text(json.dumps(plan, indent=2) + "\n")
+    except BaseException:
+        shutil.rmtree(RESULTS_DIR, ignore_errors=True)
+        raise
 
     started = 0
     completed = 0

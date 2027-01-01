@@ -63,8 +63,15 @@ against the **V8 Incremental Sealing** baseline (`--pitr-format v8`,
 | CPU / kernel | 16 vCPU (`Intel(R) Xeon(R) Platinum 8481C CPU @ 2.70GHz`), affinity `0..15`, kernel `7.0.0-1022-gcp` |
 | Storage | Dual independent NVMe Local SSDs (`/dev/nvme1n1 -> /mnt/ssd0`, `/dev/nvme2n1 -> /mnt/ssd1`, `ext4 rw,noatime`, no RAID, `st_dev` `66310` / `66309`) |
 | Fixed WAL topology | `4L2W`, `W/lane=256`, `W_total=1024`, `P=4`, `tokio_threads=10`, 1 KiB values, H4 off |
-| Archive verification | `z3-v9-qualification.tgz` (`75 KB`, SHA-256 `eb79678e91a6d046cab0f8914bf071cd22f776602ac9f3b1c0f4ee1fa4b1b197`, `complete: true`, `38/38` runs verified) |
+| Archive verification | [`z3-v9-qualification.tgz`](z3-v9-qualification.tgz) + [`z3-v9-qualification.tgz.sha256`](z3-v9-qualification.tgz.sha256) (`75 KB`, SHA-256 `eb79678e91a6d046cab0f8914bf071cd22f776602ac9f3b1c0f4ee1fa4b1b197`, `complete: true`, `38/38` `result.json` + `run-metadata.json` pairs verified) |
 | Cloud cleanup | Terraform destroyed all 5 temporary resources; `gcloud` inventory verified `0` instances, `0` disks, `0` firewall rules, `0` subnets, `0` networks |
+
+Note on post-run script hardening: after the Z3 run completed and the verified archive above was
+collected, `split_ssds.sh` (exclusive `flock`, MD member verification, mount-source verification,
+and full partition/holder mount checks) and `run_z3_v9_qualification.py` (`SIGTERM`/`SIGINT`
+process-group forwarding/reaping and running read-only preflight before creating `RESULTS_DIR`) were
+hardened in response to PR review. All raw benchmark data, CSV/JSON summaries, and archive
+checksums remain unchanged.
 
 Note on `v9-bench-cli.patch`: in `main` (`0d82b5e2`), `Wal::from_v8_multi_lane` hardcodes
 `format_version: WAL_FORMAT_VERSION_V8`, so `pitr_status().active_wal_format_version` reports
