@@ -80002,4 +80002,114 @@ mod tests {
 
         Ok(())
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v9_active_wal_reports_format_version_9_across_rotation_and_reopen() -> anyhow::Result<()> {
+        assert_eq!(
+            LsmStorageOptions::default().pitr_writer_format,
+            crate::PitrWriterFormat::V8
+        );
+
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let Some(engine) = open_v9_multi_lane_test_engine(
+            &db,
+            &repo,
+            2,
+            2,
+            vec![],
+            64 * 1024,
+            2 * 1024 * 1024,
+            16 * 1024 * 1024,
+        )?
+        else {
+            return Ok(());
+        };
+        let status_opts = || crate::pitr::api::PitrStatusOptions {
+            cursor: None,
+            page_size: std::num::NonZeroUsize::new(16).unwrap(),
+        };
+        let initial_status = engine.pitr_status(status_opts())?;
+        assert_eq!(
+            initial_status.active_wal_format_version,
+            Some(crate::wal::format::WAL_FORMAT_VERSION_V9)
+        );
+        assert_eq!(
+            engine.inner.state.load().memtable.wal_format_version(),
+            Some(crate::wal::format::WAL_FORMAT_VERSION_V9)
+        );
+
+        engine.put(b"k-before-rotate", b"v1")?;
+        let _ = engine.create_recovery_point()?;
+        let rotated_status = engine.pitr_status(status_opts())?;
+        assert_eq!(
+            rotated_status.active_wal_format_version,
+            Some(crate::wal::format::WAL_FORMAT_VERSION_V9)
+        );
+        assert_eq!(
+            engine.inner.state.load().memtable.wal_format_version(),
+            Some(crate::wal::format::WAL_FORMAT_VERSION_V9)
+        );
+
+        engine.close_storage()?;
+        drop(engine);
+
+        let reopen_opts = LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo.clone()),
+            pitr_writer_format: crate::PitrWriterFormat::V9,
+            wal_v8_lane_count: 2,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let reopened = crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+            KvEngine::open_with_wal_io_mode(&db, reopen_opts, crate::wal::WalIoMode::Parallel)
+        })?;
+        let reopened_status = reopened.pitr_status(status_opts())?;
+        assert_eq!(
+            reopened_status.active_wal_format_version,
+            Some(crate::wal::format::WAL_FORMAT_VERSION_V9)
+        );
+        assert_eq!(
+            reopened.inner.state.load().memtable.wal_format_version(),
+            Some(crate::wal::format::WAL_FORMAT_VERSION_V9)
+        );
+        reopened.close()?;
+
+        // Control: multi-lane V8 active WAL must still report version 8.
+        let v8_dir = tempdir()?;
+        let v8_db = v8_dir.path().join("db");
+        let v8_repo = v8_dir.path().join("repo");
+        let v8_opts = LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(v8_repo.clone()),
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            wal_v8_lane_count: 2,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let v8_engine = crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+            KvEngine::open_with_wal_io_mode(&v8_db, v8_opts, crate::wal::WalIoMode::Parallel)
+        })?;
+        crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+            v8_engine.enable_pitr(crate::pitr::api::PitrOptions {
+                repository: v8_repo,
+                config: crate::pitr::api::PersistedPitrConfig {
+                    archive_interval: std::time::Duration::from_secs(3600),
+                    max_segment_bytes: 64 * 1024,
+                    max_unarchived_bytes: 2 * 1024 * 1024,
+                    max_source_spool_bytes: 16 * 1024 * 1024,
+                },
+                runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+            })
+        })?;
+        let v8_status = v8_engine.pitr_status(status_opts())?;
+        assert_eq!(
+            v8_status.active_wal_format_version,
+            Some(crate::wal::format::WAL_FORMAT_VERSION_V8)
+        );
+        v8_engine.close()?;
+
+        Ok(())
+    }
 }

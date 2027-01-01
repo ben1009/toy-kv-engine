@@ -5584,8 +5584,10 @@ impl MemTable {
         multi_lane: crate::wal::v8::multi_lane::MultiLaneV8Wal,
     ) -> Result<Self> {
         let mut ret = Self::create(id, vlog_enabled);
+        let is_v9 = multi_lane.wal_format() == crate::pitr::manifest::PitrWalFormat::V9;
         ret.wal = Some(Wal::from_v8_multi_lane(multi_lane)?);
         ret.wal_v8_source = true;
+        ret.wal_v9_source = is_v9;
 
         Ok(ret)
     }
@@ -6101,6 +6103,8 @@ impl MemTable {
             None
         };
         let (writer, reservation_owner) = create_writer(write_file, sync_file, &installed)?;
+        ret.wal_v9_source =
+            installed.selection.header.wal_format() == crate::pitr::manifest::PitrWalFormat::V9;
         ret.wal = Some(match io_mode {
             WalIoMode::Leader => Wal::from_v8_leader(writer, &installed)?,
             WalIoMode::Parallel => Wal::from_v8_parallel(
@@ -6322,6 +6326,7 @@ impl MemTable {
                 None
             };
         ret.wal = Some(Wal::from_v8_multi_lane(multi_lane)?);
+        ret.wal_v9_source = is_v9;
         *ret.v8_multi_lane_incremental_seal.lock() = incremental_seal;
         ret.wal_v8_reservation_owner = lane0_owner;
         ret.wal_path = lane0_path;
