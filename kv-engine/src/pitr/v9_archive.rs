@@ -67,6 +67,44 @@ fn verify_err(msg: impl Into<String>) -> anyhow::Error {
     anyhow::Error::new(V9ArchiveVerifyError(msg.into()))
 }
 
+/// Error wrapper marking explicitly whitelisted transient repository staging
+/// I/O failures (excluding `InvalidData` and `UnexpectedEof`). Only errors
+/// wrapped in this type (plus bounded repository `Busy` timeouts) allow the
+/// synchronous recovery-point path to reopen commit admission after a durable
+/// rollback of `Archiving` obligations to `Frozen`.
+#[derive(Debug)]
+pub(crate) struct V9ArchiveTransientError(pub(crate) anyhow::Error);
+
+impl fmt::Display for V9ArchiveTransientError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for V9ArchiveTransientError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
+fn classify_staging_io_error(err: anyhow::Error) -> anyhow::Error {
+    let is_transient = err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io_err| {
+                !matches!(
+                    io_err.kind(),
+                    std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof
+                )
+            })
+    });
+    if is_transient {
+        anyhow::Error::new(V9ArchiveTransientError(err))
+    } else {
+        err
+    }
+}
+
 /// Configuration bounds for the V9 single-pass streaming background archiver.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct V9StreamingArchiveConfig {
@@ -1996,11 +2034,15 @@ pub(crate) fn stream_verify_and_stage_v9_lane(
                 pinned_dev,
                 pinned_ino,
                 frozen_boundary.sealed_end,
-            )?
+            )
+            .map_err(classify_staging_io_error)?
     {
-        temp.seek(SeekFrom::Start(0))?;
+        temp.seek(SeekFrom::Start(0))
+            .map_err(|e| classify_staging_io_error(e.into()))?;
         let handle = StagedV9WalTemp {
-            wal_dir: staging_dir.try_clone()?,
+            wal_dir: staging_dir
+                .try_clone()
+                .map_err(|e| classify_staging_io_error(e.into()))?,
             temp_name,
             consumed: false,
         };
@@ -2013,25 +2055,33 @@ pub(crate) fn stream_verify_and_stage_v9_lane(
             staging_dir,
             &placeholder_stem,
             wal_path,
-        )?
+        )
+        .map_err(classify_staging_io_error)?
     {
         let handle = StagedV9WalTemp {
-            wal_dir: staging_dir.try_clone()?,
+            wal_dir: staging_dir
+                .try_clone()
+                .map_err(|e| classify_staging_io_error(e.into()))?,
             temp_name,
             consumed: false,
         };
         let temp = crate::pitr::archive::ArchiveObjectStager::open_staging_temp_readonly(
             staging_dir,
             &handle.temp_name,
-        )?;
-        let meta = temp.metadata()?;
-        ensure!(
-            meta.file_type().is_file()
-                && meta.dev() == pinned_dev
-                && meta.ino() == pinned_ino
-                && meta.len() == frozen_boundary.sealed_end,
-            "hard-linked V9 WAL staging file identity or length mismatch"
-        );
+        )
+        .map_err(classify_staging_io_error)?;
+        let meta = temp
+            .metadata()
+            .map_err(|e| classify_staging_io_error(e.into()))?;
+        if !(meta.file_type().is_file()
+            && meta.dev() == pinned_dev
+            && meta.ino() == pinned_ino
+            && meta.len() == frozen_boundary.sealed_end)
+        {
+            return Err(verify_err(
+                "hard-linked V9 WAL staging file identity or length mismatch",
+            ));
+        }
         staged_file = Some((handle, temp));
     }
 
@@ -2040,11 +2090,12 @@ pub(crate) fn stream_verify_and_stage_v9_lane(
         StagedV9WalTemp,
         Option<std::fs::File>,
     ) = if let Some((guard, temp)) = staged_file {
-        let meta = temp.metadata()?;
-        ensure!(
-            meta.file_type().is_file() && meta.len() == frozen_boundary.sealed_end,
-            "staged V9 WAL clone length mismatch"
-        );
+        let meta = temp
+            .metadata()
+            .map_err(|e| classify_staging_io_error(e.into()))?;
+        if !(meta.file_type().is_file() && meta.len() == frozen_boundary.sealed_end) {
+            return Err(verify_err("staged V9 WAL clone length mismatch"));
+        }
         (temp, guard, None)
     } else {
         copied_mode = true;
@@ -2054,19 +2105,24 @@ pub(crate) fn stream_verify_and_stage_v9_lane(
             .open(wal_path)
             .context("open frozen V9 WAL for streaming archive")?;
         let meta = source.metadata()?;
-        ensure!(
-            meta.file_type().is_file()
-                && meta.dev() == pinned_dev
-                && meta.ino() == pinned_ino
-                && meta.len() == frozen_boundary.sealed_end,
-            "frozen V9 WAL identity or length changed before streaming archive"
-        );
+        if !(meta.file_type().is_file()
+            && meta.dev() == pinned_dev
+            && meta.ino() == pinned_ino
+            && meta.len() == frozen_boundary.sealed_end)
+        {
+            return Err(verify_err(
+                "frozen V9 WAL identity or length changed before streaming archive",
+            ));
+        }
         let (temp_name, temp) = crate::pitr::archive::ArchiveObjectStager::create_staging_temp(
             staging_dir,
             &placeholder_stem,
-        )?;
+        )
+        .map_err(classify_staging_io_error)?;
         let guard = StagedV9WalTemp {
-            wal_dir: staging_dir.try_clone()?,
+            wal_dir: staging_dir
+                .try_clone()
+                .map_err(|e| classify_staging_io_error(e.into()))?,
             temp_name,
             consumed: false,
         };
@@ -2119,8 +2175,10 @@ pub(crate) fn stream_verify_and_stage_v9_lane(
     source.read_exact(&mut header_bytes)?;
     source.read_exact(&mut gen_zero_bytes)?;
     if let Some(temp) = write_temp.as_mut() {
-        temp.write_all(&header_bytes)?;
-        temp.write_all(&gen_zero_bytes)?;
+        temp.write_all(&header_bytes)
+            .map_err(|e| classify_staging_io_error(e.into()))?;
+        temp.write_all(&gen_zero_bytes)
+            .map_err(|e| classify_staging_io_error(e.into()))?;
     }
 
     let local_pool = if verify_pool.is_none() && intra_lane_workers > 1 {
@@ -2173,7 +2231,8 @@ pub(crate) fn stream_verify_and_stage_v9_lane(
                 .expect("unique staging buffer between verify chunks")[..amount_usize];
             source.read_exact(slice)?;
             if let Some(temp) = write_temp.as_mut() {
-                temp.write_all(slice)?;
+                temp.write_all(slice)
+                    .map_err(|e| classify_staging_io_error(e.into()))?;
                 written = written.saturating_add(amount);
                 let pending = written.saturating_sub(synced_range_offset);
                 if pending >= 16 * 1024 * 1024 {
@@ -2198,7 +2257,8 @@ pub(crate) fn stream_verify_and_stage_v9_lane(
     let output = verifier.finish()?;
 
     if let Some(temp) = write_temp.as_ref() {
-        temp.sync_all()?;
+        temp.sync_all()
+            .map_err(|e| classify_staging_io_error(e.into()))?;
     } else {
         source.sync_all()?;
     }

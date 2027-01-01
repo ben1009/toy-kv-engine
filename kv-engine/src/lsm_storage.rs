@@ -11700,7 +11700,7 @@ impl KvEngine {
         sequencer.stop_commit_admission_and_capture()?;
         let mut admission_reopened = false;
         let mut reopen_safe_transient_error = false;
-        let busy_deadline = std::time::Instant::now() + Duration::from_millis(500);
+        let mut busy_deadline: Option<std::time::Instant> = None;
         let rollback_archiving = |rollback_ids: &[u64]| -> Result<()> {
             if rollback_ids.is_empty() {
                 return Ok(());
@@ -11726,7 +11726,42 @@ impl KvEngine {
                     let next = recs
                         .iter()
                         .try_fold(cur, Self::replay_pitr_lifecycle_record)?;
-                    self.persist_pitr_lifecycle_locked(&recs, next, state_lock)?;
+                    #[cfg(feature = "chaos-testing")]
+                    let injected_rollback_err: Option<anyhow::Error> = (|| {
+                        crate::chaos::failpoint::fail_point!(
+                            "pitr.v9_sync_archive_rollback_failure",
+                            |val| {
+                                if val.as_deref() == Some("uncertain") {
+                                    Some(anyhow::Error::new(
+                                        PitrManifestPublicationError::PublishedButNotDurable(
+                                            anyhow!(
+                                                "injected V9 sync archive rollback manifest uncertainty"
+                                            ),
+                                        ),
+                                    ))
+                                } else {
+                                    Some(anyhow!("injected V9 sync archive rollback failure"))
+                                }
+                            }
+                        );
+                        None
+                    })();
+                    #[cfg(not(feature = "chaos-testing"))]
+                    let injected_rollback_err: Option<anyhow::Error> = None;
+                    let persist_res = match injected_rollback_err {
+                        Some(err) => Err(err),
+                        None => self.persist_pitr_lifecycle_locked(&recs, next, state_lock),
+                    };
+                    if let Err(rollback_err) = persist_res {
+                        if rollback_err
+                            .downcast_ref::<PitrManifestPublicationError>()
+                            .is_some()
+                        {
+                            self.pitr_publication_unknown.store(true, Ordering::Release);
+                            self.pitr_archive_worker.halt_v9_publication_unknown();
+                        }
+                        return Err(rollback_err);
+                    }
                 }
             }
             Ok(())
@@ -11858,11 +11893,11 @@ impl KvEngine {
                     ) {
                         Ok(prepared) => prepared,
                         Err(err) => {
-                            if err
-                                .downcast_ref::<crate::pitr::v9_archive::V9ArchiveVerifyError>()
-                                .is_none()
-                            {
-                                let _ = rollback_archiving(&staging_ids);
+                            let is_whitelisted_transient = err
+                                .downcast_ref::<crate::pitr::v9_archive::V9ArchiveTransientError>()
+                                .is_some();
+                            if is_whitelisted_transient {
+                                rollback_archiving(&staging_ids)?;
                                 reopen_safe_transient_error = true;
                             }
                             return Err(err);
@@ -11913,7 +11948,10 @@ impl KvEngine {
                                 std::thread::sleep(wait.min(Duration::from_millis(50)));
                             }
                             crate::pitr::archiver::ArchiveTransactionOutcome::Busy => {
-                                if std::time::Instant::now() >= busy_deadline {
+                                let deadline = *busy_deadline.get_or_insert_with(|| {
+                                    std::time::Instant::now() + Duration::from_millis(500)
+                                });
+                                if std::time::Instant::now() >= deadline {
                                     let rollback_ids: Vec<u64> = prepared_lanes
                                         .iter()
                                         .map(|p| p.segment_id)
@@ -79576,6 +79614,253 @@ mod tests {
         assert!(
             matches!(outcome, crate::pitr::api::RecoveryPointOutcome::Durable(_)),
             "expected durable recovery point once LOCK is released, got {outcome:?}"
+        );
+        engine.close()?;
+
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "chaos-testing"))]
+    #[test]
+    fn failpoint_v9_multi_lane_sync_recovery_point_staging_and_rollback_failure_keeps_admission_closed()
+    -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct FailpointGuard(&'static str);
+        impl Drop for FailpointGuard {
+            fn drop(&mut self) {
+                fail::remove(self.0);
+            }
+        }
+        struct DirModeGuard {
+            path: std::path::PathBuf,
+            orig_mode: u32,
+        }
+        impl Drop for DirModeGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(
+                    &self.path,
+                    std::fs::Permissions::from_mode(self.orig_mode),
+                );
+            }
+        }
+
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let Some(engine) = open_v9_multi_lane_test_engine(
+            &db,
+            &repo,
+            2,
+            2,
+            vec![],
+            512 * 1024,
+            8 * 1024 * 1024,
+            8 * 1024 * 1024,
+        )?
+        else {
+            return Ok(());
+        };
+        suspend_pitr_maintenance_for_test(&engine);
+        engine.set_v9_archive_paused_for_test(true);
+        for i in 0..4_u32 {
+            engine.put(format!("v9-rollback-fail-{i}").as_bytes(), b"payload")?;
+        }
+        assert!(engine.rotate_v8_multi_lane_active_segment(None, false)?);
+
+        let wal_dir = repo.join("wal");
+        let orig_mode = std::fs::metadata(&wal_dir)?.permissions().mode();
+        std::fs::set_permissions(&wal_dir, std::fs::Permissions::from_mode(0o555))?;
+        let mode_guard = DirModeGuard {
+            path: wal_dir,
+            orig_mode,
+        };
+        const FP_NAME: &str = "pitr.v9_sync_archive_rollback_failure";
+        crate::chaos::failpoint::cfg(FP_NAME, "return(uncertain)")
+            .map_err(|e| anyhow::anyhow!("failpoint cfg: {e}"))?;
+        let fp_guard = FailpointGuard(FP_NAME);
+
+        let res = engine.create_recovery_point();
+        assert!(
+            res.is_err(),
+            "expected staging/rollback failure, got {res:?}"
+        );
+        assert!(
+            !engine
+                .inner
+                .mvcc
+                .as_ref()
+                .expect("mvcc")
+                .commit_admission_is_open(),
+            "commit admission must stay closed when rollback fails"
+        );
+        assert!(
+            engine
+                .pitr_publication_unknown
+                .load(std::sync::atomic::Ordering::Acquire),
+            "uncertain rollback must mark pitr_publication_unknown"
+        );
+        assert!(
+            engine
+                .pitr_archive_worker
+                .shared
+                .0
+                .lock()
+                .v9_halted_publication_unknown,
+            "uncertain rollback must halt the V9 archive worker"
+        );
+
+        drop(fp_guard);
+        drop(mode_guard);
+        engine.close_storage()?;
+        drop(engine);
+
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v9_multi_lane_sync_recovery_point_truncated_or_replaced_frozen_wal_keeps_admission_closed()
+    -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let Some(engine) = open_v9_multi_lane_test_engine(
+            &db,
+            &repo,
+            2,
+            2,
+            vec![],
+            512 * 1024,
+            8 * 1024 * 1024,
+            8 * 1024 * 1024,
+        )?
+        else {
+            return Ok(());
+        };
+        suspend_pitr_maintenance_for_test(&engine);
+        engine.set_v9_archive_paused_for_test(true);
+        for i in 0..8_u32 {
+            engine.put(format!("v9-trunc-rp-{i}").as_bytes(), b"payload")?;
+        }
+        assert!(engine.rotate_v8_multi_lane_active_segment(None, false)?);
+        let (target_seg, target_lane) = engine
+            .pitr_manifest_state
+            .lock()
+            .obligations
+            .iter()
+            .find_map(|(&seg, ob)| (ob.lane_id == 0).then_some((seg, ob.lane_id)))
+            .expect("lane 0 frozen obligation");
+        let wal_path = crate::wal::v8::multi_lane::lane_wal_path(&db, &[], target_lane, target_seg);
+        let orig_len = std::fs::metadata(&wal_path)?.len();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&wal_path)?
+            .set_len(orig_len - 4096)?;
+
+        let res = engine.create_recovery_point();
+        assert!(
+            res.is_err(),
+            "truncated frozen WAL must fail create_recovery_point"
+        );
+        assert!(
+            !engine
+                .inner
+                .mvcc
+                .as_ref()
+                .expect("mvcc")
+                .commit_admission_is_open(),
+            "commit admission must stay closed when frozen WAL identity or length changes"
+        );
+        engine.close_storage()?;
+        drop(engine);
+
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v9_multi_lane_sync_recovery_point_transient_staging_error_with_clean_rollback_reopens_admission()
+    -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct DirModeGuard {
+            path: std::path::PathBuf,
+            orig_mode: u32,
+        }
+        impl Drop for DirModeGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(
+                    &self.path,
+                    std::fs::Permissions::from_mode(self.orig_mode),
+                );
+            }
+        }
+
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let Some(engine) = open_v9_multi_lane_test_engine(
+            &db,
+            &repo,
+            2,
+            2,
+            vec![],
+            512 * 1024,
+            8 * 1024 * 1024,
+            8 * 1024 * 1024,
+        )?
+        else {
+            return Ok(());
+        };
+        suspend_pitr_maintenance_for_test(&engine);
+        engine.set_v9_archive_paused_for_test(true);
+        for i in 0..4_u32 {
+            engine.put(format!("v9-trans-stage-{i}").as_bytes(), b"payload")?;
+        }
+        assert!(engine.rotate_v8_multi_lane_active_segment(None, false)?);
+
+        let wal_dir = repo.join("wal");
+        let orig_mode = std::fs::metadata(&wal_dir)?.permissions().mode();
+        std::fs::set_permissions(&wal_dir, std::fs::Permissions::from_mode(0o555))?;
+        let mode_guard = DirModeGuard {
+            path: wal_dir,
+            orig_mode,
+        };
+
+        let res = engine.create_recovery_point();
+        assert!(
+            res.is_err(),
+            "expected transient staging failure, got {res:?}"
+        );
+        assert!(
+            engine
+                .inner
+                .mvcc
+                .as_ref()
+                .expect("mvcc")
+                .commit_admission_is_open(),
+            "commit admission must reopen after whitelisted transient staging failure with clean rollback"
+        );
+        assert!(
+            !engine
+                .pitr_publication_unknown
+                .load(std::sync::atomic::Ordering::Acquire)
+        );
+        for ob in engine.pitr_manifest_state.lock().obligations.values() {
+            assert_eq!(
+                ob.state,
+                crate::pitr::manifest::ObligationState::Frozen,
+                "obligations must roll back to Frozen after transient staging failure"
+            );
+        }
+        drop(mode_guard);
+
+        engine.put(b"after-transient", b"ok")?;
+        let outcome = engine.create_recovery_point()?;
+        assert!(
+            matches!(outcome, crate::pitr::api::RecoveryPointOutcome::Durable(_)),
+            "expected durable recovery point after staging dir recovered, got {outcome:?}"
         );
         engine.close()?;
 

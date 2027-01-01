@@ -3168,6 +3168,7 @@ impl BackupRepository {
             (crate::pitr::TimelineId, crate::pitr::ArchiveEpochId, u8),
             (u8, u64, crate::pitr::ArchiveChainAnchor),
         >::new();
+        let mut retained_base_min_commit_ts: Option<u64> = None;
         let backups_dir_for_meta =
             openat_no_follow(&self.root, "backups", libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
         for &backup_id in &retained_ids_set {
@@ -3182,6 +3183,10 @@ impl BackupRepository {
             let Some(base) = envelope.pitr_base else {
                 continue;
             };
+            if let Some(ts) = base.included_commit_ts {
+                retained_base_min_commit_ts =
+                    Some(retained_base_min_commit_ts.map_or(ts, |old| old.min(ts)));
+            }
             let timeline_id = crate::pitr::TimelineId(base.timeline_id);
             let archive_epoch_id = crate::pitr::ArchiveEpochId(base.archive_epoch_id);
             let lane_count = base.lane_count();
@@ -3448,6 +3453,7 @@ impl BackupRepository {
                     .filter(|metadata| !head_only_segment_keys.contains(&metadata.key))
                     .filter_map(|metadata| metadata.first_commit_ts),
             )
+            .chain(retained_base_min_commit_ts)
             .min();
         let retained_interval_count = segments
             .iter()
@@ -13426,11 +13432,34 @@ mod tests {
             })
             .flatten()
             .collect();
+        // Write multiple distinct batches in G1 so g1_first_ts < base2_ts.
+        engine.put(b"z-g1-a", b"v1a")?;
+        engine.put(b"z-g1-b", b"v1b")?;
         engine.put(b"z-g1", b"v1")?;
-        assert!(matches!(
-            engine.create_recovery_point()?,
-            crate::pitr::api::RecoveryPointOutcome::Durable(_)
-        ));
+        let g1_rp = match engine.create_recovery_point()? {
+            crate::pitr::api::RecoveryPointOutcome::Durable(p) => p,
+            other => anyhow::bail!("expected durable G1 recovery point, got {other:?}"),
+        };
+        let base2_ts = g1_rp.commit_ts.expect("g1 commit_ts");
+        let g1_first_ts = crate::pitr::catalog::replay_catalog(&std::fs::read(
+            repo_path.join("PITR_CATALOG_LOG"),
+        )?)?
+        .records
+        .iter()
+        .filter_map(|r| match r {
+            crate::pitr::catalog::PitrCatalogRecord::CommitSegmentV9 { metadata }
+                if metadata.key.segment_id.0 >= 2 =>
+            {
+                metadata.first_commit_ts
+            }
+            _ => None,
+        })
+        .min()
+        .expect("g1 first_commit_ts");
+        assert!(
+            base2_ts > g1_first_ts,
+            "expected multi-batch G1 with base2_ts ({base2_ts}) > g1_first_ts ({g1_first_ts})"
+        );
         // Base 2 with ZERO archived generations after it.
         std::thread::sleep(std::time::Duration::from_millis(20));
         let base2 = engine.create_backup(BackupOptions {
@@ -13454,8 +13483,48 @@ mod tests {
             anyhow::bail!("expected Purged, got {purge:?}");
         };
         assert_eq!(
-            purge_info.oldest_recoverable_commit_ts, None,
-            "head-only pre-base segments must not be advertised as recoverable timestamps"
+            purge_info.oldest_recoverable_commit_ts,
+            Some(base2_ts),
+            "oldest_recoverable_commit_ts must equal retained Base 2 lower bound (excluding head-only G1 first_commit_ts)"
+        );
+        // Restoring at base2_ts succeeds from Base 2; restoring at g1_first_ts (< base2_ts) returns
+        // NoRecoverablePoint.
+        let base2_restore_dir = dir.path().join("restored-base2-exact");
+        let base2_out = repo.restore_to(
+            crate::pitr::api::RecoveryTarget::CommitTs(base2_ts),
+            &base2_restore_dir,
+            crate::pitr::api::PitrRestoreOptions {
+                selector,
+                implementations: crate::pitr::api::ImplementationRegistry,
+                executor_threads: std::num::NonZeroUsize::new(1).unwrap(),
+                cache_capacity: 4096,
+                storage: crate::lsm_storage::LsmStorageOptions::default_for_test(),
+            },
+        )?;
+        assert!(matches!(
+            base2_out,
+            crate::pitr::api::RestoreToOutcome::Restored(_)
+        ));
+        drop(repo);
+        let repo = BackupRepository::open(&repo_path)?;
+        let too_old_dir = dir.path().join("restored-before-base2");
+        let too_old_out = repo.restore_to(
+            crate::pitr::api::RecoveryTarget::CommitTs(g1_first_ts),
+            &too_old_dir,
+            crate::pitr::api::PitrRestoreOptions {
+                selector,
+                implementations: crate::pitr::api::ImplementationRegistry,
+                executor_threads: std::num::NonZeroUsize::new(1).unwrap(),
+                cache_capacity: 4096,
+                storage: crate::lsm_storage::LsmStorageOptions::default_for_test(),
+            },
+        )?;
+        assert!(
+            matches!(
+                too_old_out,
+                crate::pitr::api::RestoreToOutcome::NoRecoverablePoint
+            ),
+            "restoring pre-base commit_ts must return NoRecoverablePoint, got {too_old_out:?}"
         );
         for p in &g0_objects {
             assert!(!p.exists(), "G0 object should be purged: {}", p.display());
