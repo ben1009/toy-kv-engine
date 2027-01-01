@@ -6113,10 +6113,11 @@ impl MemTable {
                 reservation_owner,
                 ret.wal.as_ref().and_then(Wal::v8_durable_seal_end),
             )
+            && let Some(v8_header) = installed.selection.header.as_v8()
             && let std::result::Result::Ok(worker) =
                 crate::pitr::seal::V8IncrementalSealWorker::spawn(
                     path.clone(),
-                    installed.selection.header.predecessor,
+                    v8_header.predecessor,
                     crate::pitr::LIVE_WAL_V5_LIMITS,
                     durable_seal_end,
                     owner,
@@ -6222,17 +6223,19 @@ impl MemTable {
                     .open(path)
             })?;
             let reservation_owner = create_owner(&path, &installed)?;
-            let lane_id = installed.selection.header.lane_id;
+            let lane_id = installed.selection.header.lane_id();
             if lane_id == 0 {
                 lane0_owner = Some(Arc::clone(&reservation_owner));
                 lane0_path = Some(path.clone());
             }
-            lane_inc_meta.push((
-                lane_id,
-                path.clone(),
-                installed.selection.header.predecessor,
-                Arc::clone(&reservation_owner),
-            ));
+            if let Some(v8_header) = installed.selection.header.as_v8() {
+                lane_inc_meta.push((
+                    lane_id,
+                    path.clone(),
+                    v8_header.predecessor,
+                    Arc::clone(&reservation_owner),
+                ));
+            }
             let writer = crate::wal::v8::leader::WalV8LeaderWriter::new_with_reservation_owner_and_max_inflight_tickets(
                 write_file,
                 sync_file,
@@ -6290,32 +6293,79 @@ impl MemTable {
         }
 
         let multi_lane = crate::wal::v8::multi_lane::MultiLaneV8Wal::new(owners)?;
-        let incremental_seal = if crate::pitr::seal::v8_incremental_seal_enabled_from_env() {
-            let mut specs = Vec::with_capacity(lane_inc_meta.len());
-            for (lane_id, wal_path, expected_predecessor, reservation_owner) in lane_inc_meta {
-                if let std::result::Result::Ok(lane_owner) = multi_lane.lane(lane_id) {
-                    specs.push(crate::pitr::seal::MultiLaneV8IncrementalSealLaneSpec {
-                        lane_id,
-                        wal_path,
-                        expected_predecessor,
-                        limits: crate::pitr::LIVE_WAL_V5_LIMITS,
-                        durable_seal_end: lane_owner.durable_seal_end(),
-                        reservation_owner,
-                    });
+        let is_v9 = multi_lane.wal_format() == crate::pitr::manifest::PitrWalFormat::V9;
+        let incremental_seal =
+            if !is_v9 && crate::pitr::seal::v8_incremental_seal_enabled_from_env() {
+                let mut specs = Vec::with_capacity(lane_inc_meta.len());
+                for (lane_id, wal_path, expected_predecessor, reservation_owner) in lane_inc_meta {
+                    if let std::result::Result::Ok(lane_owner) = multi_lane.lane(lane_id) {
+                        specs.push(crate::pitr::seal::MultiLaneV8IncrementalSealLaneSpec {
+                            lane_id,
+                            wal_path,
+                            expected_predecessor,
+                            limits: crate::pitr::LIVE_WAL_V5_LIMITS,
+                            durable_seal_end: lane_owner.durable_seal_end(),
+                            reservation_owner,
+                        });
+                    }
                 }
-            }
-            if specs.is_empty() {
-                None
+                if specs.is_empty() {
+                    None
+                } else {
+                    Some(crate::pitr::seal::MultiLaneV8IncrementalSeal::spawn(specs))
+                }
             } else {
-                Some(crate::pitr::seal::MultiLaneV8IncrementalSeal::spawn(specs))
-            }
-        } else {
-            None
-        };
+                None
+            };
         ret.wal = Some(Wal::from_v8_multi_lane(multi_lane)?);
         *ret.v8_multi_lane_incremental_seal.lock() = incremental_seal;
         ret.wal_v8_reservation_owner = lane0_owner;
         ret.wal_path = lane0_path;
+        ret.recovered_recorded_at = recovered_recorded_at;
+        ret.rebuild_bloom();
+
+        Ok((ret, max_commit_ts))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_v8_multi_lane_incremental_seal_for_test(&self) -> bool {
+        self.v8_multi_lane_incremental_seal.lock().is_some()
+    }
+
+    /// Replay a frozen multi-lane V9 generation strictly against each lane's
+    /// persisted [`crate::pitr::manifest::LogicalFrozenBoundary`] without
+    /// requiring a `.seal` sidecar.
+    #[cfg(unix)]
+    pub(crate) fn recover_from_v9_multi_lane_frozen(
+        id: usize,
+        vlog_enabled: bool,
+        lanes: &[(
+            PathBuf,
+            crate::pitr::manifest::LogicalFrozenBoundary,
+            crate::wal::v9::WalV9Header,
+        )],
+        limits: crate::pitr::WalV5Limits,
+    ) -> Result<(Self, u64)> {
+        let mut ret = Self::create(id, vlog_enabled);
+        let mut max_commit_ts = 0_u64;
+        let mut recovered_recorded_at: Option<crate::pitr::RecordedAt> = None;
+        for (wal_path, frozen_boundary, expected_header) in lanes {
+            max_commit_ts = max_commit_ts.max(frozen_boundary.active.last_commit_ts);
+            let lane_recorded_at = crate::wal::v8::install::replay_frozen_v9_batches(
+                wal_path,
+                *frozen_boundary,
+                *expected_header,
+                limits,
+                |batch| {
+                    max_commit_ts = max_commit_ts.max(batch.commit_ts);
+                    ret.apply_recovered_batch(batch)
+                },
+            )?;
+            if let Some(current) = lane_recorded_at {
+                recovered_recorded_at =
+                    Some(recovered_recorded_at.map_or(current, |prev| prev.max(current)));
+            }
+        }
         ret.recovered_recorded_at = recovered_recorded_at;
         ret.rebuild_bloom();
 

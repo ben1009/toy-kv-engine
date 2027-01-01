@@ -2968,6 +2968,19 @@ impl WalV8ParallelCoordinator {
         mode: WalV8ProgressMode,
         max_inflight_tickets: usize,
     ) -> Result<Self> {
+        self.with_progress_mode_and_max_inflight_tickets_embedded(
+            crate::wal::v9::WalEmbeddedHeader::V8(header),
+            mode,
+            max_inflight_tickets,
+        )
+    }
+
+    pub(crate) fn with_progress_mode_and_max_inflight_tickets_embedded(
+        &self,
+        header: crate::wal::v9::WalEmbeddedHeader,
+        mode: WalV8ProgressMode,
+        max_inflight_tickets: usize,
+    ) -> Result<Self> {
         if self.inner.progress_mode == mode
             && self.inner.max_inflight_tickets == max_inflight_tickets
         {
@@ -2996,7 +3009,7 @@ impl WalV8ParallelCoordinator {
             "v8 progress mode requires a clean recovered frontier"
         );
 
-        Self::new(
+        Self::new_embedded(
             header,
             WalV8ParallelConfig {
                 next_ticket: state.protocol.next_ticket,
@@ -3010,6 +3023,14 @@ impl WalV8ParallelCoordinator {
                 progress_mode: mode,
             },
         )
+    }
+
+    /// Cold read of the latest admitted `recorded_at` timestamp. Called only
+    /// during V9 lightweight freeze after commit admission is stopped and all
+    /// tickets have drained.
+    pub(crate) fn last_recorded_at(&self) -> Option<RecordedAt> {
+        let state = self.inner.state.lock();
+        state.protocol.last_recorded_at
     }
 
     pub(crate) fn completion_queue_capacity(&self) -> usize {
@@ -3185,6 +3206,13 @@ impl WalV8ParallelCoordinator {
     /// image. Source-spool capacity is managed by the caller; preparation
     /// indexes are charged against this coordinator's shared byte window.
     pub(crate) fn new(header: WalV8Header, config: WalV8ParallelConfig) -> Result<Self> {
+        Self::new_embedded(crate::wal::v9::WalEmbeddedHeader::V8(header), config)
+    }
+
+    pub(crate) fn new_embedded(
+        header: crate::wal::v9::WalEmbeddedHeader,
+        config: WalV8ParallelConfig,
+    ) -> Result<Self> {
         ensure!(
             config.max_inflight_tickets > 0,
             "v8 Parallel ticket window must be nonempty"
@@ -3247,7 +3275,7 @@ impl WalV8ParallelCoordinator {
             .then(|| {
                 TicketProgressRing::new(
                     config.max_inflight_tickets,
-                    header.incarnation,
+                    header.incarnation(),
                     physical_header_digest,
                     initial_prefix_digest,
                 )
@@ -3388,7 +3416,7 @@ impl WalV8ParallelCoordinator {
                 hol_diagnostics_enabled: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(feature = "bench")]
                 profile: arc_swap::ArcSwapOption::empty(),
-                segment_incarnation: header.incarnation,
+                segment_incarnation: header.incarnation(),
                 physical_header_digest,
                 initial_prefix_digest,
                 max_inflight_tickets: config.max_inflight_tickets,

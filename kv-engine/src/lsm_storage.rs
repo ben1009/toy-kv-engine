@@ -2999,6 +2999,20 @@ struct PendingV8ArchiveItem {
     verified_live_v8: Option<crate::pitr::archiver::VerifiedLiveV8ArchiveDigests>,
 }
 
+/// Frozen multi-lane V9 generation queued asynchronously for streaming archive
+/// (consumer lands in RFC 042 PR 5).
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+struct PendingV9ArchiveGeneration {
+    lane0_segment_id: u64,
+    lanes: Vec<(
+        u8,
+        u64,
+        PathBuf,
+        crate::pitr::manifest::LogicalFrozenBoundary,
+    )>,
+}
+
 #[cfg(target_os = "linux")]
 enum AcquirePermitOutcome {
     Acquired(V8ArchiveQueuePermit),
@@ -3028,6 +3042,7 @@ impl Drop for V8ArchiveQueuePermit {
 #[cfg(target_os = "linux")]
 struct PitrBackgroundArchiveState {
     queue: std::collections::VecDeque<PendingV8ArchiveItem>,
+    v9_frozen_queue: std::collections::VecDeque<PendingV9ArchiveGeneration>,
     in_flight_segment_id: Option<u64>,
     reserved_permits: usize,
     max_queue_len: usize,
@@ -3059,6 +3074,7 @@ impl PitrBackgroundArchiveWorker {
             shared: Arc::new((
                 Mutex::new(PitrBackgroundArchiveState {
                     queue: std::collections::VecDeque::new(),
+                    v9_frozen_queue: std::collections::VecDeque::new(),
                     in_flight_segment_id: None,
                     reserved_permits: 0,
                     max_queue_len: max_queue_len.max(1),
@@ -3097,8 +3113,36 @@ impl PitrBackgroundArchiveWorker {
     fn is_idle(&self) -> bool {
         let state = self.shared.0.lock();
         state.queue.is_empty()
+            && state.v9_frozen_queue.is_empty()
             && state.in_flight_segment_id.is_none()
             && state.reserved_permits == 0
+    }
+
+    fn enqueue_v9_frozen_generation(
+        &self,
+        generation: PendingV9ArchiveGeneration,
+    ) -> Result<usize> {
+        let (lock, cvar) = &*self.shared;
+        let mut state = lock.lock();
+        if state.stop {
+            anyhow::bail!("PITR background archive worker is shutting down");
+        }
+        let already_present = state
+            .v9_frozen_queue
+            .iter()
+            .any(|g| g.lane0_segment_id == generation.lane0_segment_id);
+        if !already_present {
+            state.v9_frozen_queue.push_back(generation);
+        }
+        let depth = state.v9_frozen_queue.len();
+        cvar.notify_all();
+
+        Ok(depth)
+    }
+
+    #[cfg(test)]
+    fn pending_v9_generation_count(&self) -> usize {
+        self.shared.0.lock().v9_frozen_queue.len()
     }
 
     fn contains_segment(&self, segment_id: u64) -> bool {
@@ -4604,7 +4648,11 @@ impl KvEngine {
             .active_boundary
             .ok_or_else(|| anyhow!("v8 admission requires a manifest Active boundary"))?;
         ensure!(
-            expected.wal_format == crate::pitr::manifest::PitrWalFormat::V8
+            matches!(
+                expected.wal_format,
+                crate::pitr::manifest::PitrWalFormat::V8 | crate::pitr::manifest::PitrWalFormat::V9
+            ) && (expected.wal_format != crate::pitr::manifest::PitrWalFormat::V9
+                || state.wal_lane_count > 1)
                 && state.active_segment_id == Some(expected.segment_id)
                 && state.timeline_id == Some(expected.timeline_id)
                 && state.archive_epoch_id == Some(expected.archive_epoch_id),
@@ -6676,10 +6724,25 @@ impl KvEngine {
                         .context("reconcile multi-lane PITR reclamation during resume")?;
                 }
             }
-            if state.mode == crate::pitr::manifest::PitrMode::PublicationUncertain
-                || state.obligations.values().any(|obligation| {
+            let is_v9_multi_lane = state
+                .lane_boundaries
+                .get(&0)
+                .is_some_and(|b| b.wal_format == crate::pitr::manifest::PitrWalFormat::V9);
+            let has_blocking_obligation = state.obligations.values().any(|obligation| {
+                if is_v9_multi_lane {
+                    !matches!(
+                        obligation.state,
+                        crate::pitr::manifest::ObligationState::Frozen
+                            | crate::pitr::manifest::ObligationState::Archiving
+                            | crate::pitr::manifest::ObligationState::Reclaimable
+                    )
+                } else {
                     obligation.state != crate::pitr::manifest::ObligationState::Reclaimable
-                })
+                }
+            });
+            if state.mode == crate::pitr::manifest::PitrMode::PublicationUncertain
+                || (is_v9_multi_lane && state.v9_pending_switch_plan.is_some())
+                || has_blocking_obligation
             {
                 return Ok(crate::pitr::api::PitrResumeOutcome::ReconciliationRequired(
                     crate::pitr::api::PitrArchiveError {
@@ -10286,6 +10349,15 @@ impl KvEngine {
             #[cfg(not(feature = "bench"))]
             let barrier_wait_ns = 0_u64;
             if state.wal_lane_count >= 2 {
+                if state
+                    .lane_boundaries
+                    .get(&0)
+                    .is_some_and(|b| b.wal_format == crate::pitr::manifest::PitrWalFormat::V9)
+                {
+                    anyhow::bail!(
+                        "V9 recovery point archival requires streaming archive (RFC 042 PR 5)"
+                    );
+                }
                 let mut admitted_reopened = false;
                 let Some(prepared) = self.seal_rotate_v8_multi_lane_locked(
                     None,
@@ -10880,6 +10952,11 @@ impl KvEngine {
         self.pitr_archiver.lock().is_some() || self.pitr_archive_in_flight.load(Ordering::Acquire)
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn pending_v9_archive_generation_count_for_test(&self) -> usize {
+        self.pitr_archive_worker.pending_v9_generation_count()
+    }
+
     #[cfg(target_os = "linux")]
     fn run_pitr_maintenance_background(
         &self,
@@ -10914,9 +10991,15 @@ impl KvEngine {
             {
                 return Ok(());
             }
-            if state.obligations.values().any(|obligation| {
-                obligation.state == crate::pitr::manifest::ObligationState::Sealing
-            }) {
+            if state.v9_pending_switch_plan.is_some()
+                || state.obligations.values().any(|obligation| {
+                    matches!(
+                        obligation.state,
+                        crate::pitr::manifest::ObligationState::Sealing
+                            | crate::pitr::manifest::ObligationState::Freezing
+                    )
+                })
+            {
                 return Ok(());
             }
             ensure!(
@@ -11028,8 +11111,13 @@ impl KvEngine {
             && post_state.mode == crate::pitr::manifest::PitrMode::Enabled
             && post_state.wal_lane_count >= 2
             && post_state.active_segment_id == Some(expected_lane0_segment_id)
+            && post_state.v9_pending_switch_plan.is_none()
             && !post_state.obligations.values().any(|obligation| {
-                obligation.state == crate::pitr::manifest::ObligationState::Sealing
+                matches!(
+                    obligation.state,
+                    crate::pitr::manifest::ObligationState::Sealing
+                        | crate::pitr::manifest::ObligationState::Freezing
+                )
             })
     }
 
@@ -11080,10 +11168,15 @@ impl KvEngine {
             "coordinated multi-lane rotation requires enabled multi-lane PITR"
         );
         ensure!(
-            !initial_state.obligations.values().any(|obligation| {
-                obligation.state == crate::pitr::manifest::ObligationState::Sealing
-            }),
-            "multi-lane PITR rotation cannot start while a Sealing obligation is pending"
+            initial_state.v9_pending_switch_plan.is_none()
+                && !initial_state.obligations.values().any(|obligation| {
+                    matches!(
+                        obligation.state,
+                        crate::pitr::manifest::ObligationState::Sealing
+                            | crate::pitr::manifest::ObligationState::Freezing
+                    )
+                }),
+            "multi-lane PITR rotation cannot start while a Sealing or Freezing obligation is pending"
         );
         let sequencer = self
             .inner
@@ -11094,6 +11187,54 @@ impl KvEngine {
             sequencer.commit_admission_is_open(),
             "multi-lane PITR rotation requires open commit admission"
         );
+        if initial_state
+            .lane_boundaries
+            .get(&0)
+            .is_some_and(|b| b.wal_format == crate::pitr::manifest::PitrWalFormat::V9)
+        {
+            let mut admitted_reopened = false;
+            let Some(pending_v9) = self.rotate_v9_multi_lane_locked(
+                expected_memtable,
+                allow_lifecycle_closing,
+                false,
+                true,
+                &mut admitted_reopened,
+                _barrier_wait_ns,
+            )?
+            else {
+                return Ok(false);
+            };
+            #[cfg(feature = "bench")]
+            let _lane0_segment_id = pending_v9.lane0_segment_id;
+            match self
+                .pitr_archive_worker
+                .enqueue_v9_frozen_generation(pending_v9)
+            {
+                Ok(queue_depth) => {
+                    #[cfg(feature = "bench")]
+                    self.inner
+                        .rotation_flush_stall
+                        .annotate_last_rotation_archive_enqueue(
+                            _lane0_segment_id,
+                            true,
+                            u64::try_from(queue_depth).unwrap_or(u64::MAX),
+                            0,
+                        );
+                    #[cfg(not(feature = "bench"))]
+                    let _ = queue_depth;
+                }
+                Err(error) => {
+                    log::warn!(
+                        "failed to enqueue frozen multi-lane V9 generation for background archival; \
+                         MANIFEST remains authoritative for PR 5 streaming archiver: {error:#}"
+                    );
+                }
+            }
+            drop(_barrier);
+            drop(_barrier_trace);
+            self.inner.notify_background_flush_worker();
+            return Ok(true);
+        }
         let mut admitted_reopened = false;
         let Some(prepared) = self.seal_rotate_v8_multi_lane_locked(
             expected_memtable,
@@ -12510,6 +12651,947 @@ impl KvEngine {
     }
 
     #[cfg(target_os = "linux")]
+    fn rotate_v9_multi_lane_locked(
+        &self,
+        expected_memtable: Option<&Arc<MemTable>>,
+        allow_lifecycle_closing: bool,
+        already_stopped_admission: bool,
+        resume_admission_on_success: bool,
+        admission_reopened: &mut bool,
+        barrier_wait_ns: u64,
+    ) -> Result<Option<PendingV9ArchiveGeneration>> {
+        #[cfg(not(feature = "bench"))]
+        let _ = barrier_wait_ns;
+        use crate::pitr::manifest::{
+            ActiveBoundary, LogicalFrozenBoundary, ObligationState, PersistedChainAnchor,
+            PersistedCommitAnchor, PersistedRecordedAt, PitrManifestRecord, PitrMode,
+            PitrWalFormat, V9FreezeStartEntry, V9GenerationInstalledEntry, V9LaneSuccessorPlan,
+            V9SuccessorSwitchPlan,
+        };
+        use crate::pitr::{
+            ArchiveChainAnchor, ArchiveEpochId, SegmentAnchorV9, SegmentId, TimelineId,
+        };
+        use crate::wal::v7::admission::WalV7SuccessorReservation;
+        use crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE;
+        use crate::wal::v8::install::{
+            create_empty_active_v9_image, recover_and_install_active_v9,
+        };
+        use crate::wal::v8::leader::v8_new_segment_header_flags_for_requested;
+        use crate::wal::v8::multi_lane::{lane_dir_for_lane, lane_wal_path};
+        use crate::wal::v9::{
+            LogicalSegmentAnchor, PinnedV9WalFile, WAL_V9_FRAME_LEN, WAL_V9_HEADER_KNOWN_FLAGS,
+            WAL_V9_HEADER_LEN, WalV9Header,
+        };
+
+        struct PreparedV9Lane {
+            lane_id: u8,
+            segment_id: u64,
+            successor_segment_id: u64,
+            wal_path: PathBuf,
+            pinned_wal: PinnedV9WalFile,
+            image_owner: Arc<crate::wal::v7::admission::WalV7ReservationOwner>,
+            active_boundary: ActiveBoundary,
+            frozen_boundary: LogicalFrozenBoundary,
+            successor_header: WalV9Header,
+            successor_active_boundary: ActiveBoundary,
+            successor_reservation: Option<WalV7SuccessorReservation>,
+        }
+
+        if let Some(exp) = expected_memtable
+            && !Arc::ptr_eq(&self.inner.state.load().memtable, exp)
+        {
+            return Ok(None);
+        }
+        if !allow_lifecycle_closing {
+            self.inner.lifecycle.ensure_open()?;
+        }
+        if let Some(exp) = expected_memtable
+            && !Arc::ptr_eq(&self.inner.state.load().memtable, exp)
+        {
+            return Ok(None);
+        }
+        ensure!(
+            !self.pitr_publication_unknown.load(Ordering::Acquire),
+            "multi-lane V9 rotation cannot resume an unknown manifest transition; reopen the database first"
+        );
+        let initial_state = self.pitr_manifest_state.lock().clone();
+        ensure!(
+            initial_state.mode == PitrMode::Enabled
+                && initial_state.wal_lane_count >= 2
+                && initial_state.v9_pending_switch_plan.is_none()
+                && !initial_state.obligations.values().any(|ob| matches!(
+                    ob.state,
+                    ObligationState::Sealing | ObligationState::Freezing
+                )),
+            "multi-lane V9 rotation requires an enabled, unblocked V9 PITR epoch"
+        );
+        let sequencer = self
+            .inner
+            .mvcc
+            .as_ref()
+            .ok_or_else(|| anyhow!("multi-lane V9 rotation requires MVCC"))?;
+        if !already_stopped_admission {
+            ensure!(
+                sequencer.commit_admission_is_open(),
+                "multi-lane V9 rotation requires open commit admission"
+            );
+        }
+        let active_memtable = self.inner.state.load().memtable.clone();
+        if expected_memtable.is_some_and(|exp| !Arc::ptr_eq(&active_memtable, exp)) {
+            return Ok(None);
+        }
+        ensure!(
+            active_memtable.is_v8_multi_lane(),
+            "active memtable no longer uses a multi-lane embedded WAL"
+        );
+        let lane0_segment_id = initial_state
+            .lane_boundaries
+            .get(&0)
+            .ok_or_else(|| anyhow!("multi-lane V9 PITR state is missing lane 0 boundary"))?
+            .segment_id;
+
+        struct MultiLaneRotationFlightGuard {
+            inner: Arc<LsmStorageInner>,
+            flight: Arc<MultiLaneRotationFlight>,
+            finished: bool,
+        }
+        impl MultiLaneRotationFlightGuard {
+            fn complete(&mut self, outcome: std::result::Result<(), String>) {
+                if self.finished {
+                    return;
+                }
+                self.finished = true;
+                *self.flight.state.lock() = Some(outcome);
+                let mut slot = self.inner.multi_lane_rotation_flight.lock();
+                if slot
+                    .as_ref()
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &self.flight))
+                {
+                    *slot = None;
+                }
+                drop(slot);
+                self.flight.condvar.notify_all();
+                self.flight.async_notify.notify_waiters();
+            }
+        }
+        impl Drop for MultiLaneRotationFlightGuard {
+            fn drop(&mut self) {
+                if !self.finished {
+                    self.complete(Err(
+                        "multi-lane V9 WAL rotation ended unexpectedly".to_string()
+                    ));
+                }
+            }
+        }
+
+        // Step 1: Register flight guard and stop commit admission.
+        let flight = Arc::new(MultiLaneRotationFlight {
+            memtable_id: active_memtable.id(),
+            state: Mutex::new(None),
+            condvar: parking_lot::Condvar::new(),
+            async_notify: tokio::sync::Notify::new(),
+        });
+        *self.inner.multi_lane_rotation_flight.lock() = Some(Arc::clone(&flight));
+        let mut flight_guard = MultiLaneRotationFlightGuard {
+            inner: Arc::clone(&self.inner),
+            flight,
+            finished: false,
+        };
+        if !already_stopped_admission {
+            #[cfg(feature = "bench")]
+            let _stop_adm_guard = self
+                .inner
+                .rotation_flush_stall
+                .start_phase(crate::rotation_flush_stall::StallPhaseId::PitrStopAdmissionCapture);
+            let stop_res = sequencer.stop_commit_admission_and_capture();
+            #[cfg(feature = "bench")]
+            drop(_stop_adm_guard);
+            if let Err(error) = stop_res {
+                flight_guard.complete(Err(format!("{error:#}")));
+                return Err(error);
+            }
+            #[cfg(feature = "bench")]
+            self.inner.rotation_flush_stall.begin_admission_stopped();
+        }
+
+        let result = (|| -> Result<PendingV9ArchiveGeneration> {
+            #[cfg(feature = "bench")]
+            let _seal_total_start = std::time::Instant::now();
+            #[cfg(feature = "bench")]
+            let _seal_total_guard = self
+                .inner
+                .rotation_flush_stall
+                .start_phase(crate::rotation_flush_stall::StallPhaseId::V8SealTotal);
+            #[cfg(feature = "bench")]
+            let mut _persist_manifest_elapsed = Duration::ZERO;
+            #[cfg(feature = "bench")]
+            let mut _truncate_sync_wal_elapsed = Duration::ZERO;
+
+            #[cfg(test)]
+            self.inner
+                .v8_multi_lane_rotation_count
+                .fetch_add(1, Ordering::Relaxed);
+
+            // Step 2: Drain all admitted tickets and acquire rotation locks.
+            let multi_lane = active_memtable
+                .v8_multi_lane()
+                .ok_or_else(|| anyhow!("active memtable is missing MultiLaneV8Wal"))?;
+            ensure!(
+                multi_lane.wal_format() == PitrWalFormat::V9,
+                "rotate_v9_multi_lane_locked requires a V9 multi-lane WAL"
+            );
+            #[cfg(feature = "bench")]
+            let _sync_wal_guard = self
+                .inner
+                .rotation_flush_stall
+                .start_phase(crate::rotation_flush_stall::StallPhaseId::V8SealSyncWal);
+            multi_lane.sync_all()?;
+            #[cfg(feature = "bench")]
+            drop(_sync_wal_guard);
+
+            #[cfg(feature = "bench")]
+            let _rot_scope = self
+                .inner
+                .rotation_flush_stall
+                .enter_rotation_scope(lane0_segment_id);
+            #[cfg(feature = "bench")]
+            let _wait_state_t0 = std::time::Instant::now();
+            #[cfg(feature = "bench")]
+            let _wait_state_guard = self
+                .inner
+                .rotation_flush_stall
+                .start_phase(crate::rotation_flush_stall::StallPhaseId::V8SealWaitStateLock);
+            let (_state_trace, state_lock) = lock_state!(
+                self.inner.rotation_flush_stall,
+                self.inner.state_lock,
+                crate::rotation_flush_stall::LockHolderId::SealRotateMultiLane
+            );
+            #[cfg(feature = "bench")]
+            let _wait_state_elapsed = _wait_state_t0.elapsed();
+            #[cfg(feature = "bench")]
+            drop(_wait_state_guard);
+            #[cfg(feature = "bench")]
+            let _wait_mt_guard = self.inner.rotation_flush_stall.start_phase(
+                crate::rotation_flush_stall::StallPhaseId::V8SealWaitActiveMemtableLock,
+            );
+            let active_memtable_guard = self.inner.active_memtable_lock.write();
+            #[cfg(feature = "bench")]
+            drop(_wait_mt_guard);
+            ensure!(
+                Arc::ptr_eq(&self.inner.state.load().memtable, &active_memtable),
+                "multi-lane V9 freeze source changed before freezing"
+            );
+            let state = self.pitr_manifest_state.lock().clone();
+            let lane_count = state.wal_lane_count;
+            ensure!(
+                lane_count >= 2 && lane_count == multi_lane.lane_count(),
+                "multi-lane V9 lane count mismatch during coordinated rotation"
+            );
+            let max_segment_bytes = state
+                .config
+                .as_ref()
+                .ok_or_else(|| anyhow!("multi-lane V9 PITR state is missing configuration"))?
+                .max_segment_bytes;
+            let archive_epoch_id = state
+                .archive_epoch_id
+                .ok_or_else(|| anyhow!("multi-lane V9 PITR state is missing archive_epoch_id"))?;
+            let successor_base = state.next_segment_id;
+            let next_segment_id_after = successor_base
+                .checked_add(u64::from(lane_count))
+                .ok_or_else(|| anyhow!("multi-lane V9 PITR segment ID exhausted"))?;
+            let lane0_res_owner = multi_lane
+                .lane(0)?
+                .reservation_owner()
+                .ok_or_else(|| anyhow!("lane 0 is missing its reservation owner"))?;
+            let retained_resources = lane0_res_owner
+                .image_owner()
+                .retained_resources()
+                .ok_or_else(|| anyhow!("lane 0 is missing its retained resource ledger"))?;
+            for lane_id in 0..lane_count {
+                let res_owner = multi_lane
+                    .lane(lane_id)?
+                    .reservation_owner()
+                    .ok_or_else(|| anyhow!("lane {lane_id} is missing its reservation owner"))?;
+                let lane_resources =
+                    res_owner
+                        .image_owner()
+                        .retained_resources()
+                        .ok_or_else(|| {
+                            anyhow!("lane {lane_id} is missing its retained resource ledger")
+                        })?;
+                ensure!(
+                    Arc::ptr_eq(&retained_resources, &lane_resources),
+                    "lane {lane_id} does not share the multi-lane V9 retained resource ledger"
+                );
+            }
+            let wal_v8_config = match self.inner.wal_io_mode {
+                crate::wal::WalIoMode::Parallel => self.inner.wal_v8_requested_config()?,
+                crate::wal::WalIoMode::Leader => {
+                    crate::wal::v8::leader::WalV8RequestedConfig::default()
+                }
+            };
+            let successor_image_len = u64::try_from(WAL_V9_HEADER_LEN + WAL_V9_FRAME_LEN)?;
+            ensure!(
+                successor_image_len <= max_segment_bytes,
+                "v9 segment limit cannot hold an empty multi-lane successor image"
+            );
+
+            // Step 3: Stop & drain async extent preallocation tasks on old lanes.
+            active_memtable.quiesce_v8_wal_extent_preparation();
+
+            // Step 4: Capture terminal frontiers strictly from in-memory state,
+            // pin each WAL FD, and compute O(1) LogicalSegmentAnchor + SegmentAnchorV9.
+            #[cfg(feature = "bench")]
+            let _prepare_t0 = std::time::Instant::now();
+            #[cfg(feature = "bench")]
+            let _prepare_guard = self
+                .inner
+                .rotation_flush_stall
+                .start_phase(crate::rotation_flush_stall::StallPhaseId::V8SealPrepare);
+            let snapshots = multi_lane.terminal_v9_freeze_snapshots()?;
+            let successor_memtable_id = self.inner.next_sst_id();
+            let mut max_entry: Option<(u64, u64, crate::pitr::RecordedAt)> = None;
+            let mut prepared_lanes = Vec::with_capacity(usize::from(lane_count));
+            for lane_id in 0..lane_count {
+                let owner = multi_lane.lane(lane_id)?;
+                let res_owner = owner
+                    .reservation_owner()
+                    .ok_or_else(|| anyhow!("lane {lane_id} is missing its reservation owner"))?;
+                let image_owner = res_owner.image_owner();
+                let (empty_boundary, active_boundary, terminal_frontier_digest, last_recorded_at) =
+                    *snapshots
+                        .get(&lane_id)
+                        .ok_or_else(|| anyhow!("missing V9 freeze snapshot for lane {lane_id}"))?;
+                let prev_persisted_boundary = *state
+                    .lane_boundaries
+                    .get(&lane_id)
+                    .ok_or_else(|| anyhow!("missing persisted boundary for lane {lane_id}"))?;
+                ensure!(
+                    active_boundary.wal_format == PitrWalFormat::V9
+                        && prev_persisted_boundary.same_segment_identity(&active_boundary),
+                    "V9 lane {lane_id} Active boundary identity mismatch"
+                );
+                let segment_id = active_boundary.segment_id;
+                let successor_segment_id = successor_base
+                    .checked_add(u64::from(lane_id))
+                    .ok_or_else(|| anyhow!("multi-lane V9 successor segment ID overflow"))?;
+                let predecessor =
+                    *state
+                        .lane_predecessor_anchors
+                        .get(&lane_id)
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "multi-lane V9 PITR state is missing lane {lane_id} predecessor"
+                            )
+                        })?;
+                let lane_dir = lane_dir_for_lane(
+                    &self.inner.path,
+                    &self.inner.options.wal_v8_lane_dirs,
+                    lane_id,
+                );
+                let wal_path = lane_wal_path(
+                    &self.inner.path,
+                    &self.inner.options.wal_v8_lane_dirs,
+                    lane_id,
+                    segment_id,
+                );
+                let successor_wal_path = lane_wal_path(
+                    &self.inner.path,
+                    &self.inner.options.wal_v8_lane_dirs,
+                    lane_id,
+                    successor_segment_id,
+                );
+                ensure!(
+                    !successor_wal_path.try_exists()?,
+                    "multi-lane V9 successor WAL already exists for lane {lane_id}: {}",
+                    successor_wal_path.display()
+                );
+
+                let expected_header = WalV9Header {
+                    timeline_id: TimelineId(active_boundary.timeline_id),
+                    archive_epoch_id: ArchiveEpochId(active_boundary.archive_epoch_id),
+                    segment_id: SegmentId(segment_id),
+                    predecessor: predecessor.to_archive_chain_anchor(),
+                    incarnation: active_boundary.incarnation,
+                    flags: active_boundary.wal_header_flags,
+                    lane_id: active_boundary.lane_id,
+                    lane_count: active_boundary.lane_count,
+                };
+                ensure!(
+                    empty_boundary.prefix_digest == expected_header.initial_prefix_digest()?,
+                    "multi-lane V9 empty boundary disagrees with header prefix on lane {lane_id}"
+                );
+                let pinned_wal = PinnedV9WalFile::open_and_pin(&wal_path, &expected_header)?;
+                let (pinned_dev, pinned_ino) = pinned_wal.device_inode();
+                image_owner.validate_image(pinned_dev, pinned_ino)?;
+
+                let sealed_end = active_boundary
+                    .durable_end
+                    .checked_add(WAL_V9_FRAME_LEN as u64)
+                    .ok_or_else(|| anyhow!("multi-lane V9 sealed image length overflows"))?;
+                ensure!(
+                    owner.image_len()? == sealed_end,
+                    "multi-lane V9 lane {lane_id} image does not end after terminal FRONTIER"
+                );
+                ensure!(
+                    sealed_end <= max_segment_bytes,
+                    "multi-lane V9 lane {lane_id} sealed image exceeds segment limit"
+                );
+                let logical_anchor = LogicalSegmentAnchor {
+                    segment_id,
+                    incarnation: active_boundary.incarnation,
+                    ticket_end: active_boundary.ticket_end,
+                    durable_end: active_boundary.durable_end,
+                    last_commit_ts: active_boundary.last_commit_ts,
+                    prefix_digest: active_boundary.prefix_digest,
+                    terminal_frontier_digest,
+                };
+                let logical_anchor_digest =
+                    expected_header.logical_anchor_digest(&logical_anchor)?;
+                let frozen_boundary = LogicalFrozenBoundary {
+                    active: active_boundary,
+                    sealed_end,
+                    terminal_frontier_digest,
+                    logical_anchor_digest,
+                };
+                frozen_boundary.verify_digest(predecessor)?;
+
+                if active_boundary.ticket_end != 0 {
+                    let recorded_at = last_recorded_at.ok_or_else(|| {
+                        anyhow!(
+                            "non-empty V9 lane {lane_id} segment {segment_id} is missing recorded_at"
+                        )
+                    })?;
+                    if max_entry
+                        .is_none_or(|(_, max_ts, _)| active_boundary.last_commit_ts > max_ts)
+                    {
+                        max_entry = Some((segment_id, active_boundary.last_commit_ts, recorded_at));
+                    }
+                }
+
+                let mut successor_incarnation = [0_u8; 16];
+                rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut successor_incarnation);
+                ensure!(
+                    successor_incarnation != [0; 16]
+                        && successor_incarnation != active_boundary.incarnation,
+                    "generated multi-lane V9 successor incarnation is invalid"
+                );
+                let successor_flags = (v8_new_segment_header_flags_for_requested(
+                    crate::wal::WalIoMode::Parallel,
+                    &wal_v8_config,
+                    lane_dir,
+                ) | WAL_V8_HEADER_FLAG_MULTI_LANE)
+                    & WAL_V9_HEADER_KNOWN_FLAGS;
+                let successor_header = WalV9Header {
+                    timeline_id: TimelineId(active_boundary.timeline_id),
+                    archive_epoch_id: ArchiveEpochId(active_boundary.archive_epoch_id),
+                    segment_id: SegmentId(successor_segment_id),
+                    predecessor: ArchiveChainAnchor::LogicalSegmentV9(SegmentAnchorV9 {
+                        segment_id: SegmentId(segment_id),
+                        logical_anchor_digest,
+                    }),
+                    incarnation: successor_incarnation,
+                    flags: successor_flags,
+                    lane_id,
+                    lane_count,
+                };
+                let successor_active_boundary = ActiveBoundary {
+                    timeline_id: successor_header.timeline_id.0,
+                    archive_epoch_id: successor_header.archive_epoch_id.0,
+                    segment_id: successor_header.segment_id.0,
+                    incarnation: successor_header.incarnation,
+                    wal_format: PitrWalFormat::V9,
+                    wal_header_flags: successor_header.flags,
+                    lane_id: successor_header.lane_id,
+                    lane_count: successor_header.lane_count,
+                    ticket_end: 0,
+                    durable_end: WAL_V9_HEADER_LEN as u64,
+                    last_commit_ts: 0,
+                    prefix_digest: successor_header.initial_prefix_digest()?,
+                };
+                let successor_spool_reservation =
+                    crate::pitr::segment::filesystem_allocation_reservation(
+                        lane_dir,
+                        successor_image_len,
+                    )?;
+                let successor_reservation = retained_resources.reserve_successor_maintenance(
+                    successor_segment_id,
+                    successor_spool_reservation,
+                )?;
+
+                prepared_lanes.push(PreparedV9Lane {
+                    lane_id,
+                    segment_id,
+                    successor_segment_id,
+                    wal_path,
+                    pinned_wal,
+                    image_owner,
+                    active_boundary,
+                    frozen_boundary,
+                    successor_header,
+                    successor_active_boundary,
+                    successor_reservation: Some(successor_reservation),
+                });
+            }
+            #[cfg(feature = "bench")]
+            let _prepare_elapsed = _prepare_t0.elapsed();
+            #[cfg(feature = "bench")]
+            drop(_prepare_guard);
+
+            // Step 5: Persist advanced Active boundaries + coordinated
+            // V9FreezeStarted (with deterministic switch plan) BEFORE
+            // truncating any WAL file.
+            let mut freeze_records = Vec::with_capacity(usize::from(lane_count) + 1);
+            for lane in &prepared_lanes {
+                let previous = state.lane_boundaries[&lane.lane_id];
+                if lane.active_boundary != previous {
+                    freeze_records.push(PitrManifestRecord::LaneActiveBoundaryAdvanced {
+                        boundary: lane.active_boundary,
+                    });
+                }
+            }
+            let freeze_entries: BTreeMap<u8, V9FreezeStartEntry> = prepared_lanes
+                .iter()
+                .map(|lane| {
+                    (
+                        lane.lane_id,
+                        V9FreezeStartEntry {
+                            segment_id: lane.segment_id,
+                            frozen_boundary: lane.frozen_boundary,
+                        },
+                    )
+                })
+                .collect();
+            let switch_plan = V9SuccessorSwitchPlan {
+                successor_memtable_id,
+                successor_base_segment_id: successor_base,
+                lanes: prepared_lanes
+                    .iter()
+                    .map(|lane| {
+                        (
+                            lane.lane_id,
+                            V9LaneSuccessorPlan {
+                                lane_id: lane.lane_id,
+                                frozen_segment_id: lane.segment_id,
+                                successor_segment_id: lane.successor_segment_id,
+                                successor_incarnation: lane.successor_header.incarnation,
+                                successor_header_flags: lane.successor_header.flags,
+                            },
+                        )
+                    })
+                    .collect(),
+            };
+            let freeze_started = PitrManifestRecord::V9FreezeStarted {
+                lanes: freeze_entries,
+                switch_plan: switch_plan.clone(),
+            };
+            freeze_records.push(freeze_started);
+            let freezing_state = crate::pitr::manifest::replay_pitr_records(
+                std::iter::once(PitrManifestRecord::Snapshot(Box::new(state.clone())))
+                    .chain(freeze_records.iter().cloned()),
+            )?;
+            #[cfg(feature = "bench")]
+            let _persist_started_t0 = std::time::Instant::now();
+            #[cfg(feature = "bench")]
+            let _persist_started_guard = self
+                .inner
+                .rotation_flush_stall
+                .start_phase(crate::rotation_flush_stall::StallPhaseId::V8SealPersistStarted);
+            self.persist_pitr_lifecycle_with_state_guard(
+                &freeze_records,
+                freezing_state.clone(),
+                &state_lock,
+            )?;
+            #[cfg(feature = "bench")]
+            {
+                drop(_persist_started_guard);
+                _persist_manifest_elapsed =
+                    _persist_manifest_elapsed.saturating_add(_persist_started_t0.elapsed());
+            }
+            for lane in &mut prepared_lanes {
+                let res = lane
+                    .successor_reservation
+                    .take()
+                    .ok_or_else(|| anyhow!("missing V9 successor reservation"))?;
+                retained_resources.retain_pending_successor(lane.successor_segment_id, res)?;
+            }
+            #[cfg(feature = "chaos-testing")]
+            crate::chaos::failpoint::fail_point!("pitr.v9_multi_lane_after_freeze_started", |_| {
+                Err(anyhow!(
+                    "injected multi-lane V9 failure after V9FreezeStarted"
+                ))
+            });
+
+            // Step 6: Truncate & fsync every frozen WAL via its verified
+            // identity guard (fails closed if len < sealed_end).
+            #[cfg(feature = "bench")]
+            let _trunc_sync_t0 = std::time::Instant::now();
+            #[cfg(feature = "bench")]
+            let _trunc_sync_guard = self
+                .inner
+                .rotation_flush_stall
+                .start_phase(crate::rotation_flush_stall::StallPhaseId::V8SealTruncateSyncWal);
+            for lane in &prepared_lanes {
+                let (pinned_dev, pinned_ino) = lane.pinned_wal.device_inode();
+                lane.pinned_wal.truncate_and_sync_to_sealed_end(
+                    &lane.wal_path,
+                    lane.frozen_boundary.sealed_end,
+                )?;
+                lane.image_owner.validate_image(pinned_dev, pinned_ino)?;
+            }
+            self.inner.sync_multi_lane_dirs(lane_count)?;
+            #[cfg(feature = "bench")]
+            {
+                drop(_trunc_sync_guard);
+                _truncate_sync_wal_elapsed =
+                    _truncate_sync_wal_elapsed.saturating_add(_trunc_sync_t0.elapsed());
+            }
+            #[cfg(feature = "chaos-testing")]
+            crate::chaos::failpoint::fail_point!("pitr.v9_multi_lane_after_truncate_sync", |_| {
+                Err(anyhow!(
+                    "injected multi-lane V9 failure after truncate/sync"
+                ))
+            });
+
+            // Step 7: Transfer frozen image reservations, create empty
+            // successor V9 WALs, and open successor MemTable (0 seal threads).
+            #[cfg(feature = "bench")]
+            let _install_succ_t0 = std::time::Instant::now();
+            #[cfg(feature = "bench")]
+            let _install_succ_guard = self
+                .inner
+                .rotation_flush_stall
+                .start_phase(crate::rotation_flush_stall::StallPhaseId::V8SealInstallSuccessor);
+            multi_lane.release_all_recovery_workspaces();
+            for lane in &prepared_lanes {
+                let lane_owner = multi_lane
+                    .lane(lane.lane_id)?
+                    .reservation_owner()
+                    .ok_or_else(|| {
+                        anyhow!("lane {} is missing its reservation owner", lane.lane_id)
+                    })?;
+                let seal_index_tokens = retained_resources.transfer_sealed_image_reservations(
+                    lane.segment_id,
+                    &lane_owner.image_owner(),
+                )?;
+                drop(seal_index_tokens);
+            }
+            #[cfg(feature = "bench")]
+            let _create_succ_wal_t0 = std::time::Instant::now();
+            #[cfg(feature = "bench")]
+            let _create_succ_wal_guard = self
+                .inner
+                .rotation_flush_stall
+                .start_phase(crate::rotation_flush_stall::StallPhaseId::V8SealCreateSuccessorWal);
+            let mut successor_lanes = Vec::with_capacity(prepared_lanes.len());
+            for lane in &prepared_lanes {
+                let successor_wal_path = lane_wal_path(
+                    &self.inner.path,
+                    &self.inner.options.wal_v8_lane_dirs,
+                    lane.lane_id,
+                    lane.successor_segment_id,
+                );
+                let created_boundary =
+                    create_empty_active_v9_image(&successor_wal_path, lane.successor_header)?;
+                ensure!(
+                    created_boundary == lane.successor_active_boundary,
+                    "created multi-lane V9 successor boundary mismatch on lane {}",
+                    lane.lane_id
+                );
+                let installed = recover_and_install_active_v9(
+                    &successor_wal_path,
+                    &[created_boundary],
+                    lane.successor_header.predecessor,
+                    crate::pitr::LIVE_WAL_V5_LIMITS,
+                    max_segment_bytes,
+                )?;
+                ensure!(
+                    installed.image_len == successor_image_len && installed.next_ticket == 0,
+                    "installed multi-lane V9 successor image is not empty on lane {}",
+                    lane.lane_id
+                );
+                successor_lanes.push((successor_wal_path, installed));
+            }
+            self.inner.sync_multi_lane_dirs(lane_count)?;
+            #[cfg(feature = "bench")]
+            let _create_succ_wal_elapsed = _create_succ_wal_t0.elapsed();
+            #[cfg(feature = "bench")]
+            drop(_create_succ_wal_guard);
+
+            let workspace_bytes = crate::pitr::segment::filesystem_allocation_reservation(
+                &self.inner.path,
+                max_segment_bytes,
+            )?;
+            let allocation_unit =
+                crate::pitr::segment::filesystem_allocation_reservation(&self.inner.path, 1)?;
+            #[cfg(feature = "bench")]
+            let _start_succ_workers_t0 = std::time::Instant::now();
+            #[cfg(feature = "bench")]
+            let _start_succ_workers_guard = self.inner.rotation_flush_stall.start_phase(
+                crate::rotation_flush_stall::StallPhaseId::V8SealStartSuccessorWorkers,
+            );
+            let (new_memtable, recovered_commit_ts) =
+                mem_table::MemTable::recover_from_v8_multi_lane_active(
+                    successor_memtable_id,
+                    self.inner.vlog.is_some(),
+                    successor_lanes,
+                    max_segment_bytes,
+                    wal_v8_config,
+                    self.inner.resolved_wal_v8_worker_count(lane_count)?,
+                    |wal_path, installed| {
+                        let metadata = fs::metadata(wal_path)?;
+                        let allocated = LsmStorageInner::filesystem_allocated_bytes(&metadata)?;
+                        Ok(Arc::new(
+                            crate::wal::v8::resource::WalV8ReservationOwner::new_with_retained_resources(
+                                Arc::clone(&retained_resources),
+                                installed,
+                                allocated,
+                                workspace_bytes,
+                                allocation_unit,
+                            )?,
+                        ))
+                    },
+                )?;
+            #[cfg(feature = "bench")]
+            let _start_succ_workers_elapsed = _start_succ_workers_t0.elapsed();
+            #[cfg(feature = "bench")]
+            drop(_start_succ_workers_guard);
+            ensure!(
+                recovered_commit_ts == 0,
+                "new empty multi-lane V9 successor unexpectedly contains committed batches"
+            );
+            for lane in &prepared_lanes {
+                retained_resources.activate_pending_successor(lane.successor_segment_id)?;
+            }
+            new_memtable.set_write_profile(self.inner.write_profile.clone())?;
+
+            // Step 8: Atomically persist V9GenerationInstalled + NewPitrMemtable,
+            // then switch the active MemTable pointer.
+            let installed_entries: BTreeMap<u8, V9GenerationInstalledEntry> = prepared_lanes
+                .iter()
+                .map(|lane| {
+                    (
+                        lane.lane_id,
+                        V9GenerationInstalledEntry {
+                            segment_id: lane.segment_id,
+                            segment_anchor: PersistedChainAnchor::LogicalSegmentV9 {
+                                segment_id: lane.segment_id,
+                                logical_anchor_digest: lane.frozen_boundary.logical_anchor_digest,
+                            },
+                            successor_active_boundary: lane.successor_active_boundary,
+                        },
+                    )
+                })
+                .collect();
+            let last_recorded_at = max_entry.map(|(_, _, recorded_at)| PersistedRecordedAt {
+                secs: recorded_at.secs,
+                nanos: recorded_at.nanos,
+            });
+            let last_commit_anchor =
+                max_entry.map(
+                    |(segment_id, commit_ts, recorded_at)| PersistedCommitAnchor {
+                        segment_id,
+                        commit_ts,
+                        recorded_at: PersistedRecordedAt {
+                            secs: recorded_at.secs,
+                            nanos: recorded_at.nanos,
+                        },
+                        entry_digest: crate::pitr::commit_time_entry_digest(
+                            crate::pitr::CommitTimeHighWater {
+                                archive_epoch_id: ArchiveEpochId(archive_epoch_id),
+                                segment_id: SegmentId(segment_id),
+                                commit_ts,
+                                recorded_at,
+                                entry_digest: [0; 32],
+                            },
+                        ),
+                    },
+                );
+            let gen_installed = PitrManifestRecord::V9GenerationInstalled {
+                lanes: installed_entries,
+                switch_plan,
+                last_recorded_at,
+                last_commit_anchor,
+            };
+            let installed_state = crate::pitr::manifest::replay_pitr_records([
+                PitrManifestRecord::Snapshot(Box::new(freezing_state)),
+                gen_installed.clone(),
+            ])?;
+            installed_state.validate_for_status()?;
+            let records = [
+                ManifestRecord::Pitr(gen_installed),
+                ManifestRecord::NewPitrMemtable {
+                    id: new_memtable.id(),
+                    segment_id: successor_base,
+                },
+            ];
+            #[cfg(feature = "bench")]
+            let _persist_installed_t0 = std::time::Instant::now();
+            #[cfg(feature = "bench")]
+            let _persist_installed_guard = self
+                .inner
+                .rotation_flush_stall
+                .start_phase(crate::rotation_flush_stall::StallPhaseId::V8SealPersistSealed);
+            let manifest = self
+                .inner
+                .manifest
+                .as_ref()
+                .ok_or_else(|| anyhow!("manifest is not initialized"))?;
+            let length_before = manifest.current_length()?;
+            if let Err(error) = manifest.add_records(&state_lock, &records) {
+                match manifest.revalidate_appended_records(&records, length_before) {
+                    Ok(true) => {
+                        self.pitr_publication_unknown.store(true, Ordering::Release);
+                        *self.inner.pitr_state.lock() = installed_state.clone();
+                        *self.pitr_manifest_state.lock() = installed_state;
+                        return Err(anyhow::Error::new(
+                            PitrManifestPublicationError::PublishedButNotDurable(error),
+                        ));
+                    }
+                    Ok(false) => {
+                        self.pitr_publication_unknown.store(true, Ordering::Release);
+                        return Err(error);
+                    }
+                    Err(revalidation_error) => {
+                        self.pitr_publication_unknown.store(true, Ordering::Release);
+                        return Err(anyhow::Error::new(PitrManifestPublicationError::Unknown {
+                            source: error,
+                            revalidation_error,
+                        }));
+                    }
+                }
+            }
+            #[cfg(feature = "bench")]
+            {
+                drop(_persist_installed_guard);
+                _persist_manifest_elapsed =
+                    _persist_manifest_elapsed.saturating_add(_persist_installed_t0.elapsed());
+            }
+            *self.inner.pitr_state.lock() = installed_state.clone();
+            *self.pitr_manifest_state.lock() = installed_state;
+            self.inner.install_memtable_successor_locked(new_memtable)?;
+            self.inner
+                .pitr_next_segment_id
+                .fetch_max(next_segment_id_after, Ordering::AcqRel);
+            *self.inner.pitr_active_started_at.lock() = None;
+            let pending_v9 = PendingV9ArchiveGeneration {
+                lane0_segment_id,
+                lanes: prepared_lanes
+                    .into_iter()
+                    .map(|lane| {
+                        (
+                            lane.lane_id,
+                            lane.segment_id,
+                            lane.wal_path,
+                            lane.frozen_boundary,
+                        )
+                    })
+                    .collect(),
+            };
+            #[cfg(feature = "bench")]
+            let _install_succ_elapsed = _install_succ_t0.elapsed();
+            #[cfg(feature = "bench")]
+            drop(_install_succ_guard);
+            #[cfg(feature = "bench")]
+            let _seal_total_elapsed = _seal_total_start.elapsed();
+            #[cfg(feature = "bench")]
+            drop(_seal_total_guard);
+            #[cfg(feature = "bench")]
+            {
+                self.inner.rotation_flush_stall.record_rotation_event(
+                    crate::rotation_flush_stall::RotationEventSnapshot {
+                        segment_id: lane0_segment_id,
+                        successor_segment_id: successor_base,
+                        lane_count,
+                        started_offset_ns: 0,
+                        admission_stopped_ns: 0,
+                        seal_wait_state_lock_ns: u64::try_from(_wait_state_elapsed.as_nanos())
+                            .unwrap_or(u64::MAX),
+                        seal_prepare_ns: u64::try_from(_prepare_elapsed.as_nanos())
+                            .unwrap_or(u64::MAX),
+                        seal_read_and_hash_ns: 0,
+                        seal_stage_sidecar_ns: 0,
+                        seal_truncate_sync_wal_ns: u64::try_from(
+                            _truncate_sync_wal_elapsed.as_nanos(),
+                        )
+                        .unwrap_or(u64::MAX),
+                        seal_publish_sidecar_ns: 0,
+                        seal_persist_manifest_ns: u64::try_from(
+                            _persist_manifest_elapsed.as_nanos(),
+                        )
+                        .unwrap_or(u64::MAX),
+                        seal_create_successor_wal_ns: u64::try_from(
+                            _create_succ_wal_elapsed.as_nanos(),
+                        )
+                        .unwrap_or(u64::MAX),
+                        seal_start_successor_workers_ns: u64::try_from(
+                            _start_succ_workers_elapsed.as_nanos(),
+                        )
+                        .unwrap_or(u64::MAX),
+                        install_successor_ns: u64::try_from(_install_succ_elapsed.as_nanos())
+                            .unwrap_or(u64::MAX),
+                        seal_total_ns: u64::try_from(_seal_total_elapsed.as_nanos())
+                            .unwrap_or(u64::MAX),
+                        archive_ns: 0,
+                        incremental_seal_hit: false,
+                        incremental_seal_background_scanned_bytes: 0,
+                        incremental_seal_rotation_tail_bytes: 0,
+                        incremental_seal_quota_pause_count: 0,
+                        incremental_seal_fallback_reason: "none",
+                        archive_async_enqueued: false,
+                        archive_queue_depth_at_enqueue: 0,
+                        archive_backpressure_wait_ns: 0,
+                        pitr_barrier_lock_wait_ns: barrier_wait_ns,
+                    },
+                    _seal_total_start,
+                );
+            }
+
+            // Step 9: Resume commit admission before dropping locks.
+            if resume_admission_on_success {
+                sequencer.resume_commit_admission();
+                #[cfg(feature = "bench")]
+                self.inner.rotation_flush_stall.end_admission_stopped();
+                *admission_reopened = true;
+            }
+            drop(active_memtable_guard);
+            drop(state_lock);
+            drop(_state_trace);
+
+            Ok(pending_v9)
+        })();
+
+        let pending_v9 = match result {
+            Ok(pending_v9) => pending_v9,
+            Err(error) => {
+                if !already_stopped_admission
+                    && self.can_resume_v8_multi_lane_commit_admission_after_rotation_error(
+                        lane0_segment_id,
+                        &active_memtable,
+                        sequencer,
+                    )
+                {
+                    sequencer.resume_commit_admission();
+                    #[cfg(feature = "bench")]
+                    self.inner.rotation_flush_stall.end_admission_stopped();
+                }
+                flight_guard.complete(Err(format!("{error:#}")));
+                return Err(error);
+            }
+        };
+
+        #[cfg(test)]
+        let after_unlock_hook = self.inner.v8_multi_lane_after_unlock_hook.lock().clone();
+        #[cfg(test)]
+        if let Some(hook) = after_unlock_hook {
+            hook();
+        }
+
+        flight_guard.complete(Ok(()));
+        Ok(Some(pending_v9))
+    }
+
+    #[cfg(target_os = "linux")]
     fn finish_v8_multi_lane_sealing_locked(
         &self,
         expected_state: &crate::pitr::manifest::PitrState,
@@ -13452,9 +14534,15 @@ impl KvEngine {
             // owns the recovery fence and records the exact admission
             // generation that may be reopened. Background maintenance can
             // reconcile sources after that transition reaches SegmentSealed.
-            if state.obligations.values().any(|obligation| {
-                obligation.state == crate::pitr::manifest::ObligationState::Sealing
-            }) {
+            if state.v9_pending_switch_plan.is_some()
+                || state.obligations.values().any(|obligation| {
+                    matches!(
+                        obligation.state,
+                        crate::pitr::manifest::ObligationState::Sealing
+                            | crate::pitr::manifest::ObligationState::Freezing
+                    )
+                })
+            {
                 return Ok(());
             }
             ensure!(
@@ -14488,6 +15576,10 @@ impl KvEngine {
         if lane_count > 1 {
             return self.enable_pitr_multi_lane_v8(options, lane_count, _operation_guard);
         }
+        ensure!(
+            self.inner.options.pitr_writer_format != crate::pitr::api::PitrWriterFormat::V9,
+            "V9 PITR writer currently requires multi-lane configuration (wal_v8_lanes >= 2)"
+        );
         #[cfg(feature = "bench")]
         if self.inner.options.pitr_writer_format == crate::pitr::api::PitrWriterFormat::V8 {
             self.inner
@@ -14626,8 +15718,11 @@ impl KvEngine {
         }
 
         ensure!(
-            self.inner.options.pitr_writer_format == crate::pitr::api::PitrWriterFormat::V8,
-            "multi-lane WAL requires PitrWriterFormat::V8"
+            matches!(
+                self.inner.options.pitr_writer_format,
+                crate::pitr::api::PitrWriterFormat::V8 | crate::pitr::api::PitrWriterFormat::V9
+            ),
+            "multi-lane WAL requires PitrWriterFormat::V8 or PitrWriterFormat::V9"
         );
         ensure!(
             self.inner.selects_parallel_wal_io(),
@@ -14804,6 +15899,8 @@ impl KvEngine {
             })?;
         }
 
+        let use_v9 =
+            self.inner.options.pitr_writer_format == crate::pitr::api::PitrWriterFormat::V9;
         let base_seg = enabling_state
             .next_segment_id
             .max(self.inner.pitr_next_segment_id.load(Ordering::Acquire));
@@ -14826,40 +15923,94 @@ impl KvEngine {
                 &v8_config,
                 lane_dir,
             ) | WAL_V8_HEADER_FLAG_MULTI_LANE;
+            let flags = if use_v9 {
+                flags & crate::wal::v9::WAL_V9_HEADER_KNOWN_FLAGS
+            } else {
+                flags
+            };
             max_header_flags |= flags;
             let mut incarnation = [0_u8; 16];
             rand::thread_rng().fill_bytes(&mut incarnation);
-            let header = WalV8Header {
-                timeline_id: crate::pitr::TimelineId(timeline_id),
-                archive_epoch_id: crate::pitr::ArchiveEpochId(archive_epoch_id),
-                segment_id: crate::pitr::SegmentId(segment_id),
-                predecessor: crate::pitr::ChainAnchor::Genesis {
+            if use_v9 {
+                let header = crate::wal::v9::WalV9Header {
+                    timeline_id: crate::pitr::TimelineId(timeline_id),
                     archive_epoch_id: crate::pitr::ArchiveEpochId(archive_epoch_id),
-                },
-                incarnation,
-                flags,
-                lane_id,
-                lane_count,
-            };
-            let boundary = create_empty_active_image(&wal_path, header)?;
-            let installed = recover_and_install_active(
-                &wal_path,
-                &[boundary],
-                header.predecessor,
-                crate::pitr::LIVE_WAL_V5_LIMITS,
-                requested_config.max_segment_bytes,
-            )?;
-            lane_boundaries.insert(lane_id, boundary);
-            lanes.push((wal_path, installed));
+                    segment_id: crate::pitr::SegmentId(segment_id),
+                    predecessor: crate::pitr::ArchiveChainAnchor::Genesis {
+                        archive_epoch_id: crate::pitr::ArchiveEpochId(archive_epoch_id),
+                    },
+                    incarnation,
+                    flags,
+                    lane_id,
+                    lane_count,
+                };
+                let boundary =
+                    crate::wal::v8::install::create_empty_active_v9_image(&wal_path, header)?;
+                let installed = crate::wal::v8::install::recover_and_install_active_v9(
+                    &wal_path,
+                    &[boundary],
+                    header.predecessor,
+                    crate::pitr::LIVE_WAL_V5_LIMITS,
+                    requested_config.max_segment_bytes,
+                )?;
+                lane_boundaries.insert(lane_id, boundary);
+                lanes.push((wal_path, installed));
+            } else {
+                let header = WalV8Header {
+                    timeline_id: crate::pitr::TimelineId(timeline_id),
+                    archive_epoch_id: crate::pitr::ArchiveEpochId(archive_epoch_id),
+                    segment_id: crate::pitr::SegmentId(segment_id),
+                    predecessor: crate::pitr::ChainAnchor::Genesis {
+                        archive_epoch_id: crate::pitr::ArchiveEpochId(archive_epoch_id),
+                    },
+                    incarnation,
+                    flags,
+                    lane_id,
+                    lane_count,
+                };
+                let boundary = create_empty_active_image(&wal_path, header)?;
+                let installed = recover_and_install_active(
+                    &wal_path,
+                    &[boundary],
+                    header.predecessor,
+                    crate::pitr::LIVE_WAL_V5_LIMITS,
+                    requested_config.max_segment_bytes,
+                )?;
+                lane_boundaries.insert(lane_id, boundary);
+                lanes.push((wal_path, installed));
+            }
         }
 
-        let (retained_resources, workspace_bytes, allocation_unit) =
+        let (retained_resources, workspace_bytes, allocation_unit) = if use_v9 {
+            LsmStorageInner::build_v9_multi_lane_retained_resources(
+                &requested_config,
+                lane_count,
+                &self.inner.path,
+                max_header_flags,
+            )?
+        } else {
             LsmStorageInner::build_v8_multi_lane_retained_resources(
                 &requested_config,
                 lane_count,
                 &self.inner.path,
                 max_header_flags,
+            )?
+        };
+        if use_v9 {
+            let empty_wal_alloc = crate::pitr::segment::filesystem_allocation_reservation(
+                &self.inner.path,
+                (crate::wal::v9::WAL_V9_HEADER_LEN + crate::wal::v9::WAL_V9_FRAME_LEN) as u64,
             )?;
+            for boundary in lane_boundaries.values() {
+                retained_resources.reserve_segment_maintenance(
+                    boundary.segment_id,
+                    crate::wal::v7::admission::WalV7ResourceCharge {
+                        source_spool_bytes: empty_wal_alloc,
+                        ..crate::wal::v7::admission::WalV7ResourceCharge::default()
+                    },
+                )?;
+            }
+        }
         let sst_id = self.inner.next_sst_id();
         let (memtable, _) = mem_table::MemTable::recover_from_v8_multi_lane_active(
             sst_id,
@@ -21321,7 +22472,10 @@ impl LsmStorageInner {
             crate::wal::v8::multi_lane::resolve_wal_v8_worker_count(pitr_state.wal_lane_count)?
         } else if options.enable_wal
             && wal_io_mode == crate::wal::WalIoMode::Parallel
-            && options.pitr_writer_format == crate::pitr::api::PitrWriterFormat::V8
+            && matches!(
+                options.pitr_writer_format,
+                crate::pitr::api::PitrWriterFormat::V8 | crate::pitr::api::PitrWriterFormat::V9
+            )
         {
             let effective_lanes =
                 crate::wal::v8::multi_lane::resolve_wal_v8_lane_count(options.wal_v8_lane_count)?;
@@ -26488,8 +27642,10 @@ impl LsmStorageInner {
         if self.pitr_source_reclaims_in_flight.load(Ordering::Acquire) > 0 {
             return true;
         }
-        let has_immutable = !self.state.load().imm_memtables.is_empty();
-        if (has_immutable && self.background_flush_running.load(Ordering::Acquire))
+        let storage_state = self.state.load();
+        let has_releasable_immutable = self.has_releasable_immutable_for_spool(&storage_state);
+        drop(storage_state);
+        if (has_releasable_immutable && self.background_flush_running.load(Ordering::Acquire))
             || image_owner.has_in_flight_source_spool_work()
         {
             return true;
@@ -26497,6 +27653,7 @@ impl LsmStorageInner {
         #[cfg(target_os = "linux")]
         if let Some(engine) = self.weak_engine.get().and_then(std::sync::Weak::upgrade)
             && !engine.pitr_archive_worker.is_idle()
+            && !self.is_v9_multi_lane_active()
         {
             return true;
         }
@@ -26504,6 +27661,32 @@ impl LsmStorageInner {
         // started after the initial check and removed the last visible source
         // before bumping the source-spool ledger generation.
         self.pitr_source_reclaims_in_flight.load(Ordering::Acquire) > 0
+    }
+
+    fn is_v9_multi_lane_active(&self) -> bool {
+        let pitr_state = self.pitr_state.lock();
+        pitr_state.wal_lane_count >= 2
+            && pitr_state
+                .lane_boundaries
+                .get(&0)
+                .is_some_and(|b| b.wal_format == crate::pitr::manifest::PitrWalFormat::V9)
+    }
+
+    fn has_releasable_immutable_for_spool(&self, storage_state: &LsmStorageState) -> bool {
+        if storage_state.imm_memtables.is_empty() {
+            return false;
+        }
+        if !self.is_v9_multi_lane_active() {
+            return true;
+        }
+        let pitr_state = self.pitr_state.lock();
+        storage_state.imm_memtables.iter().any(|imm| {
+            Self::pitr_segment_of(imm).is_some_and(|seg_id| {
+                pitr_state.obligations.get(&seg_id).is_some_and(|ob| {
+                    ob.state == crate::pitr::manifest::ObligationState::Reclaimable
+                })
+            })
+        })
     }
 
     pub(crate) fn v8_source_spool_wait_has_releaser(
@@ -26514,10 +27697,10 @@ impl LsmStorageInner {
             return true;
         }
         let storage_state = self.state.load();
-        let has_immutable = !storage_state.imm_memtables.is_empty();
+        let has_releasable_immutable = self.has_releasable_immutable_for_spool(&storage_state);
         drop(storage_state);
 
-        if has_immutable && self.background_flush_running.load(Ordering::Acquire) {
+        if has_releasable_immutable && self.background_flush_running.load(Ordering::Acquire) {
             // Re-signal the background flush worker in case a concurrent
             // freeze added an immutable memtable after the caller's initial
             // empty check.
@@ -26534,6 +27717,7 @@ impl LsmStorageInner {
         #[cfg(target_os = "linux")]
         if let Some(engine) = self.weak_engine.get().and_then(std::sync::Weak::upgrade)
             && !engine.pitr_archive_worker.is_idle()
+            && !self.is_v9_multi_lane_active()
         {
             return true;
         }
@@ -26743,6 +27927,9 @@ impl LsmStorageInner {
         }
         obligations.any(|(segment_id, state)| match state {
             ObligationState::Sealed => !archive_in_progress(segment_id),
+            // V9 Frozen/Archiving segments are owned by the decoupled PR 5
+            // streaming archiver, never legacy `.seal` maintenance.
+            ObligationState::Frozen | ObligationState::Archiving => false,
             // Retry source removal after flush even if the successor is empty.
             ObligationState::Reclaimable => !std::iter::once(storage_state.memtable.as_ref())
                 .chain(storage_state.imm_memtables.iter().map(AsRef::as_ref))
@@ -28136,6 +29323,24 @@ impl LsmStorageInner {
             .config
             .as_ref()
             .ok_or_else(|| anyhow!("PITR state is missing configuration"))?;
+        if pitr_state
+            .lane_boundaries
+            .get(&0)
+            .is_some_and(|b| b.wal_format == PitrWalFormat::V9)
+        {
+            return Self::recover_v9_multi_lane_active_memtable(
+                path,
+                options,
+                wal_io_mode,
+                pitr_state,
+                pitr_memtable_segments,
+                im_memtables,
+                reclaimed_pitr_segments,
+                max_id,
+                vlog_enabled,
+                worker_count,
+            );
+        }
         let max_segment_bytes = config.max_segment_bytes;
         let fixed_v8_bytes = (crate::wal::v8::WAL_V8_HEADER_LEN + WAL_V8_FRAME_LEN) as u64;
         let mut max_header_flags = crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE;
@@ -28843,6 +30048,503 @@ impl LsmStorageInner {
                     max_seal_index_bytes,
                 },
                 maintenance_buffer_memory_reserve,
+            )?;
+
+        Ok((
+            crate::wal::v7::admission::WalV7RetainedResources::new(ledger),
+            per_lane_workspace,
+            allocation_unit,
+        ))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn recover_v9_multi_lane_active_memtable(
+        path: &Path,
+        options: &LsmStorageOptions,
+        wal_io_mode: crate::wal::WalIoMode,
+        pitr_state: &crate::pitr::manifest::PitrState,
+        pitr_memtable_segments: &BTreeMap<usize, u64>,
+        im_memtables: &BTreeSet<usize>,
+        reclaimed_pitr_segments: &BTreeSet<u64>,
+        max_id: usize,
+        vlog_enabled: bool,
+        worker_count: u8,
+    ) -> Result<(
+        Arc<mem_table::MemTable>,
+        Vec<Arc<mem_table::MemTable>>,
+        u64,
+        Option<crate::pitr::RecordedAt>,
+        crate::wal::v8::leader::WalV8RequestedConfig,
+        u64,
+        bool,
+    )> {
+        use crate::pitr::manifest::{ObligationState, PersistedChainAnchor, PitrWalFormat};
+        use crate::wal::v7::admission::WalV7ResourceCharge;
+        use crate::wal::v8::multi_lane::lane_wal_path;
+        use crate::wal::v9::{WAL_V9_FRAME_LEN, WAL_V9_HEADER_LEN, WalV9Header};
+
+        let lane_count = pitr_state.wal_lane_count;
+        ensure!(
+            pitr_state.v9_pending_switch_plan.is_none()
+                && !pitr_state
+                    .obligations
+                    .values()
+                    .any(|ob| ob.state == ObligationState::Freezing),
+            "pending V9 freeze crash recovery requires RFC 042 PR 6"
+        );
+        for lane_id in 0..lane_count {
+            ensure!(
+                pitr_state
+                    .lane_boundaries
+                    .get(&lane_id)
+                    .is_some_and(|b| b.wal_format == PitrWalFormat::V9),
+                "multi-lane V9 recovery requires every lane boundary to use V9"
+            );
+        }
+        let config = pitr_state
+            .config
+            .as_ref()
+            .ok_or_else(|| anyhow!("PITR state is missing configuration"))?;
+        let max_segment_bytes = config.max_segment_bytes;
+        let fixed_v9_bytes = (WAL_V9_HEADER_LEN + WAL_V9_FRAME_LEN) as u64;
+        let mut max_header_flags = crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE;
+        let mut max_commit_ts = pitr_state
+            .last_commit_anchor
+            .map_or(0_u64, |anchor| anchor.commit_ts);
+        let mut recovered_max_recorded_at =
+            pitr_state
+                .last_recorded_at
+                .map(|time| crate::pitr::RecordedAt {
+                    secs: time.secs,
+                    nanos: time.nanos,
+                });
+
+        // Reconstruct coordinated per-lane obligation ID chains by walking
+        // backwards from each lane's Active segment ID.
+        let mut visited_obligations = BTreeSet::new();
+        let mut per_lane_seg_chains: Vec<Vec<u64>> = Vec::with_capacity(usize::from(lane_count));
+        let mut expected_gen_count: Option<usize> = None;
+        for lane_id in 0..lane_count {
+            let mut cur_seg = pitr_state.lane_boundaries[&lane_id].segment_id;
+            let mut chain_rev = Vec::new();
+            while let Some((&prev_seg, prev_ob)) = pitr_state
+                .obligations
+                .iter()
+                .find(|(_, ob)| ob.lane_id == lane_id && ob.successor_segment_id == cur_seg)
+            {
+                ensure!(
+                    prev_ob.wal_format == PitrWalFormat::V9,
+                    "multi-lane V9 recovery found non-V9 obligation {prev_seg} on lane {lane_id}"
+                );
+                ensure!(
+                    visited_obligations.insert(prev_seg),
+                    "multi-lane V9 obligation chain contains a cycle at segment {prev_seg}"
+                );
+                chain_rev.push(prev_seg);
+                cur_seg = prev_seg;
+            }
+            if let Some(expected) = expected_gen_count {
+                ensure!(
+                    chain_rev.len() == expected,
+                    "multi-lane V9 obligation chain length mismatch on lane {lane_id}"
+                );
+            } else {
+                expected_gen_count = Some(chain_rev.len());
+            }
+            chain_rev.reverse();
+            per_lane_seg_chains.push(chain_rev);
+        }
+        ensure!(
+            visited_obligations.len() == pitr_state.obligations.len(),
+            "multi-lane V9 recovery found unlinked obligation(s)"
+        );
+
+        let gen_count = expected_gen_count.unwrap_or(0);
+        let mut frozen_headers: BTreeMap<
+            u64,
+            (
+                PathBuf,
+                crate::pitr::manifest::LogicalFrozenBoundary,
+                WalV9Header,
+            ),
+        > = BTreeMap::new();
+        let mut generations_by_lane0_seg: BTreeMap<
+            u64,
+            Vec<(
+                PathBuf,
+                crate::pitr::manifest::LogicalFrozenBoundary,
+                WalV9Header,
+            )>,
+        > = BTreeMap::new();
+        let mut empty_lane0_segs: BTreeSet<u64> = BTreeSet::new();
+        let mut partial_reclaimable_spool: Vec<(u64, u64)> = Vec::new();
+        let archive_epoch_id = pitr_state
+            .archive_epoch_id
+            .ok_or_else(|| anyhow!("multi-lane V9 PITR state is missing archive_epoch_id"))?;
+        let mut lane_pred_for_chain =
+            vec![PersistedChainAnchor::Genesis { archive_epoch_id }; usize::from(lane_count)];
+        for gen_idx in 0..gen_count {
+            let lane0_seg = per_lane_seg_chains[0][gen_idx];
+            let is_unflushed = pitr_memtable_segments
+                .iter()
+                .any(|(id, mapped_seg)| *mapped_seg == lane0_seg && im_memtables.contains(id));
+            let gen_has_data = per_lane_seg_chains.iter().any(|chain| {
+                pitr_state.obligations[&chain[gen_idx]].logical_length != fixed_v9_bytes
+            });
+            if !gen_has_data {
+                empty_lane0_segs.insert(lane0_seg);
+            }
+            let mut gen_lanes = Vec::with_capacity(usize::from(lane_count));
+            for (lane_idx, chain) in per_lane_seg_chains.iter().enumerate() {
+                let lane_id = u8::try_from(lane_idx)?;
+                let seg_id = chain[gen_idx];
+                let obligation = &pitr_state.obligations[&seg_id];
+                let frozen = obligation.v9_frozen_boundary.ok_or_else(|| {
+                    anyhow!(
+                        "multi-lane V9 obligation {seg_id} on lane {lane_id} is missing frozen boundary"
+                    )
+                })?;
+                frozen.verify_digest(lane_pred_for_chain[lane_idx])?;
+                let expected_header = WalV9Header {
+                    timeline_id: crate::pitr::TimelineId(frozen.active.timeline_id),
+                    archive_epoch_id: crate::pitr::ArchiveEpochId(frozen.active.archive_epoch_id),
+                    segment_id: crate::pitr::SegmentId(seg_id),
+                    predecessor: lane_pred_for_chain[lane_idx].to_archive_chain_anchor(),
+                    incarnation: frozen.active.incarnation,
+                    flags: frozen.active.wal_header_flags,
+                    lane_id: frozen.active.lane_id,
+                    lane_count: frozen.active.lane_count,
+                };
+                max_header_flags |= expected_header.flags;
+                let wal_path = lane_wal_path(path, &options.wal_v8_lane_dirs, lane_id, seg_id);
+                let must_exist = matches!(
+                    obligation.state,
+                    ObligationState::Frozen
+                        | ObligationState::Archiving
+                        | ObligationState::Archived
+                ) || (matches!(
+                    obligation.state,
+                    ObligationState::Reclaimable | ObligationState::Abandoned
+                ) && is_unflushed
+                    && gen_has_data);
+                if must_exist || wal_path.try_exists()? {
+                    let pinned = crate::wal::v9::PinnedV9WalFile::reopen_and_verify_frozen(
+                        &wal_path,
+                        &expected_header,
+                        frozen.sealed_end,
+                    )?;
+                    drop(pinned);
+                    let wal_meta = std::fs::metadata(&wal_path)?;
+                    ensure!(
+                        wal_meta.len() == frozen.sealed_end,
+                        "frozen multi-lane V9 WAL {seg_id} length ({}) disagrees with sealed_end ({})",
+                        wal_meta.len(),
+                        frozen.sealed_end
+                    );
+                    frozen_headers.insert(seg_id, (wal_path.clone(), frozen, expected_header));
+                    if is_unflushed && gen_has_data {
+                        gen_lanes.push((wal_path, frozen, expected_header));
+                    }
+                } else {
+                    partial_reclaimable_spool.push((seg_id, 0));
+                }
+                lane_pred_for_chain[lane_idx] = PersistedChainAnchor::LogicalSegmentV9 {
+                    segment_id: seg_id,
+                    logical_anchor_digest: frozen.logical_anchor_digest,
+                };
+            }
+            if is_unflushed && gen_has_data {
+                generations_by_lane0_seg.insert(lane0_seg, gen_lanes);
+            }
+        }
+
+        for (lane_idx, &expected_pred) in lane_pred_for_chain
+            .iter()
+            .enumerate()
+            .take(usize::from(lane_count))
+        {
+            let lane_id = u8::try_from(lane_idx)?;
+            ensure!(
+                pitr_state.lane_predecessor_anchors.get(&lane_id).copied() == Some(expected_pred),
+                "multi-lane V9 lane {lane_id} predecessor anchor disagrees with obligation chain"
+            );
+        }
+
+        let v8_config = crate::wal::v8::leader::WalV8RequestedConfig::from_environment()?;
+        let lane0_segment_id = pitr_state.lane_boundaries[&0].segment_id;
+        let memtable_id = pitr_memtable_segments
+            .iter()
+            .rev()
+            .find_map(|(&id, &seg)| {
+                (seg == lane0_segment_id && im_memtables.contains(&id)).then_some(id)
+            })
+            .unwrap_or(max_id);
+        let needs_new_pitr_memtable =
+            pitr_memtable_segments.get(&memtable_id) != Some(&lane0_segment_id);
+
+        let mut lanes = Vec::with_capacity(usize::from(lane_count));
+        for (&lane_id, &boundary) in &pitr_state.lane_boundaries {
+            let wal_path = lane_wal_path(
+                path,
+                &options.wal_v8_lane_dirs,
+                lane_id,
+                boundary.segment_id,
+            );
+            ensure!(
+                wal_path.try_exists()?,
+                "multi-lane V9 Active WAL for lane {lane_id} (segment {}) is missing at {}",
+                boundary.segment_id,
+                wal_path.display()
+            );
+            let mut file = File::open(&wal_path).with_context(|| {
+                format!(
+                    "failed to open multi-lane V9 Active WAL {}",
+                    wal_path.display()
+                )
+            })?;
+            let mut header_bytes = [0; WAL_V9_HEADER_LEN];
+            std::io::Read::read_exact(&mut file, &mut header_bytes).with_context(|| {
+                format!(
+                    "failed to read multi-lane V9 Active header {}",
+                    wal_path.display()
+                )
+            })?;
+            drop(file);
+            let header = WalV9Header::decode(&header_bytes)?;
+            ensure!(
+                boundary.matches_v9_header_identity(&header),
+                "multi-lane V9 Active WAL header mismatch on lane {lane_id}"
+            );
+            max_header_flags |= header.flags;
+            let recovery = crate::wal::v8::install::recover_and_install_active_v9(
+                &wal_path,
+                &[boundary],
+                header.predecessor,
+                crate::pitr::LIVE_WAL_V5_LIMITS,
+                max_segment_bytes,
+            )?;
+            ensure!(
+                recovery.image_len <= max_segment_bytes,
+                "recovered multi-lane V9 Active WAL on lane {lane_id} exceeds segment limit"
+            );
+            max_commit_ts = max_commit_ts.max(boundary.last_commit_ts);
+            lanes.push((wal_path, recovery));
+        }
+
+        let (retained_resources, workspace_bytes, allocation_unit) =
+            Self::build_v9_multi_lane_retained_resources(
+                config,
+                lane_count,
+                path,
+                max_header_flags,
+            )?;
+        let empty_wal_alloc =
+            crate::pitr::segment::filesystem_allocation_reservation(path, fixed_v9_bytes)?;
+        for boundary in pitr_state.lane_boundaries.values() {
+            retained_resources.reserve_segment_maintenance(
+                boundary.segment_id,
+                WalV7ResourceCharge {
+                    source_spool_bytes: empty_wal_alloc,
+                    ..WalV7ResourceCharge::default()
+                },
+            )?;
+        }
+        for (&seg_id, (wal_path, frozen, _)) in &frozen_headers {
+            let obligation = &pitr_state.obligations[&seg_id];
+            if matches!(
+                obligation.state,
+                ObligationState::Frozen | ObligationState::Archiving
+            ) {
+                let logical_wal_bytes = frozen.sealed_end.saturating_sub(fixed_v9_bytes);
+                retained_resources.reserve_obligation_logical(seg_id, logical_wal_bytes)?;
+            }
+            let wal_alloc = Self::filesystem_allocated_bytes(&std::fs::metadata(wal_path)?)?;
+            retained_resources.reserve_segment_maintenance(
+                seg_id,
+                WalV7ResourceCharge {
+                    source_spool_bytes: wal_alloc,
+                    ..WalV7ResourceCharge::default()
+                },
+            )?;
+        }
+        let _ = partial_reclaimable_spool;
+
+        let mut recovered_imm_memtables = Vec::new();
+        for &other_id in im_memtables {
+            if other_id == memtable_id {
+                continue;
+            }
+            if pitr_memtable_segments.get(&other_id) == Some(&lane0_segment_id) {
+                continue;
+            }
+            if let Some(&mapped_lane0_seg) = pitr_memtable_segments.get(&other_id) {
+                let Some(gen_lanes) = generations_by_lane0_seg.remove(&mapped_lane0_seg) else {
+                    if reclaimed_pitr_segments.contains(&mapped_lane0_seg)
+                        || empty_lane0_segs.contains(&mapped_lane0_seg)
+                    {
+                        continue;
+                    }
+                    anyhow::bail!(
+                        "multi-lane V9 immutable memtable {other_id} maps to missing frozen generation {mapped_lane0_seg}"
+                    );
+                };
+                let (imm, imm_max_ts) = mem_table::MemTable::recover_from_v9_multi_lane_frozen(
+                    other_id,
+                    vlog_enabled,
+                    &gen_lanes,
+                    crate::pitr::LIVE_WAL_V5_LIMITS,
+                )?;
+                max_commit_ts = max_commit_ts.max(imm_max_ts);
+                if let Some(current) = imm.recovered_recorded_at() {
+                    recovered_max_recorded_at =
+                        Some(recovered_max_recorded_at.map_or(current, |prev| prev.max(current)));
+                }
+                if !imm.is_empty() {
+                    recovered_imm_memtables.insert(0, Arc::new(imm));
+                }
+                continue;
+            }
+            let legacy_wal = Self::path_of_wal_static(path, other_id);
+            if legacy_wal.try_exists()? {
+                let (recovered, _) =
+                    mem_table::MemTable::recover_from_wal_with_range_tombstones_and_mode(
+                        other_id,
+                        vlog_enabled,
+                        &legacy_wal,
+                        wal_io_mode,
+                    )?;
+                ensure!(
+                    recovered.is_empty(),
+                    "multi-lane V9 recovery does not support unflushed pre-enable immutable memtables"
+                );
+            }
+        }
+
+        let (memtable, wal_max_ts) = mem_table::MemTable::recover_from_v8_multi_lane_active(
+            memtable_id,
+            vlog_enabled,
+            lanes,
+            max_segment_bytes,
+            v8_config,
+            worker_count,
+            |wal_path, installed| {
+                use std::os::unix::fs::MetadataExt;
+
+                let metadata = std::fs::metadata(wal_path)?;
+                ensure!(
+                    metadata.dev() == installed.installed_dev
+                        && metadata.ino() == installed.installed_ino,
+                    "installed multi-lane V9 recovery inode changed before reservation transfer"
+                );
+                let allocated = Self::filesystem_allocated_bytes(&metadata)?;
+                Ok(Arc::new(
+                    crate::wal::v8::resource::WalV8ReservationOwner::new_with_retained_resources(
+                        Arc::clone(&retained_resources),
+                        installed,
+                        allocated,
+                        workspace_bytes,
+                        allocation_unit,
+                    )?,
+                ))
+            },
+        )?;
+        if let Some(current) = memtable.recovered_recorded_at() {
+            recovered_max_recorded_at =
+                Some(recovered_max_recorded_at.map_or(current, |prev| prev.max(current)));
+        }
+
+        Ok((
+            Arc::new(memtable),
+            recovered_imm_memtables,
+            max_commit_ts.max(wal_max_ts),
+            recovered_max_recorded_at,
+            v8_config,
+            lane0_segment_id,
+            needs_new_pitr_memtable,
+        ))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn build_v9_multi_lane_retained_resources(
+        config: &crate::pitr::manifest::PersistedPitrConfig,
+        lane_count: u8,
+        path: &Path,
+        header_flags: u16,
+    ) -> Result<(
+        Arc<crate::wal::v7::admission::WalV7RetainedResources>,
+        u64,
+        u64,
+    )> {
+        let lanes_u64 = u64::from(lane_count);
+        let max_segment_bytes = config.max_segment_bytes;
+        let per_lane_workspace =
+            crate::pitr::segment::filesystem_allocation_reservation(path, max_segment_bytes)?;
+        let allocation_unit = crate::pitr::segment::filesystem_allocation_reservation(path, 1)?;
+        let empty_wal_alloc = crate::pitr::segment::filesystem_allocation_reservation(
+            path,
+            (crate::wal::v9::WAL_V9_HEADER_LEN + crate::wal::v9::WAL_V9_FRAME_LEN) as u64,
+        )?;
+        let max_recovery_workspace_bytes = per_lane_workspace
+            .checked_mul(lanes_u64)
+            .ok_or_else(|| anyhow!("multi-lane V9 workspace limit overflows"))?;
+        let headroom = crate::pitr::backpressure::V9SpoolHeadroom {
+            next_gen_wal_init_bytes: lanes_u64
+                .checked_mul(2)
+                .and_then(|n| n.checked_mul(empty_wal_alloc))
+                .ok_or_else(|| anyhow!("V9 next-gen WAL init headroom overflows"))?,
+            archive_workspace_bytes: lanes_u64
+                .checked_mul(empty_wal_alloc)
+                .ok_or_else(|| anyhow!("V9 archive workspace headroom overflows"))?,
+            crash_recovery_bytes: lanes_u64
+                .checked_mul(empty_wal_alloc)
+                .ok_or_else(|| anyhow!("V9 crash recovery headroom overflows"))?,
+            inflight_drain_bytes: lanes_u64
+                .checked_mul(empty_wal_alloc)
+                .ok_or_else(|| anyhow!("V9 inflight drain headroom overflows"))?,
+        };
+        let total_headroom = headroom.total_bytes()?;
+        ensure!(
+            max_recovery_workspace_bytes
+                .checked_add(total_headroom)
+                .is_some_and(|min_required| min_required < config.max_source_spool_bytes),
+            "multi-lane V9 max_source_spool_bytes ({}) must exceed recovery workspace ({max_recovery_workspace_bytes}) + V9 headroom ({total_headroom})",
+            config.max_source_spool_bytes
+        );
+        let per_lane_seal_prep = crate::pitr::seal::V8Seal::max_preparation_memory_bytes_for_flags(
+            max_segment_bytes,
+            header_flags,
+        )?;
+        let per_lane_seal_entries = u64::try_from(
+            crate::pitr::seal::V8Seal::max_entry_count_for_flags(max_segment_bytes, header_flags)?,
+        )?;
+        let max_seal_index_bytes = per_lane_seal_entries
+            .checked_mul(std::mem::size_of::<u64>() as u64)
+            .and_then(|bytes| bytes.checked_mul(lanes_u64))
+            .ok_or_else(|| anyhow!("multi-lane V9 seal-index limit overflows"))?;
+        let ordinary_buffer_memory_bytes = max_segment_bytes
+            .checked_mul(2)
+            .ok_or_else(|| anyhow!("multi-lane V9 buffer limit overflows"))?
+            .max(per_lane_seal_prep)
+            .checked_mul(lanes_u64)
+            .ok_or_else(|| anyhow!("multi-lane V9 buffer limit overflows"))?;
+        let maintenance_buffer_memory_reserve = per_lane_seal_prep
+            .checked_mul(lanes_u64)
+            .ok_or_else(|| anyhow!("multi-lane V9 maintenance reserve overflows"))?;
+        let max_buffer_memory_bytes = ordinary_buffer_memory_bytes
+            .checked_add(maintenance_buffer_memory_reserve)
+            .ok_or_else(|| anyhow!("multi-lane V9 buffer limit overflows"))?;
+        let ledger =
+            crate::wal::v7::admission::WalV7ResourceLedger::new_with_maintenance_and_v9_spool_headroom(
+                crate::wal::v7::admission::WalV7ResourceLimits {
+                    max_logical_wal_bytes: config.max_unarchived_bytes,
+                    max_source_spool_bytes: config.max_source_spool_bytes,
+                    max_recovery_workspace_bytes,
+                    max_buffer_memory_bytes,
+                    max_seal_index_bytes,
+                },
+                maintenance_buffer_memory_reserve,
+                headroom,
             )?;
 
         Ok((
@@ -70769,6 +72471,512 @@ mod tests {
         );
         assert!(after_reset.lock_events.is_empty());
         assert_eq!(after_reset.pitr_sync_archive_under_barrier.count, 0);
+
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    fn open_v9_multi_lane_test_engine(
+        db: &std::path::Path,
+        repo: &std::path::Path,
+        lane_count: usize,
+        worker_count: u8,
+        lane_dirs: Vec<std::path::PathBuf>,
+        max_segment_bytes: u64,
+        max_unarchived_bytes: u64,
+        max_source_spool_bytes: u64,
+    ) -> anyhow::Result<Option<Arc<KvEngine>>> {
+        let opts = LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo.to_path_buf()),
+            pitr_writer_format: crate::PitrWriterFormat::V9,
+            wal_v8_lane_count: lane_count,
+            wal_v8_lane_dirs: lane_dirs,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let engine =
+            crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(worker_count, || {
+                KvEngine::open_with_wal_io_mode(db, opts, crate::wal::WalIoMode::Parallel)
+            });
+        let engine = match engine {
+            Ok(engine) => engine,
+            Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                eprintln!("skipping V9 multi-lane test (io_uring unavailable): {error:#}");
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(worker_count, || {
+            engine.enable_pitr(crate::pitr::api::PitrOptions {
+                repository: repo.to_path_buf(),
+                config: crate::pitr::api::PersistedPitrConfig {
+                    archive_interval: std::time::Duration::from_secs(3600),
+                    max_segment_bytes,
+                    max_unarchived_bytes,
+                    max_source_spool_bytes,
+                },
+                runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+            })
+        })?;
+        Ok(Some(engine))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_no_seal_sidecars_in_dirs(dirs: &[std::path::PathBuf]) {
+        for dir in dirs {
+            if !dir.exists() {
+                continue;
+            }
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                assert_ne!(
+                    path.extension().and_then(|ext| ext.to_str()),
+                    Some("seal"),
+                    "unexpected V8 .seal sidecar created during V9 rotation: {}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v9_multi_lane_lightweight_rotation_4l2w_zero_seal_threads_and_no_sidecars()
+    -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let lane_dirs = vec![dir.path().join("lane0"), dir.path().join("lane1")];
+        let Some(engine) = open_v9_multi_lane_test_engine(
+            &db,
+            &repo,
+            4,
+            2,
+            lane_dirs.clone(),
+            64 * 1024,
+            16 * 1024 * 1024,
+            16 * 1024 * 1024,
+        )?
+        else {
+            return Ok(());
+        };
+
+        let active_mt = engine.inner.state.load().memtable.clone();
+        assert!(!active_mt.has_v8_multi_lane_incremental_seal_for_test());
+        let initial_workers: std::collections::HashSet<_> = active_mt
+            .v8_multi_lane()
+            .expect("active V9 multi-lane WAL")
+            .worker_thread_ids_for_test()
+            .into_iter()
+            .flatten()
+            .collect();
+        assert_eq!(initial_workers.len(), 2, "expected 2 shared WAL workers");
+
+        for entry in std::fs::read_dir("/proc/self/task")? {
+            let comm_path = entry?.path().join("comm");
+            if let Ok(comm) = std::fs::read_to_string(comm_path) {
+                let name = comm.trim();
+                assert!(
+                    !name.starts_with("v8-inc-seal") && !name.starts_with("v8-inc-aux"),
+                    "unexpected incremental seal thread spawned under V9: {name}"
+                );
+            }
+        }
+
+        let mut expected: std::collections::BTreeMap<Vec<u8>, Vec<u8>> =
+            std::collections::BTreeMap::new();
+        let value_big = vec![b'v'; 6 * 1024];
+
+        // Trigger >= 3 rotations via sync puts + WAL full + explicit rotation.
+        for i in 0..80_u32 {
+            let key = format!("v9-sync-{i:04}").into_bytes();
+            let mut val = value_big.clone();
+            val[0] = (i & 0xff) as u8;
+            engine.put(&key, &val)?;
+            expected.insert(key, val);
+            if i == 15 || i == 35 || i == 55 {
+                assert!(engine.rotate_v8_multi_lane_active_segment(None, false)?);
+            }
+        }
+
+        // Trigger >= 1 more rotation via async puts on Tokio runtime.
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        let async_engine = Arc::clone(&engine);
+        let async_entries: Vec<(Vec<u8>, Vec<u8>)> = (0..16_u32)
+            .map(|i| {
+                let key = format!("v9-async-{i:04}").into_bytes();
+                let mut val = value_big.clone();
+                val[1] = (i & 0xff) as u8;
+                (key, val)
+            })
+            .collect();
+        rt.block_on(async {
+            for (k, v) in &async_entries {
+                async_engine.put_async(k, v).await?;
+            }
+            anyhow::Ok(())
+        })?;
+        for (k, v) in async_entries {
+            expected.insert(k, v);
+        }
+        assert!(engine.rotate_v8_multi_lane_active_segment(None, false)?);
+
+        assert!(
+            engine
+                .inner
+                .v8_multi_lane_rotation_count
+                .load(std::sync::atomic::Ordering::Relaxed)
+                >= 4,
+            "expected >= 4 V9 rotations"
+        );
+        assert_eq!(
+            engine
+                .inner
+                .v8_seal_incremental_hit_count
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        assert_eq!(
+            engine
+                .inner
+                .v8_seal_incremental_fallback_count
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        assert!(engine.pending_v9_archive_generation_count_for_test() >= 4);
+
+        let all_dirs = vec![db.clone(), lane_dirs[0].clone(), lane_dirs[1].clone()];
+        assert_no_seal_sidecars_in_dirs(&all_dirs);
+
+        // Successor active memtable must retain 0 seal threads and 2 workers.
+        let succ_mt = engine.inner.state.load().memtable.clone();
+        assert!(!succ_mt.has_v8_multi_lane_incremental_seal_for_test());
+        let succ_workers: std::collections::HashSet<_> = succ_mt
+            .v8_multi_lane()
+            .expect("successor V9 multi-lane WAL")
+            .worker_thread_ids_for_test()
+            .into_iter()
+            .flatten()
+            .collect();
+        assert_eq!(succ_workers.len(), 2, "successor must keep 2 workers");
+
+        // Validate every obligation is Frozen V9 with exact sealed_end length
+        // and each active lane header links to its newest frozen digest.
+        let state = engine.pitr_manifest_state.lock().clone();
+        assert!(!state.obligations.is_empty());
+        for (&seg_id, ob) in &state.obligations {
+            assert_eq!(ob.wal_format, crate::pitr::manifest::PitrWalFormat::V9);
+            assert_eq!(ob.state, crate::pitr::manifest::ObligationState::Frozen);
+            let frozen = ob
+                .v9_frozen_boundary
+                .expect("V9 frozen obligation missing boundary");
+            let wal_path =
+                crate::wal::v8::multi_lane::lane_wal_path(&db, &lane_dirs, ob.lane_id, seg_id);
+            assert_eq!(std::fs::metadata(&wal_path)?.len(), frozen.sealed_end);
+        }
+        for lane_id in 0..4_u8 {
+            let active_boundary = state.lane_boundaries[&lane_id];
+            let wal_path = crate::wal::v8::multi_lane::lane_wal_path(
+                &db,
+                &lane_dirs,
+                lane_id,
+                active_boundary.segment_id,
+            );
+            let mut header_bytes = [0_u8; crate::wal::v9::WAL_V9_HEADER_LEN];
+            std::io::Read::read_exact(&mut std::fs::File::open(&wal_path)?, &mut header_bytes)?;
+            let header = crate::wal::v9::WalV9Header::decode(&header_bytes)?;
+            assert!(matches!(
+                (header.predecessor, state.lane_predecessor_anchors[&lane_id]),
+                (
+                    crate::pitr::ArchiveChainAnchor::LogicalSegmentV9(anchor),
+                    crate::pitr::manifest::PersistedChainAnchor::LogicalSegmentV9 {
+                        segment_id,
+                        logical_anchor_digest,
+                    }
+                ) if anchor.segment_id.0 == segment_id
+                    && anchor.logical_anchor_digest == logical_anchor_digest
+            ));
+        }
+
+        // Flushing frozen immutable memtables to SSTs must preserve all
+        // unarchived Frozen V9 WAL files on disk.
+        while !engine.inner.state.load().imm_memtables.is_empty() {
+            engine.inner.force_flush_next_imm_memtable()?;
+        }
+        for (&seg_id, ob) in &state.obligations {
+            let wal_path =
+                crate::wal::v8::multi_lane::lane_wal_path(&db, &lane_dirs, ob.lane_id, seg_id);
+            assert!(
+                wal_path.exists(),
+                "unarchived Frozen V9 WAL was deleted on flush: {}",
+                wal_path.display()
+            );
+        }
+
+        // Create an unflushed frozen V9 generation + unflushed active data.
+        for i in 0..8_u32 {
+            let key = format!("v9-frozen-reopen-{i:04}").into_bytes();
+            let val = format!("frozen-val-{i:04}").into_bytes();
+            engine.put(&key, &val)?;
+            expected.insert(key, val);
+        }
+        assert!(engine.rotate_v8_multi_lane_active_segment(None, false)?);
+        for i in 0..8_u32 {
+            let key = format!("v9-active-reopen-{i:04}").into_bytes();
+            let val = format!("active-val-{i:04}").into_bytes();
+            engine.put(&key, &val)?;
+            expected.insert(key, val);
+        }
+        engine.close()?;
+        drop(engine);
+
+        // Clean reopen must recover SSTs + unflushed frozen V9 WALs + active V9 WALs.
+        let reopen_opts = LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo),
+            pitr_writer_format: crate::PitrWriterFormat::V9,
+            wal_v8_lane_count: 4,
+            wal_v8_lane_dirs: lane_dirs.clone(),
+            ..LsmStorageOptions::default_for_test()
+        };
+        let reopened = crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+            KvEngine::open_with_wal_io_mode(&db, reopen_opts, crate::wal::WalIoMode::Parallel)
+        })?;
+        assert!(
+            !reopened
+                .inner
+                .state
+                .load()
+                .memtable
+                .has_v8_multi_lane_incremental_seal_for_test()
+        );
+        for (k, v) in &expected {
+            assert_eq!(
+                reopened.get(k)?.as_deref(),
+                Some(v.as_slice()),
+                "key missing or mismatched after V9 reopen: {:?}",
+                String::from_utf8_lossy(k)
+            );
+        }
+        reopened.put(b"v9-post-reopen", b"ok")?;
+        assert!(reopened.rotate_v8_multi_lane_active_segment(None, false)?);
+        assert_eq!(
+            reopened.get(b"v9-post-reopen")?.as_deref(),
+            Some(b"ok".as_slice())
+        );
+        assert_no_seal_sidecars_in_dirs(&all_dirs);
+        reopened.close()?;
+
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v9_multi_lane_continuous_rotation_while_archive_paused_respects_spool_headroom_backpressure()
+    -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let Some(engine) = open_v9_multi_lane_test_engine(
+            &db,
+            &repo,
+            2,
+            2,
+            vec![],
+            64 * 1024,
+            512 * 1024,
+            512 * 1024,
+        )?
+        else {
+            return Ok(());
+        };
+
+        let retained = engine
+            .inner
+            .state
+            .load()
+            .memtable
+            .wal_v8_reservation_owner()
+            .expect("V9 reservation owner")
+            .image_owner()
+            .retained_resources()
+            .expect("V9 retained resources");
+        let headroom = retained.v9_source_spool_headroom();
+        assert!(headroom > 0, "expected nonzero V9 spool headroom");
+        let fg_limit = retained.ledger().effective_foreground_source_spool_limit();
+        assert_eq!(fg_limit, 512 * 1024 - headroom);
+
+        let val = vec![b'p'; 6 * 1024];
+        let mut acked = Vec::new();
+        let mut hit_backpressure = false;
+        for i in 0..200_u32 {
+            let key = format!("v9-bp-{i:04}").into_bytes();
+            match engine.put(&key, &val) {
+                Ok(()) => acked.push(key),
+                Err(error) => {
+                    let msg = format!("{error:#}");
+                    assert!(
+                        msg.contains("source-spool") || msg.contains("SourceSpoolLimit"),
+                        "unexpected non-spool error: {msg}"
+                    );
+                    hit_backpressure = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            hit_backpressure,
+            "expected foreground writes to stop at limit - headroom while archive is paused"
+        );
+        assert!(
+            engine
+                .inner
+                .v8_multi_lane_rotation_count
+                .load(std::sync::atomic::Ordering::Relaxed)
+                >= 2,
+            "expected >= 2 continuous V9 rotations before spool backpressure"
+        );
+        let snap = retained.ledger().snapshot();
+        assert!(
+            snap.source_spool_bytes
+                .saturating_add(snap.recovery_workspace_bytes)
+                <= fg_limit,
+            "foreground spool usage ({} + {}) exceeded limit - headroom ({fg_limit})",
+            snap.source_spool_bytes,
+            snap.recovery_workspace_bytes
+        );
+        for k in &acked {
+            assert_eq!(engine.get(k)?.as_deref(), Some(val.as_slice()));
+        }
+        engine.close()?;
+
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v9_multi_lane_rotation_rejects_replaced_or_symlinked_wal_without_truncating()
+    -> anyhow::Result<()> {
+        for use_symlink in [false, true] {
+            let dir = tempdir()?;
+            let db = dir.path().join("db");
+            let repo = dir.path().join("repo");
+            let Some(engine) = open_v9_multi_lane_test_engine(
+                &db,
+                &repo,
+                2,
+                2,
+                vec![],
+                64 * 1024,
+                8 * 1024 * 1024,
+                8 * 1024 * 1024,
+            )?
+            else {
+                return Ok(());
+            };
+            engine.put(b"v9-guard-k", b"v9-guard-v")?;
+            let lane0_seg = engine.pitr_manifest_state.lock().lane_boundaries[&0].segment_id;
+            let lane0_wal = crate::wal::v8::multi_lane::lane_wal_path(&db, &[], 0, lane0_seg);
+            let decoy_bytes = vec![0xA5_u8; 40 * 1024];
+            let target_path = if use_symlink {
+                let decoy = dir.path().join("decoy.wal");
+                std::fs::write(&decoy, &decoy_bytes)?;
+                std::fs::remove_file(&lane0_wal)?;
+                std::os::unix::fs::symlink(&decoy, &lane0_wal)?;
+                decoy
+            } else {
+                let backup = dir.path().join("orig.wal");
+                std::fs::rename(&lane0_wal, &backup)?;
+                std::fs::write(&lane0_wal, &decoy_bytes)?;
+                lane0_wal.clone()
+            };
+            let res = engine.rotate_v8_multi_lane_active_segment(None, false);
+            assert!(
+                res.is_err(),
+                "expected V9 rotation to reject replaced WAL (use_symlink={use_symlink})"
+            );
+            assert_eq!(
+                std::fs::read(&target_path)?,
+                decoy_bytes,
+                "replacement target must not be truncated or modified (use_symlink={use_symlink})"
+            );
+            drop(engine);
+        }
+
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v9_format_guards_preserve_v8_default_and_reject_single_lane_or_recovery_point()
+    -> anyhow::Result<()> {
+        assert_eq!(
+            LsmStorageOptions::default().pitr_writer_format,
+            crate::PitrWriterFormat::V8
+        );
+
+        let dir = tempdir()?;
+        let db1 = dir.path().join("db-single");
+        let repo1 = dir.path().join("repo-single");
+        let opts1 = LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo1.clone()),
+            pitr_writer_format: crate::PitrWriterFormat::V9,
+            wal_v8_lane_count: 1,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let single = KvEngine::open_with_wal_io_mode(&db1, opts1, crate::wal::WalIoMode::Parallel);
+        let single = match single {
+            Ok(engine) => engine,
+            Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let err = single
+            .enable_pitr(crate::pitr::api::PitrOptions {
+                repository: repo1,
+                config: crate::pitr::api::PersistedPitrConfig {
+                    archive_interval: std::time::Duration::from_secs(3600),
+                    max_segment_bytes: 64 * 1024,
+                    max_unarchived_bytes: 1024 * 1024,
+                    max_source_spool_bytes: 1024 * 1024,
+                },
+                runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+            })
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("multi-lane"),
+            "unexpected single-lane V9 error: {err:#}"
+        );
+        single.close()?;
+
+        let db2 = dir.path().join("db-multi");
+        let repo2 = dir.path().join("repo-multi");
+        let Some(multi) = open_v9_multi_lane_test_engine(
+            &db2,
+            &repo2,
+            2,
+            2,
+            vec![],
+            64 * 1024,
+            8 * 1024 * 1024,
+            8 * 1024 * 1024,
+        )?
+        else {
+            return Ok(());
+        };
+        multi.put(b"rp-k", b"rp-v")?;
+        let rp_err = multi.create_recovery_point().unwrap_err();
+        assert!(
+            format!("{rp_err:#}").contains("PR 5"),
+            "unexpected V9 recovery point error: {rp_err:#}"
+        );
+        multi.close()?;
 
         Ok(())
     }

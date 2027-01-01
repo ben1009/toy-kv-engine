@@ -1961,7 +1961,7 @@ impl V8Seal {
             .checked_sub(u64::try_from(WAL_V8_FRAME_LEN)?)
             .context("v8 terminal FRONTIER offset underflows")?;
         ensure!(
-            selection.header == self.header
+            selection.header.as_v8() == Some(self.header)
                 && selection.active_boundary == self.boundary.active
                 && selection.candidate.frame_offset == terminal_offset
                 && selection.candidate.frame_digest == self.boundary.terminal_frontier_digest

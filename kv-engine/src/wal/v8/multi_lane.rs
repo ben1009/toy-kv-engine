@@ -359,6 +359,7 @@ impl MultiLaneV8Wal {
 
         let mut expected_timeline = None;
         let mut expected_epoch = None;
+        let mut expected_format = None;
         let mut seen_segment_ids = HashSet::with_capacity(owners.len());
         let mut slots = Vec::with_capacity(owners.len());
 
@@ -371,33 +372,41 @@ impl MultiLaneV8Wal {
             );
             let header = owner.header();
             ensure!(
-                header.flags & WAL_V8_HEADER_FLAG_MULTI_LANE != 0,
+                header.flags() & WAL_V8_HEADER_FLAG_MULTI_LANE != 0,
                 "lane {expected_lane_id} is missing WAL_V8_HEADER_FLAG_MULTI_LANE"
             );
             ensure!(
-                header.lane_id == expected_lane_id && header.lane_count == lane_count,
+                header.lane_id() == expected_lane_id && header.lane_count() == lane_count,
                 "lane {expected_lane_id} header identity ({}/{}) does not match expected ({expected_lane_id}/{lane_count})",
-                header.lane_id,
-                header.lane_count
+                header.lane_id(),
+                header.lane_count()
             );
+            match expected_format {
+                None => expected_format = Some(header.wal_format()),
+                Some(format) => ensure!(
+                    header.wal_format() == format,
+                    "lane {expected_lane_id} WAL format {:?} differs from lane 0 ({format:?})",
+                    header.wal_format()
+                ),
+            }
             match expected_timeline {
-                None => expected_timeline = Some(header.timeline_id),
+                None => expected_timeline = Some(header.timeline_id()),
                 Some(timeline) => ensure!(
-                    header.timeline_id == timeline,
+                    header.timeline_id() == timeline,
                     "lane {expected_lane_id} timeline_id differs from lane 0"
                 ),
             }
             match expected_epoch {
-                None => expected_epoch = Some(header.archive_epoch_id),
+                None => expected_epoch = Some(header.archive_epoch_id()),
                 Some(epoch) => ensure!(
-                    header.archive_epoch_id == epoch,
+                    header.archive_epoch_id() == epoch,
                     "lane {expected_lane_id} archive_epoch_id differs from lane 0"
                 ),
             }
             ensure!(
-                seen_segment_ids.insert(header.segment_id.0),
+                seen_segment_ids.insert(header.segment_id().0),
                 "lane {expected_lane_id} reuses segment_id {}",
-                header.segment_id.0
+                header.segment_id().0
             );
 
             slots.push(LaneSlot {
@@ -769,6 +778,10 @@ impl MultiLaneV8Wal {
         Ok(boundaries)
     }
 
+    pub(crate) fn wal_format(&self) -> crate::pitr::manifest::PitrWalFormat {
+        self.lanes[0].owner.header().wal_format()
+    }
+
     pub(crate) fn active_boundary_pairs(
         &self,
     ) -> Result<BTreeMap<u8, (ActiveBoundary, ActiveBoundary)>> {
@@ -779,6 +792,29 @@ impl MultiLaneV8Wal {
         }
 
         Ok(pairs)
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn terminal_v9_freeze_snapshots(
+        &self,
+    ) -> Result<
+        BTreeMap<
+            u8,
+            (
+                ActiveBoundary,
+                ActiveBoundary,
+                [u8; 32],
+                Option<crate::pitr::RecordedAt>,
+            ),
+        >,
+    > {
+        self.drain_admissions();
+        let mut snapshots = BTreeMap::new();
+        for slot in &self.lanes {
+            snapshots.insert(slot.lane_id, slot.owner.terminal_v9_freeze_snapshot()?);
+        }
+
+        Ok(snapshots)
     }
 
     pub(crate) fn release_all_recovery_workspaces(&self) {
@@ -1084,8 +1120,8 @@ mod tests {
         assert_eq!(multi.lane_count(), 2);
         assert!(!multi.any_poisoned());
         assert_eq!(multi.lanes().count(), 2);
-        assert_eq!(multi.lane(0)?.header().segment_id.0, 1);
-        assert_eq!(multi.lane(1)?.header().segment_id.0, 2);
+        assert_eq!(multi.lane(0)?.header().segment_id().0, 1);
+        assert_eq!(multi.lane(1)?.header().segment_id().0, 2);
         assert!(multi.lane(2).is_err());
 
         let boundaries = multi.active_boundaries()?;

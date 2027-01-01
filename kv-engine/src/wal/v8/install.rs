@@ -27,7 +27,8 @@ use super::{
     recovery::{
         WalV8RecoverySelection, WalV8SealTicket, discover_frontier_candidates,
         replay_selected_batches, select_active_candidate_for_replay,
-        select_active_candidate_for_validation,
+        select_active_candidate_for_validation, select_active_candidate_v9_for_replay,
+        select_active_candidate_v9_for_validation,
     },
 };
 
@@ -148,6 +149,164 @@ pub(crate) fn create_empty_active_image(
         durable_end: frame_offset,
         last_commit_ts: 0,
         prefix_digest: initial_prefix_digest,
+    })
+}
+
+/// Durably create the canonical empty Active image for a new v9 segment.
+#[cfg(target_os = "linux")]
+pub(crate) fn create_empty_active_v9_image(
+    path: impl AsRef<Path>,
+    header: crate::wal::v9::WalV9Header,
+) -> Result<ActiveBoundary> {
+    let path = path.as_ref();
+    let header_bytes = header.encode()?;
+    let physical_header_digest = header.physical_digest()?;
+    let initial_prefix_digest = header.initial_prefix_digest()?;
+    let generation_zero =
+        encode_generation_zero_frontier(physical_header_digest, initial_prefix_digest)?;
+    let mut image = [0_u8; crate::wal::v9::WAL_V9_HEADER_LEN + crate::wal::v9::WAL_V9_FRAME_LEN];
+    image[..crate::wal::v9::WAL_V9_HEADER_LEN].copy_from_slice(&header_bytes);
+    image[crate::wal::v9::WAL_V9_HEADER_LEN..].copy_from_slice(&generation_zero);
+
+    crate::pitr::segment::install_pitr_file_no_replace_with_faults(
+        path,
+        &image,
+        crate::pitr::segment::PitrFileInstallFaults {
+            after_header_write_before_remainder: Some(
+                "wal_v9.active_image.after_temp_header_write_before_frontier_write",
+            ),
+            after_file_write_before_sync: Some("wal_v9.active_image.after_temp_write_before_sync"),
+            after_file_sync_before_rename: Some(
+                "wal_v9.active_image.after_temp_sync_before_rename",
+            ),
+            after_rename_before_directory_sync: Some(
+                "wal_v9.active_image.after_rename_before_directory_sync",
+            ),
+            inject_empty_active_image_failures: false,
+        },
+    )?;
+
+    let mut file = File::open(path).context("open newly installed empty v9 Active WAL")?;
+    let metadata = file.metadata().context("inspect empty v9 Active WAL")?;
+    ensure!(
+        metadata.len() == image.len() as u64,
+        "new empty v9 Active WAL has an unexpected length"
+    );
+    let mut installed_image =
+        [0_u8; crate::wal::v9::WAL_V9_HEADER_LEN + crate::wal::v9::WAL_V9_FRAME_LEN];
+    file.read_exact(&mut installed_image)
+        .context("verify newly installed empty v9 Active WAL")?;
+    ensure!(
+        installed_image == image,
+        "new empty v9 Active WAL differs from its canonical image"
+    );
+
+    let frame_offset = HEADER_LEN_U64;
+    let decoded = decode_frame_structural(
+        &generation_zero,
+        frame_offset,
+        &physical_header_digest,
+        &initial_prefix_digest,
+    )?;
+    ensure!(
+        decoded.kind == super::codec::WalV8FrameKind::Frontier,
+        "new empty v9 Active WAL does not begin with generation-zero FRONTIER"
+    );
+    let frontier = WalV8Frontier::decode_body(&decoded.body)?;
+    frontier.validate_generation_zero(&initial_prefix_digest, frame_offset)?;
+
+    Ok(ActiveBoundary {
+        timeline_id: header.timeline_id.0,
+        archive_epoch_id: header.archive_epoch_id.0,
+        segment_id: header.segment_id.0,
+        incarnation: header.incarnation,
+        wal_format: crate::pitr::manifest::PitrWalFormat::V9,
+        wal_header_flags: header.flags,
+        lane_id: header.lane_id,
+        lane_count: header.lane_count,
+        ticket_end: 0,
+        durable_end: frame_offset,
+        last_commit_ts: 0,
+        prefix_digest: initial_prefix_digest,
+    })
+}
+
+/// Discover, validate, normalize and install an Active v9 WAL.
+pub(crate) fn recover_and_install_active_v9(
+    path: impl AsRef<Path>,
+    anchors: &[ActiveBoundary],
+    expected_predecessor: crate::pitr::ArchiveChainAnchor,
+    limits: WalV5Limits,
+    max_image_len: u64,
+) -> Result<WalV8InstalledRecovery> {
+    let path = path.as_ref();
+    let path_metadata = fs::symlink_metadata(path).context("inspect Active v9 WAL path")?;
+    ensure!(
+        path_metadata.file_type().is_file(),
+        "Active v9 WAL path is not a regular file"
+    );
+
+    let mut source = File::open(path).context("open Active v9 WAL for recovery")?;
+    let source_metadata = source.metadata().context("read Active v9 WAL metadata")?;
+    ensure!(
+        source_metadata.is_file(),
+        "Active v9 WAL is not a regular file"
+    );
+    let source_len = source_metadata.len();
+    ensure!(
+        (HEADER_LEN_U64 + FRAME_LEN_U64..=MAX_WAL_FILE_SIZE).contains(&source_len),
+        "Active v9 WAL length is outside the supported range"
+    );
+
+    let mut header_bytes = [0; crate::wal::v9::WAL_V9_HEADER_LEN];
+    source
+        .seek(SeekFrom::Start(0))
+        .context("seek Active v9 WAL header")?;
+    source
+        .read_exact(&mut header_bytes)
+        .context("read Active v9 WAL header")?;
+    let header = crate::wal::v9::WalV9Header::decode(&header_bytes)?;
+    ensure!(
+        header.encode()? == header_bytes,
+        "Active v9 WAL header is not canonical"
+    );
+    ensure!(
+        header.predecessor == expected_predecessor,
+        "v9 WAL predecessor differs from authoritative segment identity"
+    );
+    let header_digest: [u8; 32] = Sha256::digest(header_bytes).into();
+    let initial_prefix_digest = header.initial_prefix_digest()?;
+    let discovery = discover_frontier_candidates(
+        &mut source,
+        source_len,
+        &header_digest,
+        &initial_prefix_digest,
+    )?;
+    let (selection, replay_tickets) = select_active_candidate_v9_for_replay(
+        &mut source,
+        source_len,
+        &discovery,
+        anchors,
+        expected_predecessor,
+        limits,
+    )?;
+    let normalized_len = normalized_image_len(&selection)?;
+    ensure!(
+        normalized_len <= max_image_len && normalized_len <= MAX_WAL_FILE_SIZE,
+        "normalized Active v9 WAL exceeds the configured segment limit"
+    );
+
+    install_normalized_image(InstallRequest {
+        path,
+        source: &mut source,
+        source_len,
+        source_permissions: source_metadata.permissions(),
+        selection,
+        replay_tickets,
+        header_digest,
+        initial_prefix_digest,
+        limits,
+        normalized_len,
     })
 }
 
@@ -659,14 +818,24 @@ fn install_normalized_image(request: InstallRequest<'_>) -> Result<WalV8Installe
             &header_digest,
             &initial_prefix_digest,
         )?;
-        let verified = select_active_candidate_for_validation(
-            &mut verification_file,
-            normalized_len,
-            &verification_discovery,
-            &selection.hard_anchors,
-            selection.header.predecessor,
-            limits,
-        )?;
+        let verified = match selection.header {
+            crate::wal::v9::WalEmbeddedHeader::V8(v8) => select_active_candidate_for_validation(
+                &mut verification_file,
+                normalized_len,
+                &verification_discovery,
+                &selection.hard_anchors,
+                v8.predecessor,
+                limits,
+            )?,
+            crate::wal::v9::WalEmbeddedHeader::V9(v9) => select_active_candidate_v9_for_validation(
+                &mut verification_file,
+                normalized_len,
+                &verification_discovery,
+                &selection.hard_anchors,
+                v9.predecessor,
+                limits,
+            )?,
+        };
         ensure!(
             verified.active_boundary == selection.active_boundary
                 && verified.candidate.frontier == frontier,
@@ -776,7 +945,7 @@ pub(crate) fn replay_installed_active_batches(
         .context("seek installed Active v8 WAL header for replay")?;
     file.read_exact(&mut header_bytes)
         .context("read installed Active v8 WAL header for replay")?;
-    let header = WalV8Header::decode(&header_bytes)?;
+    let header = crate::wal::v9::WalEmbeddedHeader::decode(&header_bytes)?;
     ensure!(
         header.encode()? == header_bytes && header == installed.selection.header,
         "installed Active v8 WAL header changed before memtable replay"
@@ -795,6 +964,72 @@ pub(crate) fn replay_installed_active_batches(
         limits,
         |batch| apply(&batch),
     )
+}
+
+/// Strictly verify and stream-replay batches from a frozen v9 WAL anchored to
+/// its persisted [`crate::pitr::manifest::LogicalFrozenBoundary`].
+#[cfg(unix)]
+pub(crate) fn replay_frozen_v9_batches(
+    path: impl AsRef<Path>,
+    frozen_boundary: crate::pitr::manifest::LogicalFrozenBoundary,
+    expected_header: crate::wal::v9::WalV9Header,
+    limits: WalV5Limits,
+    mut apply: impl FnMut(&crate::pitr::WalBatch) -> Result<()>,
+) -> Result<Option<RecordedAt>> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let path = path.as_ref();
+    frozen_boundary.verify_digest(
+        crate::pitr::manifest::PersistedChainAnchor::from_archive_chain_anchor(
+            expected_header.predecessor,
+        ),
+    )?;
+    let pinned = crate::wal::v9::PinnedV9WalFile::reopen_and_verify_frozen(
+        path,
+        &expected_header,
+        frozen_boundary.sealed_end,
+    )?;
+    let (pinned_dev, pinned_ino) = pinned.device_inode();
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+        .context("open frozen v9 WAL for replay")?;
+    let meta = file.metadata().context("inspect frozen v9 WAL metadata")?;
+    ensure!(
+        meta.file_type().is_file()
+            && meta.dev() == pinned_dev
+            && meta.ino() == pinned_ino
+            && meta.len() == frozen_boundary.sealed_end,
+        "frozen v9 WAL identity or length disagrees with sealed_end"
+    );
+    let header_digest = expected_header.physical_digest()?;
+    let initial_prefix_digest = expected_header.initial_prefix_digest()?;
+    let discovery = discover_frontier_candidates(
+        &mut file,
+        frozen_boundary.sealed_end,
+        &header_digest,
+        &initial_prefix_digest,
+    )?;
+    let (selection, replay_tickets) = select_active_candidate_v9_for_replay(
+        &mut file,
+        frozen_boundary.sealed_end,
+        &discovery,
+        &[frozen_boundary.active],
+        expected_header.predecessor,
+        limits,
+    )?;
+    ensure!(
+        selection.active_boundary == frozen_boundary.active
+            && selection.candidate.frame_digest == frozen_boundary.terminal_frontier_digest
+            && selection.candidate.frame_offset + FRAME_LEN_U64 == frozen_boundary.sealed_end,
+        "frozen v9 WAL terminal frontier differs from persisted LogicalFrozenBoundary"
+    );
+    replay_selected_batches(&mut file, &selection, &replay_tickets, limits, |batch| {
+        apply(&batch)
+    })?;
+
+    Ok(replay_tickets.last().map(|ticket| ticket.recorded_at))
 }
 
 fn validate_selected_candidate(
@@ -991,6 +1226,86 @@ mod tests {
         assert_eq!(rejected[0].frame_offset, HEADER_LEN_U64 + FRAME_LEN_U64);
         assert_eq!(rejected[0].frame_end, HEADER_LEN_U64 + 2 * FRAME_LEN_U64);
         assert!(rejected[0].reason.contains("frame offset mismatch"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn v9_empty_active_image_round_trip_and_cross_format_rejection() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let v9_path = directory.path().join("active-v9.wal");
+        let epoch = ArchiveEpochId([0x12; 16]);
+        let v9_header = crate::wal::v9::WalV9Header {
+            timeline_id: TimelineId([0x11; 16]),
+            archive_epoch_id: epoch,
+            segment_id: SegmentId(0),
+            predecessor: crate::pitr::ArchiveChainAnchor::Genesis {
+                archive_epoch_id: epoch,
+            },
+            incarnation: [0x34; 16],
+            flags: super::super::codec::WAL_V8_HEADER_FLAG_MULTI_LANE,
+            lane_id: 0,
+            lane_count: 2,
+        };
+        let boundary = create_empty_active_v9_image(&v9_path, v9_header)?;
+        assert_eq!(
+            boundary.wal_format,
+            crate::pitr::manifest::PitrWalFormat::V9
+        );
+
+        let installed = recover_and_install_active_v9(
+            &v9_path,
+            &[boundary],
+            v9_header.predecessor,
+            LIVE_WAL_V5_LIMITS,
+            MAX_WAL_FILE_SIZE,
+        )?;
+        assert_eq!(
+            installed.active_boundary.wal_format,
+            crate::pitr::manifest::PitrWalFormat::V9
+        );
+        assert_eq!(installed.image_len, HEADER_LEN_U64 + FRAME_LEN_U64);
+        assert_eq!(installed.next_ticket, 0);
+        assert_eq!(installed.selection.header.as_v9(), Some(v9_header));
+
+        // V8 recovery must reject V9 headers fail-closed.
+        let v8_boundary_for_v9 = ActiveBoundary {
+            wal_format: crate::pitr::manifest::PitrWalFormat::V8,
+            ..boundary
+        };
+        assert!(
+            recover_and_install_active(
+                &v9_path,
+                &[v8_boundary_for_v9],
+                ChainAnchor::Genesis {
+                    archive_epoch_id: epoch,
+                },
+                LIVE_WAL_V5_LIMITS,
+                MAX_WAL_FILE_SIZE,
+            )
+            .is_err()
+        );
+
+        // V9 recovery must reject V8 headers fail-closed.
+        let v8_path = directory.path().join("active-v8.wal");
+        let v8_header = test_header();
+        let v8_boundary = create_empty_active_image(&v8_path, v8_header)?;
+        let v9_boundary_for_v8 = ActiveBoundary {
+            wal_format: crate::pitr::manifest::PitrWalFormat::V9,
+            ..v8_boundary
+        };
+        assert!(
+            recover_and_install_active_v9(
+                &v8_path,
+                &[v9_boundary_for_v8],
+                crate::pitr::ArchiveChainAnchor::Genesis {
+                    archive_epoch_id: v8_header.archive_epoch_id,
+                },
+                LIVE_WAL_V5_LIMITS,
+                MAX_WAL_FILE_SIZE,
+            )
+            .is_err()
+        );
 
         Ok(())
     }

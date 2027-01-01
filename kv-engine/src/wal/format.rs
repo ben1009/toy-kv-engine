@@ -243,9 +243,9 @@ const V9: WalFormatDescriptor = WalFormatDescriptor {
     io: WalIoPolicy::Selectable {
         default: WalIoMode::Parallel,
     },
-    parallel_recovery: WalParallelRecovery::PendingImplementation,
-    reader_implemented: false,
-    writer_implemented: false,
+    parallel_recovery: WalParallelRecovery::Covered,
+    reader_implemented: true,
+    writer_implemented: true,
 };
 
 impl WalFormatDescriptor {
@@ -480,7 +480,7 @@ mod tests {
     }
 
     #[test]
-    fn v9_contract_is_registered_and_fails_closed_until_implemented() {
+    fn v9_contract_supports_default_parallel_and_explicit_leader_io() {
         let descriptor = WalFormatDescriptor::for_version(WAL_FORMAT_VERSION_V9).unwrap();
         assert_eq!(descriptor.version, Some(WAL_FORMAT_VERSION_V9));
         assert_eq!(descriptor.framing, WalFraming::EmbeddedFrontier);
@@ -492,13 +492,12 @@ mod tests {
             WalRecoveryPolicy::ActiveFrontierFallback
         );
         assert_eq!(descriptor.io.default_path(), WalIoPath::Parallel);
-        assert_eq!(
-            descriptor.parallel_recovery,
-            WalParallelRecovery::PendingImplementation
-        );
-        assert!(!descriptor.reader_implemented);
-        assert!(!descriptor.writer_implemented);
-        assert!(WalFormatDescriptor::reader(WAL_FORMAT_VERSION_V9).is_err());
-        assert!(WalFormatDescriptor::writer(WAL_FORMAT_VERSION_V9).is_err());
+        assert_eq!(descriptor.parallel_recovery, WalParallelRecovery::Covered);
+        assert!(descriptor.reader_implemented);
+        assert!(descriptor.writer_implemented);
+        assert!(descriptor.io.supports(WalIoMode::Leader));
+        assert!(descriptor.io.supports(WalIoMode::Parallel));
+        assert!(WalFormatDescriptor::reader(WAL_FORMAT_VERSION_V9).is_ok());
+        assert!(WalFormatDescriptor::writer(WAL_FORMAT_VERSION_V9).is_ok());
     }
 }
