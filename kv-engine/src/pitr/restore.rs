@@ -303,8 +303,8 @@ pub(crate) fn verify_source_object(object: &PitrRestoreSourceObject, bytes: &[u8
         );
     }
     let digest = match object.kind {
-        // The sidecar is not a WAL; its name is bound to a plain whole-object digest.
-        ArchiveObjectKind::Seal => Sha256::digest(bytes).into(),
+        // Sidecars and V9 indices are bound to plain whole-object SHA-256 digests.
+        ArchiveObjectKind::Seal | ArchiveObjectKind::Index => Sha256::digest(bytes).into(),
         ArchiveObjectKind::Wal => object.wal_digest_policy.digest(bytes)?,
     };
     ensure!(
@@ -553,6 +553,9 @@ impl ExactRestoreExecutor {
             let slot = match object.kind {
                 ArchiveObjectKind::Wal => &mut entry.0,
                 ArchiveObjectKind::Seal => &mut entry.1,
+                ArchiveObjectKind::Index => {
+                    anyhow::bail!("v9 PITR index restore requires RFC 042 PR 6");
+                }
             };
             ensure!(!*slot, "PITR restore source object is duplicated");
             *slot = true;
@@ -2107,6 +2110,9 @@ mod tests {
                 let bytes = match object.kind {
                     ArchiveObjectKind::Wal => wal.clone(),
                     ArchiveObjectKind::Seal => seal.clone(),
+                    ArchiveObjectKind::Index => {
+                        unreachable!("legacy restore test does not produce V9 index objects")
+                    }
                 };
 
                 (object, bytes)

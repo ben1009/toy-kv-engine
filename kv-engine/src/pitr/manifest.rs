@@ -619,6 +619,10 @@ pub(crate) struct PitrState {
     /// multi-lane epochs, lane `0` mirrors `predecessor_anchor`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) lane_predecessor_anchors: BTreeMap<u8, PersistedChainAnchor>,
+    /// Per-lane logical anchors of the most recently reclaimed V9 obligation,
+    /// preserving the authoritative chain base after old obligations are pruned.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) lane_reclaimed_anchors: BTreeMap<u8, PersistedChainAnchor>,
     /// Per-lane archive watermarks keyed by `lane_id` (`0..wal_lane_count`).
     /// Omitted on the wire for single-lane epochs (`wal_lane_count == 1`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -659,6 +663,7 @@ impl Default for PitrState {
             wal_lane_count: 1,
             lane_boundaries: BTreeMap::new(),
             lane_predecessor_anchors: BTreeMap::new(),
+            lane_reclaimed_anchors: BTreeMap::new(),
             lane_archive_watermarks: BTreeMap::new(),
             next_segment_id: 0,
             epoch_genesis_anchor: None,
@@ -829,6 +834,7 @@ impl PitrState {
                     && self.active_boundary.is_none()
                     && self.lane_boundaries.is_empty()
                     && self.lane_predecessor_anchors.is_empty()
+                    && self.lane_reclaimed_anchors.is_empty()
                     && self.lane_archive_watermarks.is_empty()
                     && self.wal_lane_count == 1
                     && self.obligations.is_empty()
@@ -892,6 +898,7 @@ impl PitrState {
                     && self.active_boundary.is_none()
                     && self.lane_boundaries.is_empty()
                     && self.lane_predecessor_anchors.is_empty()
+                    && self.lane_reclaimed_anchors.is_empty()
                     && self.lane_archive_watermarks.is_empty()
                     && self.wal_lane_count >= 1
                     && self.obligations.is_empty()
@@ -1011,6 +1018,22 @@ impl PitrState {
                     self.lane_predecessor_anchors.len() == usize::from(self.wal_lane_count),
                     "multi-lane PITR lane_predecessor_anchors count does not match wal_lane_count"
                 );
+                for (&lane_id, &anchor) in &self.lane_reclaimed_anchors {
+                    ensure!(
+                        lane_id < self.wal_lane_count,
+                        "multi-lane PITR lane_reclaimed_anchors lane_id {lane_id} out of range"
+                    );
+                    ensure!(
+                        matches!(
+                            anchor,
+                            PersistedChainAnchor::LogicalSegmentV9 {
+                                logical_anchor_digest,
+                                ..
+                            } if logical_anchor_digest != [0; 32]
+                        ),
+                        "multi-lane PITR lane_reclaimed_anchors requires nonzero LogicalSegmentV9 anchor"
+                    );
+                }
                 ensure!(
                     self.predecessor_anchor == self.lane_predecessor_anchors.get(&0).copied(),
                     "multi-lane PITR predecessor_anchor does not mirror lane 0"
@@ -3345,6 +3368,7 @@ fn reject_pre_v11_multi_lane_keys(value: &serde_json::Value) -> Result<()> {
             !object.contains_key("wal_lane_count")
                 && !object.contains_key("lane_boundaries")
                 && !object.contains_key("lane_predecessor_anchors")
+                && !object.contains_key("lane_reclaimed_anchors")
                 && !object.contains_key("lane_archive_watermarks"),
             "pre-v11 PITR snapshot cannot contain multi-lane fields"
         );
@@ -3369,6 +3393,7 @@ fn reject_pre_v12_v9_keys(value: &serde_json::Value) -> Result<()> {
                 "v9_pending_switch_plan",
                 "v9_installed_switch_plan",
                 "v9_frozen_boundary",
+                "lane_reclaimed_anchors",
                 "LogicalSegmentV9",
                 "V9FreezeStarted",
                 "V9GenerationInstalled",
@@ -3601,6 +3626,7 @@ fn disabled_lifecycle_state(state: &PitrState) -> PitrState {
     disabled.wal_lane_count = 1;
     disabled.lane_boundaries.clear();
     disabled.lane_predecessor_anchors.clear();
+    disabled.lane_reclaimed_anchors.clear();
     disabled.lane_archive_watermarks.clear();
     disabled.obligations.clear();
     disabled.uncertain_segment_id = None;
@@ -4292,7 +4318,18 @@ fn apply_multi_lane_segments_reclaimed(state: &mut PitrState, segment_ids: Vec<u
         "MultiLaneSegmentsReclaimed does not cover every lane"
     );
     for seg_id in segment_ids {
-        state.obligations.remove(&seg_id);
+        if let Some(obligation) = state.obligations.remove(&seg_id)
+            && obligation.wal_format == PitrWalFormat::V9
+            && let Some(frozen) = obligation.v9_frozen_boundary
+        {
+            state.lane_reclaimed_anchors.insert(
+                obligation.lane_id,
+                PersistedChainAnchor::LogicalSegmentV9 {
+                    segment_id: seg_id,
+                    logical_anchor_digest: frozen.logical_anchor_digest,
+                },
+            );
+        }
     }
 
     Ok(())

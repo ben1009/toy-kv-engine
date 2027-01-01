@@ -60,7 +60,7 @@ const V7_ENTRY_BYTES: usize = 40;
 const V8_MAGIC: &[u8; 8] = b"TKVSEAL3";
 const V8_VERSION: u16 = 3;
 const V8_HEADER_BYTES: usize = 320;
-const V8_ENTRY_BYTES: usize = 40;
+pub(crate) const V8_ENTRY_BYTES: usize = 40;
 // A v7 WAL needs one frame for its header, generation-zero frontier, and
 // terminal frontier. Every ticket needs at least one DATA frame. This bounds
 // both the ticket index and decoded sidecar size at the global WAL file limit.
@@ -1384,7 +1384,7 @@ impl V8Seal {
         Self::validation_memory_bytes_for_flags(max_sealable_end, maximum_ticket_end, flags)
     }
 
-    fn encode_v8_seal_entry(entry: &V8SealEntry) -> [u8; V8_ENTRY_BYTES] {
+    pub(crate) fn encode_v8_seal_entry(entry: &V8SealEntry) -> [u8; V8_ENTRY_BYTES] {
         let mut out = [0_u8; V8_ENTRY_BYTES];
         out[..8].copy_from_slice(&entry.ticket.to_be_bytes());
         out[8..16].copy_from_slice(&entry.first_data_offset.to_be_bytes());
@@ -1397,6 +1397,41 @@ impl V8Seal {
             out[38..40].copy_from_slice(&packed_index.to_be_bytes());
         }
         out
+    }
+
+    pub(crate) fn decode_v8_seal_entry(
+        bytes: &[u8; V8_ENTRY_BYTES],
+        supports_packed_data: bool,
+    ) -> Result<V8SealEntry> {
+        let packed_record_index = match bytes[36] {
+            0 => {
+                ensure!(
+                    bytes[37..40] == [0, 0, 0],
+                    "nonzero v8/v9 PITR index reserved field"
+                );
+                None
+            }
+            1 => {
+                ensure!(bytes[37] == 0, "nonzero v8/v9 PITR index reserved field");
+                ensure!(
+                    supports_packed_data,
+                    "v8/v9 PITR packed record index requires PACKED_DATA header flag"
+                );
+                Some(u16::from_be_bytes(bytes[38..40].try_into()?))
+            }
+            _ => anyhow::bail!("invalid v8/v9 PITR index packed marker"),
+        };
+
+        Ok(V8SealEntry {
+            ticket: u64::from_be_bytes(bytes[..8].try_into()?),
+            first_data_offset: u64::from_be_bytes(bytes[8..16].try_into()?),
+            packed_record_index,
+            commit_ts: u64::from_be_bytes(bytes[16..24].try_into()?),
+            recorded_at: RecordedAt {
+                secs: i64::from_be_bytes(bytes[24..32].try_into()?),
+                nanos: u32::from_be_bytes(bytes[32..36].try_into()?),
+            },
+        })
     }
 
     fn write_v8_seal_header(

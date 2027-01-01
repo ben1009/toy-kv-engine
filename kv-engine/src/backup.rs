@@ -2132,6 +2132,9 @@ impl BackupRepository {
                         crate::pitr::archive::ArchiveObjectKind::Seal => {
                             sealed_seal_bytes = Some(bytes);
                         }
+                        crate::pitr::archive::ArchiveObjectKind::Index => {
+                            bail!("v9 PITR index verification requires RFC 042 PR 6");
+                        }
                     }
                 }
             }
@@ -2248,18 +2251,20 @@ impl BackupRepository {
         let replay = crate::pitr::catalog::replay_catalog(&catalog_bytes)?;
         let mut referenced = HashSet::new();
         for record in replay.records {
-            let segments = match record {
+            let (segments, v9_segments) = match record {
                 crate::pitr::catalog::PitrCatalogRecord::CommitSegment { metadata } => {
-                    vec![metadata]
+                    (vec![metadata], Vec::new())
+                }
+                crate::pitr::catalog::PitrCatalogRecord::CommitSegmentV9 { metadata } => {
+                    (Vec::new(), vec![*metadata])
                 }
                 crate::pitr::catalog::PitrCatalogRecord::RetentionSnapshot(snapshot) => {
                     snapshot.ensure_legacy_only("archive GC")?;
-                    snapshot.segments
+                    (snapshot.segments, Vec::new())
                 }
-                crate::pitr::catalog::PitrCatalogRecord::CoverageBreak(_) => Vec::new(),
-                crate::pitr::catalog::PitrCatalogRecord::CommitSegmentV9 { .. }
+                crate::pitr::catalog::PitrCatalogRecord::CoverageBreak(_)
                 | crate::pitr::catalog::PitrCatalogRecord::CoverageBreakV9(_) => {
-                    bail!("v9 PITR catalog records are not supported by archive GC yet")
+                    (Vec::new(), Vec::new())
                 }
             };
             for metadata in segments {
@@ -2276,6 +2281,22 @@ impl BackupRepository {
                     metadata.key.segment_id,
                     crate::pitr::archive::ArchiveObjectKind::Seal,
                     metadata.seal_digest,
+                ));
+            }
+            for metadata in v9_segments {
+                referenced.insert(crate::pitr::archive::archive_object_name(
+                    metadata.key.timeline_id,
+                    metadata.key.archive_epoch_id,
+                    metadata.key.segment_id,
+                    crate::pitr::archive::ArchiveObjectKind::Wal,
+                    metadata.wal_digest,
+                ));
+                referenced.insert(crate::pitr::archive::archive_object_name(
+                    metadata.key.timeline_id,
+                    metadata.key.archive_epoch_id,
+                    metadata.key.segment_id,
+                    crate::pitr::archive::ArchiveObjectKind::Index,
+                    metadata.index_digest,
                 ));
             }
         }
@@ -2305,7 +2326,9 @@ impl BackupRepository {
             let bytes = File::from(file).metadata()?.len();
             if name.starts_with('.') && name.contains(".tmp-") {
                 staging = staging.saturating_add(bytes);
-            } else if (name.ends_with(".wal") || name.ends_with(".seal"))
+            } else if (name.ends_with(".wal")
+                || name.ends_with(".seal")
+                || name.ends_with(".v9idx"))
                 && !referenced.contains(&name)
             {
                 orphan = orphan.saturating_add(bytes);
@@ -2357,24 +2380,25 @@ impl BackupRepository {
             };
         let catalog = crate::pitr::catalog::replay_catalog(&catalog_bytes)?;
         let mut segments = Vec::new();
+        let mut v9_segments = Vec::new();
         for record in &catalog.records {
             match record {
                 crate::pitr::catalog::PitrCatalogRecord::CommitSegment { metadata } => {
                     segments.push(metadata);
                 }
+                crate::pitr::catalog::PitrCatalogRecord::CommitSegmentV9 { metadata } => {
+                    v9_segments.push(metadata.as_ref());
+                }
                 crate::pitr::catalog::PitrCatalogRecord::RetentionSnapshot(snapshot) => {
                     snapshot.ensure_legacy_only("base interval loading")?;
                     segments.extend(&snapshot.segments);
                 }
-                crate::pitr::catalog::PitrCatalogRecord::CoverageBreak(_) => {}
-                crate::pitr::catalog::PitrCatalogRecord::CommitSegmentV9 { .. }
-                | crate::pitr::catalog::PitrCatalogRecord::CoverageBreakV9(_) => {
-                    bail!("v9 PITR catalog records are not supported by base interval loading yet")
-                }
+                crate::pitr::catalog::PitrCatalogRecord::CoverageBreak(_)
+                | crate::pitr::catalog::PitrCatalogRecord::CoverageBreakV9(_) => {}
             }
         }
 
-        self.load_pitr_base_intervals_for_segments(selector, &segments)
+        self.load_pitr_base_intervals_for_segments_with_v9(selector, &segments, &v9_segments)
     }
 
     #[cfg(target_os = "linux")]
@@ -2382,6 +2406,16 @@ impl BackupRepository {
         &self,
         selector: Option<crate::pitr::api::RecoverySelector>,
         segments: &[&crate::pitr::catalog::SegmentMetadata],
+    ) -> Result<Vec<crate::pitr::api::RecoveryInterval>> {
+        self.load_pitr_base_intervals_for_segments_with_v9(selector, segments, &[])
+    }
+
+    #[cfg(target_os = "linux")]
+    fn load_pitr_base_intervals_for_segments_with_v9(
+        &self,
+        selector: Option<crate::pitr::api::RecoverySelector>,
+        segments: &[&crate::pitr::catalog::SegmentMetadata],
+        v9_segments: &[&crate::pitr::catalog::ArchiveSegmentMetadata],
     ) -> Result<Vec<crate::pitr::api::RecoveryInterval>> {
         let replay = self.load_replay()?;
         let backups =
@@ -2423,11 +2457,15 @@ impl BackupRepository {
         let mut segments = segments.to_vec();
         segments.sort_by_key(|metadata| metadata.key.segment_id.0);
         segments.dedup_by_key(|metadata| metadata.key);
+        let mut v9_segments = v9_segments.to_vec();
+        v9_segments.sort_by_key(|metadata| metadata.key.segment_id.0);
+        v9_segments.dedup_by_key(|metadata| metadata.key);
         let wal_dir =
             match openat_no_follow(&self.root, "wal", libc::O_RDONLY | libc::O_DIRECTORY, 0) {
                 Ok(wal_dir) => Some(wal_dir),
                 Err(error)
                     if segments.is_empty()
+                        && v9_segments.is_empty()
                         && error
                             .downcast_ref::<std::io::Error>()
                             .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
@@ -2481,6 +2519,35 @@ impl BackupRepository {
                 }
             }
         };
+        let read_v9_index_time_bounds =
+            |metadata: &crate::pitr::catalog::ArchiveSegmentMetadata| -> Result<(
+                Option<crate::pitr::RecordedAt>,
+                Option<crate::pitr::RecordedAt>,
+            )> {
+                let index_name = crate::pitr::archive::archive_object_name(
+                    metadata.key.timeline_id,
+                    metadata.key.archive_epoch_id,
+                    metadata.key.segment_id,
+                    crate::pitr::archive::ArchiveObjectKind::Index,
+                    metadata.index_digest,
+                );
+                let index_fd = openat_no_follow(
+                    wal_dir
+                        .as_ref()
+                        .ok_or_else(|| anyhow!("PITR WAL object directory is missing"))?,
+                    &index_name,
+                    libc::O_RDONLY,
+                    0,
+                )?;
+                let mut index_bytes = Vec::new();
+                File::from(index_fd).read_to_end(&mut index_bytes)?;
+                let index =
+                    crate::pitr::v9_archive::decode_v9_archive_index(metadata, &index_bytes)?;
+                Ok((
+                    index.entries.first().map(|entry| entry.recorded_at),
+                    index.entries.last().map(|entry| entry.recorded_at),
+                ))
+            };
         let mut out = Vec::with_capacity(intervals.len());
         for (base, mut interval) in intervals {
             let mut commit_start = interval
@@ -2497,59 +2564,80 @@ impl BackupRepository {
                 .as_ref()
                 .map(|bounds| *bounds.end());
             if base.lane_count() >= 2 {
+                enum IntervalSeg<'a> {
+                    V8(&'a crate::pitr::catalog::SegmentMetadata),
+                    V9(&'a crate::pitr::catalog::ArchiveSegmentMetadata),
+                }
                 let lane_count = base.lane_count();
                 let lane_boundaries = base.resolved_lane_boundaries();
                 let mut lane_chains = Vec::with_capacity(usize::from(lane_count));
                 for lane_id in 0..lane_count {
                     let lb = lane_boundaries[&lane_id];
-                    let mut predecessor = match lb.boundary_anchor {
-                        crate::pitr::manifest::PersistedChainAnchor::Genesis {
-                            archive_epoch_id,
-                        } => crate::pitr::ChainAnchor::Genesis {
-                            archive_epoch_id: crate::pitr::ArchiveEpochId(archive_epoch_id),
-                        },
-                        crate::pitr::manifest::PersistedChainAnchor::Segment {
-                            segment_id,
-                            wal_digest,
-                            seal_digest,
-                        } => crate::pitr::ChainAnchor::Segment(crate::pitr::SegmentAnchor {
-                            segment_id: crate::pitr::SegmentId(segment_id),
-                            wal_digest,
-                            seal_digest,
-                        }),
-                        crate::pitr::manifest::PersistedChainAnchor::LogicalSegmentV9 {
-                            ..
-                        } => {
-                            anyhow::bail!(
-                                "V9 logical chain anchor is not yet supported by legacy backup paths"
-                            )
-                        }
-                    };
+                    let mut predecessor = lb.boundary_anchor.to_archive_chain_anchor();
                     let mut chain = Vec::new();
-                    while let Some(&metadata) = segments.iter().find(|metadata| {
-                        metadata.key.repository_id == interval.repository_id
-                            && metadata.key.timeline_id.0 == interval.timeline_id
-                            && metadata.key.archive_epoch_id.0 == interval.archive_epoch_id
-                            && metadata.lane_count() == lane_count
-                            && metadata.lane_id() == lane_id
-                            && metadata.predecessor == predecessor
-                    }) {
-                        chain.push(metadata);
-                        predecessor = crate::pitr::ChainAnchor::Segment(metadata.anchor);
+                    loop {
+                        let legacy_pred = match predecessor {
+                            crate::pitr::ArchiveChainAnchor::Genesis { archive_epoch_id } => {
+                                Some(crate::pitr::ChainAnchor::Genesis { archive_epoch_id })
+                            }
+                            crate::pitr::ArchiveChainAnchor::LegacySegment(anchor) => {
+                                Some(crate::pitr::ChainAnchor::Segment(anchor))
+                            }
+                            crate::pitr::ArchiveChainAnchor::LogicalSegmentV9(_) => None,
+                        };
+                        if let Some(lp) = legacy_pred
+                            && let Some(&metadata) = segments.iter().find(|metadata| {
+                                metadata.key.repository_id == interval.repository_id
+                                    && metadata.key.timeline_id.0 == interval.timeline_id
+                                    && metadata.key.archive_epoch_id.0 == interval.archive_epoch_id
+                                    && metadata.lane_count() == lane_count
+                                    && metadata.lane_id() == lane_id
+                                    && metadata.predecessor == lp
+                            })
+                        {
+                            predecessor =
+                                crate::pitr::ArchiveChainAnchor::LegacySegment(metadata.anchor);
+                            chain.push(IntervalSeg::V8(metadata));
+                            continue;
+                        }
+                        if let Some(&metadata) = v9_segments.iter().find(|metadata| {
+                            metadata.key.repository_id == interval.repository_id
+                                && metadata.key.timeline_id.0 == interval.timeline_id
+                                && metadata.key.archive_epoch_id.0 == interval.archive_epoch_id
+                                && metadata.lane_count == lane_count
+                                && metadata.lane_id == lane_id
+                                && metadata.predecessor == predecessor
+                        }) {
+                            predecessor =
+                                crate::pitr::ArchiveChainAnchor::LogicalSegmentV9(metadata.anchor);
+                            chain.push(IntervalSeg::V9(metadata));
+                            continue;
+                        }
+                        break;
                     }
                     lane_chains.push(chain);
                 }
                 let min_complete_gen = lane_chains.iter().map(Vec::len).min().unwrap_or(0);
                 for chain in &lane_chains {
-                    for metadata in chain.iter().take(min_complete_gen) {
-                        if let Some(first) = metadata.first_commit_ts {
+                    for seg in chain.iter().take(min_complete_gen) {
+                        let (first_ts, last_ts, (first_recorded_at, last_recorded_at)) = match seg {
+                            IntervalSeg::V8(metadata) => (
+                                metadata.first_commit_ts,
+                                metadata.last_commit_ts,
+                                read_seal_time_bounds(metadata)?,
+                            ),
+                            IntervalSeg::V9(metadata) => (
+                                metadata.first_commit_ts,
+                                metadata.last_commit_ts,
+                                read_v9_index_time_bounds(metadata)?,
+                            ),
+                        };
+                        if let Some(first) = first_ts {
                             commit_start = Some(commit_start.map_or(first, |old| old.min(first)));
                         }
-                        if let Some(last) = metadata.last_commit_ts {
+                        if let Some(last) = last_ts {
                             commit_end = Some(commit_end.map_or(last, |old| old.max(last)));
                         }
-                        let (first_recorded_at, last_recorded_at) =
-                            read_seal_time_bounds(metadata)?;
                         if let Some(first) = first_recorded_at {
                             let first = first.as_system_time()?;
                             recorded_start =

@@ -73,7 +73,7 @@ pub(crate) enum ArchiveTransactionOutcome {
 
 #[cfg(target_os = "linux")]
 #[derive(Debug)]
-struct ArchiveThrottleWait(Duration);
+pub(crate) struct ArchiveThrottleWait(pub(crate) Duration);
 
 #[cfg(target_os = "linux")]
 impl std::fmt::Display for ArchiveThrottleWait {
@@ -84,6 +84,14 @@ impl std::fmt::Display for ArchiveThrottleWait {
 
 #[cfg(target_os = "linux")]
 impl std::error::Error for ArchiveThrottleWait {}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct V9StagingContext {
+    pub(crate) wal_dir: std::fs::File,
+    pub(crate) limiter: Arc<PitrArchiveLimiter>,
+    pub(crate) priority: Arc<parking_lot::Mutex<crate::pitr::api::ArchiveIoPriority>>,
+    pub(crate) transfer_mode: Arc<parking_lot::Mutex<crate::pitr::api::ArchiveTransferMode>>,
+}
 
 #[cfg(target_os = "linux")]
 #[derive(Debug)]
@@ -100,6 +108,121 @@ pub(crate) struct PitrArchiver {
 impl PitrArchiver {
     pub(crate) fn staging_bytes(&self) -> u64 {
         self.stager.staging_bytes()
+    }
+
+    pub(crate) fn v9_staging_context(&self) -> Result<V9StagingContext> {
+        Ok(V9StagingContext {
+            wal_dir: self.stager.clone_staging_dir()?,
+            limiter: Arc::clone(&self.limiter),
+            priority: Arc::clone(&self.priority),
+            transfer_mode: Arc::clone(&self.transfer_mode),
+        })
+    }
+
+    /// Publish an already-verified and `sync_all()`-ed V9 WAL + `.v9idx` index
+    /// pair and commit its `CommitSegmentV9` record to `PITR_CATALOG_LOG` v3.
+    pub(crate) fn publish_prepared_v9_lane(
+        &mut self,
+        prepared: &mut crate::pitr::v9_archive::PreparedV9StagedLane,
+        now: Instant,
+        cancellation: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<ArchiveTransactionOutcome> {
+        check_archive_cancellation(cancellation)?;
+        let _repository_lock = self.stager.lock_exclusive()?;
+        let chunk_bytes = usize::try_from(self.limiter.burst_bytes().max(1))
+            .unwrap_or(usize::MAX)
+            .min(4 * 1024 * 1024);
+        let chunk_now = std::cell::Cell::new(now.max(Instant::now()));
+        let temp_consumed = self.stager.publish_staged_v9_wal_and_index(
+            &prepared.metadata,
+            &prepared.staged_wal_temp.temp_name,
+            &prepared.index_bytes,
+            chunk_bytes,
+            Some(&self.priority),
+            |bytes| {
+                check_archive_cancellation(cancellation)?;
+                let Some(charge) = NonZeroU64::new(bytes) else {
+                    return Ok(());
+                };
+                loop {
+                    match self.limiter.try_grant(charge, chunk_now.get())? {
+                        Duration::ZERO => break,
+                        wait => {
+                            wait_for_archive_tokens(wait, cancellation)?;
+                            chunk_now.set(Instant::now());
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        if temp_consumed {
+            prepared.staged_wal_temp.mark_consumed();
+        }
+
+        self.commit_and_persist_v9_catalog(prepared.metadata.clone())
+    }
+
+    fn commit_and_persist_v9_catalog(
+        &mut self,
+        metadata: crate::pitr::catalog::ArchiveSegmentMetadata,
+    ) -> Result<ArchiveTransactionOutcome> {
+        let previous_catalog = self.catalog.clone();
+        let expected = metadata.clone();
+        let publication = self.catalog.commit_segment_v9(metadata)?;
+
+        if matches!(publication, ArchivePublicationOutcome::Committed { .. })
+            && let Err(error) = self.persist_catalog()
+        {
+            let sequence = match publication {
+                ArchivePublicationOutcome::Committed { sequence } => sequence,
+                ArchivePublicationOutcome::AlreadyCommitted { .. } => unreachable!(),
+            };
+            return match self.revalidate_v9_segment(&expected) {
+                Ok(true) => {
+                    Ok(ArchiveTransactionOutcome::PublishedButNotDurable { sequence, error })
+                }
+                Ok(false) => {
+                    self.catalog = previous_catalog;
+                    Err(error)
+                }
+                Err(revalidation_error) => Ok(ArchiveTransactionOutcome::PublicationUnknown {
+                    sequence,
+                    fsync_error: error,
+                    revalidation_error,
+                }),
+            };
+        }
+
+        Ok(match publication {
+            ArchivePublicationOutcome::Committed { sequence } => {
+                ArchiveTransactionOutcome::Committed { sequence }
+            }
+            ArchivePublicationOutcome::AlreadyCommitted { sequence } => {
+                ArchiveTransactionOutcome::AlreadyCommitted { sequence }
+            }
+        })
+    }
+
+    fn revalidate_v9_segment(
+        &self,
+        expected: &crate::pitr::catalog::ArchiveSegmentMetadata,
+    ) -> Result<bool> {
+        let bytes = std::fs::read(&self.catalog_path)?;
+        let replay = crate::pitr::catalog::replay_catalog(&bytes)?;
+
+        Ok(replay.records.iter().any(|record| match record {
+            crate::pitr::catalog::PitrCatalogRecord::CommitSegmentV9 { metadata } => {
+                metadata.as_ref() == expected
+            }
+            crate::pitr::catalog::PitrCatalogRecord::RetentionSnapshot(snapshot) => snapshot
+                .v9_segments
+                .iter()
+                .any(|metadata| metadata == expected),
+            crate::pitr::catalog::PitrCatalogRecord::CommitSegment { .. }
+            | crate::pitr::catalog::PitrCatalogRecord::CoverageBreak(_)
+            | crate::pitr::catalog::PitrCatalogRecord::CoverageBreakV9(_) => false,
+        }))
     }
 
     #[allow(dead_code)]
