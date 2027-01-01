@@ -105,6 +105,24 @@ fn classify_staging_io_error(err: anyhow::Error) -> anyhow::Error {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StagedWalSyncMode {
+    CopyTemp,
+    ReflinkTemp,
+    HardLinkSource,
+}
+
+#[cfg(target_os = "linux")]
+fn classify_staged_wal_sync_error(mode: StagedWalSyncMode, err: std::io::Error) -> anyhow::Error {
+    match mode {
+        StagedWalSyncMode::CopyTemp | StagedWalSyncMode::ReflinkTemp => {
+            classify_staging_io_error(err.into())
+        }
+        StagedWalSyncMode::HardLinkSource => err.into(),
+    }
+}
+
 /// Configuration bounds for the V9 single-pass streaming background archiver.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct V9StreamingArchiveConfig {
@@ -2022,7 +2040,7 @@ pub(crate) fn stream_verify_and_stage_v9_lane(
         [0_u8; 32],
     );
 
-    let mut copied_mode = false;
+    let mut sync_mode = StagedWalSyncMode::CopyTemp;
     let mut staged_file: Option<(StagedV9WalTemp, std::fs::File)> = None;
 
     if !matches!(transfer_mode, crate::pitr::api::ArchiveTransferMode::Copy)
@@ -2037,6 +2055,7 @@ pub(crate) fn stream_verify_and_stage_v9_lane(
             )
             .map_err(classify_staging_io_error)?
     {
+        sync_mode = StagedWalSyncMode::ReflinkTemp;
         temp.seek(SeekFrom::Start(0))
             .map_err(|e| classify_staging_io_error(e.into()))?;
         let handle = StagedV9WalTemp {
@@ -2058,6 +2077,7 @@ pub(crate) fn stream_verify_and_stage_v9_lane(
         )
         .map_err(classify_staging_io_error)?
     {
+        sync_mode = StagedWalSyncMode::HardLinkSource;
         let handle = StagedV9WalTemp {
             wal_dir: staging_dir
                 .try_clone()
@@ -2098,7 +2118,7 @@ pub(crate) fn stream_verify_and_stage_v9_lane(
         }
         (temp, guard, None)
     } else {
-        copied_mode = true;
+        sync_mode = StagedWalSyncMode::CopyTemp;
         let source = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
@@ -2130,7 +2150,11 @@ pub(crate) fn stream_verify_and_stage_v9_lane(
     };
 
     let charge_bytes = |bytes: u64| -> Result<()> {
-        let mult = if copied_mode { 2_u64 } else { 1_u64 };
+        let mult = if sync_mode == StagedWalSyncMode::CopyTemp {
+            2_u64
+        } else {
+            1_u64
+        };
         let mut remaining_charge = bytes.saturating_mul(mult);
         let mut now = Instant::now();
         while remaining_charge > 0 {
@@ -2199,7 +2223,11 @@ pub(crate) fn stream_verify_and_stage_v9_lane(
     )?;
 
     let mut remaining = frozen_boundary.sealed_end - fixed_prefix_len;
-    let mult = if copied_mode { 2_u64 } else { 1_u64 };
+    let mult = if sync_mode == StagedWalSyncMode::CopyTemp {
+        2_u64
+    } else {
+        1_u64
+    };
     let rate_limited_buf_cap = if limiter.is_rate_limited() {
         let per_byte_budget = (limiter.burst_bytes() / mult).max(WAL_V9_FRAME_LEN as u64);
         let aligned = (per_byte_budget / WAL_V9_FRAME_LEN as u64) * WAL_V9_FRAME_LEN as u64;
@@ -2256,12 +2284,12 @@ pub(crate) fn stream_verify_and_stage_v9_lane(
     drop(pinned);
     let output = verifier.finish()?;
 
-    if let Some(temp) = write_temp.as_ref() {
+    let sync_result = if let Some(temp) = write_temp.as_ref() {
         temp.sync_all()
-            .map_err(|e| classify_staging_io_error(e.into()))?;
     } else {
-        source.sync_all()?;
-    }
+        source.sync_all()
+    };
+    sync_result.map_err(|e| classify_staged_wal_sync_error(sync_mode, e))?;
     let active_duration_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
     Ok(PreparedV9StagedLane {
@@ -3144,5 +3172,41 @@ mod tests {
         assert!(empty_batches.is_empty());
 
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn staged_wal_sync_error_classification_treats_reflink_like_copy_and_keeps_hardlink_fail_closed()
+     {
+        for mode in [StagedWalSyncMode::CopyTemp, StagedWalSyncMode::ReflinkTemp] {
+            for kind in [std::io::ErrorKind::StorageFull, std::io::ErrorKind::Other] {
+                let err = classify_staged_wal_sync_error(mode, std::io::Error::from(kind));
+                assert!(
+                    err.downcast_ref::<V9ArchiveTransientError>().is_some(),
+                    "expected {mode:?} {kind:?} to be classified as transient"
+                );
+            }
+            for kind in [
+                std::io::ErrorKind::InvalidData,
+                std::io::ErrorKind::UnexpectedEof,
+            ] {
+                let err = classify_staged_wal_sync_error(mode, std::io::Error::from(kind));
+                assert!(
+                    err.downcast_ref::<V9ArchiveTransientError>().is_none(),
+                    "expected {mode:?} {kind:?} to remain fail-closed"
+                );
+            }
+        }
+
+        for kind in [std::io::ErrorKind::StorageFull, std::io::ErrorKind::Other] {
+            let err = classify_staged_wal_sync_error(
+                StagedWalSyncMode::HardLinkSource,
+                std::io::Error::from(kind),
+            );
+            assert!(
+                err.downcast_ref::<V9ArchiveTransientError>().is_none(),
+                "expected HardLinkSource {kind:?} to remain fail-closed"
+            );
+        }
     }
 }
