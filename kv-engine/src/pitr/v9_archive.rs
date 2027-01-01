@@ -67,6 +67,62 @@ fn verify_err(msg: impl Into<String>) -> anyhow::Error {
     anyhow::Error::new(V9ArchiveVerifyError(msg.into()))
 }
 
+/// Error wrapper marking explicitly whitelisted transient repository staging
+/// I/O failures (excluding `InvalidData` and `UnexpectedEof`). Only errors
+/// wrapped in this type (plus bounded repository `Busy` timeouts) allow the
+/// synchronous recovery-point path to reopen commit admission after a durable
+/// rollback of `Archiving` obligations to `Frozen`.
+#[derive(Debug)]
+pub(crate) struct V9ArchiveTransientError(pub(crate) anyhow::Error);
+
+impl fmt::Display for V9ArchiveTransientError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for V9ArchiveTransientError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
+fn classify_staging_io_error(err: anyhow::Error) -> anyhow::Error {
+    let is_transient = err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io_err| {
+                !matches!(
+                    io_err.kind(),
+                    std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof
+                )
+            })
+    });
+    if is_transient {
+        anyhow::Error::new(V9ArchiveTransientError(err))
+    } else {
+        err
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StagedWalSyncMode {
+    CopyTemp,
+    ReflinkTemp,
+    HardLinkSource,
+}
+
+#[cfg(target_os = "linux")]
+fn classify_staged_wal_sync_error(mode: StagedWalSyncMode, err: std::io::Error) -> anyhow::Error {
+    match mode {
+        StagedWalSyncMode::CopyTemp | StagedWalSyncMode::ReflinkTemp => {
+            classify_staging_io_error(err.into())
+        }
+        StagedWalSyncMode::HardLinkSource => err.into(),
+    }
+}
+
 /// Configuration bounds for the V9 single-pass streaming background archiver.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct V9StreamingArchiveConfig {
@@ -485,6 +541,259 @@ pub(crate) fn decode_v9_archive_index(
     index.verify_matches_metadata(metadata)?;
 
     Ok(index)
+}
+
+/// Strictly verify a V9 archived `(wal, .v9idx)` object pair against its
+/// catalog metadata in a single pass (physical SHA-256, frame CRCs, BLAKE3
+/// prefix chain, terminal `FRONTIER`, logical anchor, and exact `.v9idx` bytes).
+pub(crate) fn verify_v9_archive_objects(
+    metadata: &ArchiveSegmentMetadata,
+    wal: &[u8],
+    index_bytes: &[u8],
+) -> Result<V9ArchiveIndex> {
+    verify_v9_archive_objects_with_limits(
+        metadata,
+        wal,
+        index_bytes,
+        crate::pitr::LIVE_WAL_V5_LIMITS,
+    )
+}
+
+fn verify_v9_archive_objects_with_limits(
+    metadata: &ArchiveSegmentMetadata,
+    wal: &[u8],
+    index_bytes: &[u8],
+    limits: WalV5Limits,
+) -> Result<V9ArchiveIndex> {
+    let index = decode_v9_archive_index(metadata, index_bytes)?;
+    let sealed_end = metadata.logical_anchor.sealed_end()?;
+    let wal_len = u64::try_from(wal.len())?;
+    ensure!(
+        wal_len == metadata.wal_bytes && wal_len == sealed_end,
+        "v9 archive WAL length differs from catalog metadata"
+    );
+    let min_len = WAL_V9_HEADER_LEN + WAL_V9_FRAME_LEN;
+    ensure!(
+        wal.len() >= min_len && (wal.len() - WAL_V9_HEADER_LEN).is_multiple_of(WAL_V9_FRAME_LEN),
+        "v9 archive WAL length is not frame-aligned"
+    );
+    let header_bytes: &[u8; WAL_V9_HEADER_LEN] = wal[..WAL_V9_HEADER_LEN].try_into()?;
+    let gen_zero_bytes: &[u8; WAL_V9_FRAME_LEN] = wal[WAL_V9_HEADER_LEN..min_len].try_into()?;
+    let expected_header = WalV9Header {
+        timeline_id: metadata.key.timeline_id,
+        archive_epoch_id: metadata.key.archive_epoch_id,
+        segment_id: metadata.key.segment_id,
+        predecessor: metadata.predecessor,
+        incarnation: metadata.logical_anchor.incarnation,
+        flags: metadata.wal_header_flags,
+        lane_id: metadata.lane_id,
+        lane_count: metadata.lane_count,
+    };
+    let frozen_boundary = LogicalFrozenBoundary {
+        active: crate::pitr::manifest::ActiveBoundary {
+            timeline_id: metadata.key.timeline_id.0,
+            archive_epoch_id: metadata.key.archive_epoch_id.0,
+            segment_id: metadata.key.segment_id.0,
+            incarnation: metadata.logical_anchor.incarnation,
+            wal_format: crate::pitr::manifest::PitrWalFormat::V9,
+            wal_header_flags: metadata.wal_header_flags,
+            lane_id: metadata.lane_id,
+            lane_count: metadata.lane_count,
+            ticket_end: metadata.logical_anchor.ticket_end,
+            durable_end: metadata.logical_anchor.durable_end,
+            last_commit_ts: metadata.logical_anchor.last_commit_ts,
+            prefix_digest: metadata.logical_anchor.prefix_digest,
+        },
+        sealed_end,
+        terminal_frontier_digest: metadata.logical_anchor.terminal_frontier_digest,
+        logical_anchor_digest: metadata.anchor.logical_anchor_digest,
+    };
+    let mut verifier = V9StreamingVerifier::new(
+        metadata.key.repository_id,
+        header_bytes,
+        gen_zero_bytes,
+        expected_header,
+        frozen_boundary,
+        limits,
+        1,
+    )?;
+    const CHUNK_BYTES: usize = 64 * 1024;
+    let mut offset = min_len;
+    while offset < wal.len() {
+        let end = offset.saturating_add(CHUNK_BYTES).min(wal.len());
+        verifier.feed_chunk(&wal[offset..end])?;
+        offset = end;
+    }
+    let verified = verifier.finish()?;
+    ensure!(
+        verified.metadata == *metadata,
+        "v9 archive verified metadata disagrees with catalog metadata"
+    );
+    ensure!(
+        verified.index_bytes == index_bytes,
+        "v9 archive verified index bytes disagree with stored .v9idx object"
+    );
+
+    Ok(index)
+}
+
+/// Strictly verify a V9 archived `(wal, .v9idx)` pair and decode every
+/// committed [`crate::pitr::WalBatch`] in ticket order.
+pub(crate) fn decode_v9_archive_batches(
+    metadata: &ArchiveSegmentMetadata,
+    wal: &[u8],
+    index_bytes: &[u8],
+    limits: WalV5Limits,
+) -> Result<Vec<crate::pitr::WalBatch>> {
+    let index = verify_v9_archive_objects_with_limits(metadata, wal, index_bytes, limits)?;
+    if index.entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let expected_header = &index.header;
+    let physical_header_digest = expected_header.physical_digest()?;
+    let initial_prefix_digest = expected_header.initial_prefix_digest()?;
+    let supports_packed = expected_header.supports_packed_data();
+    let max_batch_len = WAL_V8_LOGICAL_BATCH_HEADER_LEN
+        .checked_add(limits.max_batch_data_bytes)
+        .context("v9 maximum logical batch length overflows")?;
+
+    let mut batches = Vec::with_capacity(index.entries.len());
+    let mut in_progress: Option<InProgressDataBatch> = None;
+    let mut offset = WAL_V9_HEADER_LEN + WAL_V9_FRAME_LEN;
+    let mut decode_logical = |ticket: u64,
+                              first_offset: u64,
+                              packed_record_index: Option<u16>,
+                              payload: &[u8]|
+     -> Result<()> {
+        let entry = index.entries.get(usize::try_from(ticket)?).ok_or_else(|| {
+            anyhow::anyhow!("v9 restore batch ticket {ticket} out of index range")
+        })?;
+        ensure!(
+            entry.ticket == ticket
+                && entry.first_data_offset == first_offset
+                && entry.packed_record_index == packed_record_index,
+            "v9 restore batch location disagrees with .v9idx entry for ticket {ticket}"
+        );
+        ensure!(
+            payload.len() >= WAL_V8_LOGICAL_BATCH_HEADER_LEN && payload.len() <= max_batch_len,
+            "v9 restore logical batch length out of bounds"
+        );
+        let entry_bytes = &payload[WAL_V8_LOGICAL_BATCH_HEADER_LEN..];
+        let logical_header = WalV8LogicalBatchHeader::decode(
+            &payload[..WAL_V8_LOGICAL_BATCH_HEADER_LEN],
+            entry_bytes,
+            ticket,
+            u64::try_from(payload.len())?,
+            limits,
+        )?;
+        let recorded_at = RecordedAt {
+            secs: logical_header.recorded_at_secs,
+            nanos: logical_header.recorded_at_nanos,
+        };
+        ensure!(
+            logical_header.commit_ts == entry.commit_ts && recorded_at == entry.recorded_at,
+            "v9 restore batch timestamp disagrees with .v9idx entry for ticket {ticket}"
+        );
+        let batch = crate::pitr::decode_wal_entry_stream(
+            logical_header.commit_ts,
+            recorded_at,
+            logical_header.entry_count,
+            entry_bytes,
+            limits,
+        )?;
+        if let Some(prev) = batches.last() {
+            let prev: &crate::pitr::WalBatch = prev;
+            ensure!(
+                batch.commit_ts > prev.commit_ts,
+                "v9 restore batch commit timestamps are not strictly increasing"
+            );
+        }
+        batches.push(batch);
+        Ok(())
+    };
+
+    while offset < wal.len() {
+        let frame_slice = &wal[offset..offset + WAL_V9_FRAME_LEN];
+        let frame_offset = u64::try_from(offset)?;
+        let frame = decode_frame_structural_ref(
+            frame_slice,
+            frame_offset,
+            &physical_header_digest,
+            &initial_prefix_digest,
+        )?;
+        match frame.kind {
+            WalV8FrameKind::Data => {
+                let (frag, payload) = WalV8DataFragmentHeader::decode_body(frame.body)?;
+                if frag.fragment_index == 0 {
+                    ensure!(in_progress.is_none(), "v9 restore overlapping DATA batch");
+                    if frag.fragment_count == 1 {
+                        decode_logical(frag.segment_ticket, frame_offset, None, payload)?;
+                    } else {
+                        let batch_len = usize::try_from(frag.batch_bytes)?;
+                        let mut logical_bytes = Vec::new();
+                        logical_bytes.try_reserve_exact(batch_len)?;
+                        logical_bytes.extend_from_slice(payload);
+                        in_progress = Some(InProgressDataBatch {
+                            first_offset: frame_offset,
+                            ticket: frag.segment_ticket,
+                            next_fragment_index: 1,
+                            fragment_count: frag.fragment_count,
+                            batch_bytes: frag.batch_bytes,
+                            logical_bytes,
+                        });
+                    }
+                } else {
+                    let prog = in_progress
+                        .as_mut()
+                        .ok_or_else(|| anyhow::anyhow!("v9 restore orphan DATA fragment"))?;
+                    prog.logical_bytes.extend_from_slice(payload);
+                    prog.next_fragment_index += 1;
+                    if prog.next_fragment_index == prog.fragment_count {
+                        let completed = in_progress.take().expect("in_progress checked Some");
+                        ensure!(
+                            completed.logical_bytes.len()
+                                == usize::try_from(completed.batch_bytes)?,
+                            "v9 restore DATA batch length mismatch"
+                        );
+                        decode_logical(
+                            completed.ticket,
+                            completed.first_offset,
+                            None,
+                            &completed.logical_bytes,
+                        )?;
+                    }
+                }
+            }
+            WalV8FrameKind::PackedData => {
+                ensure!(in_progress.is_none(), "v9 restore interleaved PACKED_DATA");
+                ensure!(supports_packed, "v9 restore unexpected PACKED_DATA frame");
+                let view = WalV8PackedDataHeader::decode_body(frame.body)?;
+                for idx in 0..view.record_count() {
+                    let record = view.record(idx)?;
+                    let ticket = view
+                        .header()
+                        .first_segment_ticket
+                        .checked_add(u64::try_from(idx)?)
+                        .ok_or_else(|| anyhow::anyhow!("v9 restore ticket overflow"))?;
+                    decode_logical(ticket, frame_offset, Some(u16::try_from(idx)?), record)?;
+                }
+            }
+            WalV8FrameKind::Frontier => {
+                ensure!(in_progress.is_none(), "v9 restore interleaved FRONTIER");
+            }
+        }
+        offset += WAL_V9_FRAME_LEN;
+    }
+    ensure!(
+        in_progress.is_none(),
+        "v9 restore ended inside incomplete DATA batch"
+    );
+    ensure!(
+        u64::try_from(batches.len())? == metadata.batch_count,
+        "v9 restore decoded batch count disagrees with catalog metadata"
+    );
+
+    Ok(batches)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1731,11 +2040,19 @@ pub(crate) fn stream_verify_and_stage_v9_lane(
         [0_u8; 32],
     );
 
-    let mut copied_mode = false;
+    let mut sync_mode = StagedWalSyncMode::CopyTemp;
     let mut staged_file: Option<(StagedV9WalTemp, std::fs::File)> = None;
 
-    if !matches!(transfer_mode, crate::pitr::api::ArchiveTransferMode::Copy)
-        && let Some((temp_name, mut temp)) =
+    #[cfg(feature = "chaos-testing")]
+    let skip_ficlone = (|| {
+        crate::chaos::failpoint::fail_point!("pitr.v9_staging_skip_ficlone", |_| true);
+        false
+    })();
+    #[cfg(not(feature = "chaos-testing"))]
+    let skip_ficlone = false;
+
+    let ficlone_staged =
+        if !skip_ficlone && !matches!(transfer_mode, crate::pitr::api::ArchiveTransferMode::Copy) {
             crate::pitr::archive::ArchiveObjectStager::try_ficlone_staging_temp(
                 staging_dir,
                 &placeholder_stem,
@@ -1743,42 +2060,108 @@ pub(crate) fn stream_verify_and_stage_v9_lane(
                 pinned_dev,
                 pinned_ino,
                 frozen_boundary.sealed_end,
-            )?
+            )
+            .map_err(classify_staging_io_error)?
+        } else {
+            None
+        };
+
+    #[cfg(feature = "chaos-testing")]
+    if ficlone_staged.is_none()
+        && !skip_ficlone
+        && !matches!(transfer_mode, crate::pitr::api::ArchiveTransferMode::Copy)
     {
-        temp.seek(SeekFrom::Start(0))?;
+        let force_reflink_clone = (|| {
+            crate::chaos::failpoint::fail_point!("pitr.v9_staging_force_reflink_clone", |_| true);
+            false
+        })();
+        if force_reflink_clone {
+            let mut src = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+                .open(wal_path)
+                .context("open frozen V9 WAL for injected reflink staging")?;
+            let meta = src.metadata()?;
+            if !(meta.file_type().is_file()
+                && meta.dev() == pinned_dev
+                && meta.ino() == pinned_ino
+                && meta.len() == frozen_boundary.sealed_end)
+            {
+                return Err(verify_err(
+                    "frozen V9 WAL identity or length changed before injected reflink staging",
+                ));
+            }
+            let (temp_name, mut temp) =
+                crate::pitr::archive::ArchiveObjectStager::create_staging_temp(
+                    staging_dir,
+                    &placeholder_stem,
+                )
+                .map_err(classify_staging_io_error)?;
+            let handle = StagedV9WalTemp {
+                wal_dir: staging_dir
+                    .try_clone()
+                    .map_err(|e| classify_staging_io_error(e.into()))?,
+                temp_name,
+                consumed: false,
+            };
+            std::io::copy(&mut src, &mut temp).map_err(|e| classify_staging_io_error(e.into()))?;
+            temp.seek(SeekFrom::Start(0))
+                .map_err(|e| classify_staging_io_error(e.into()))?;
+            sync_mode = StagedWalSyncMode::ReflinkTemp;
+            staged_file = Some((handle, temp));
+        }
+    }
+
+    if let Some((temp_name, mut temp)) = ficlone_staged {
+        sync_mode = StagedWalSyncMode::ReflinkTemp;
+        temp.seek(SeekFrom::Start(0))
+            .map_err(|e| classify_staging_io_error(e.into()))?;
         let handle = StagedV9WalTemp {
-            wal_dir: staging_dir.try_clone()?,
+            wal_dir: staging_dir
+                .try_clone()
+                .map_err(|e| classify_staging_io_error(e.into()))?,
             temp_name,
             consumed: false,
         };
         staged_file = Some((handle, temp));
-    } else if matches!(
-        transfer_mode,
-        crate::pitr::api::ArchiveTransferMode::HardLink
-    ) && let Some(temp_name) =
-        crate::pitr::archive::ArchiveObjectStager::link_staging_temp_from_source(
-            staging_dir,
-            &placeholder_stem,
-            wal_path,
-        )?
+    } else if staged_file.is_none()
+        && matches!(
+            transfer_mode,
+            crate::pitr::api::ArchiveTransferMode::HardLink
+        )
+        && let Some(temp_name) =
+            crate::pitr::archive::ArchiveObjectStager::link_staging_temp_from_source(
+                staging_dir,
+                &placeholder_stem,
+                wal_path,
+            )
+            .map_err(classify_staging_io_error)?
     {
+        sync_mode = StagedWalSyncMode::HardLinkSource;
         let handle = StagedV9WalTemp {
-            wal_dir: staging_dir.try_clone()?,
+            wal_dir: staging_dir
+                .try_clone()
+                .map_err(|e| classify_staging_io_error(e.into()))?,
             temp_name,
             consumed: false,
         };
         let temp = crate::pitr::archive::ArchiveObjectStager::open_staging_temp_readonly(
             staging_dir,
             &handle.temp_name,
-        )?;
-        let meta = temp.metadata()?;
-        ensure!(
-            meta.file_type().is_file()
-                && meta.dev() == pinned_dev
-                && meta.ino() == pinned_ino
-                && meta.len() == frozen_boundary.sealed_end,
-            "hard-linked V9 WAL staging file identity or length mismatch"
-        );
+        )
+        .map_err(classify_staging_io_error)?;
+        let meta = temp
+            .metadata()
+            .map_err(|e| classify_staging_io_error(e.into()))?;
+        if !(meta.file_type().is_file()
+            && meta.dev() == pinned_dev
+            && meta.ino() == pinned_ino
+            && meta.len() == frozen_boundary.sealed_end)
+        {
+            return Err(verify_err(
+                "hard-linked V9 WAL staging file identity or length mismatch",
+            ));
+        }
         staged_file = Some((handle, temp));
     }
 
@@ -1787,33 +2170,39 @@ pub(crate) fn stream_verify_and_stage_v9_lane(
         StagedV9WalTemp,
         Option<std::fs::File>,
     ) = if let Some((guard, temp)) = staged_file {
-        let meta = temp.metadata()?;
-        ensure!(
-            meta.file_type().is_file() && meta.len() == frozen_boundary.sealed_end,
-            "staged V9 WAL clone length mismatch"
-        );
+        let meta = temp
+            .metadata()
+            .map_err(|e| classify_staging_io_error(e.into()))?;
+        if !(meta.file_type().is_file() && meta.len() == frozen_boundary.sealed_end) {
+            return Err(verify_err("staged V9 WAL clone length mismatch"));
+        }
         (temp, guard, None)
     } else {
-        copied_mode = true;
+        sync_mode = StagedWalSyncMode::CopyTemp;
         let source = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
             .open(wal_path)
             .context("open frozen V9 WAL for streaming archive")?;
         let meta = source.metadata()?;
-        ensure!(
-            meta.file_type().is_file()
-                && meta.dev() == pinned_dev
-                && meta.ino() == pinned_ino
-                && meta.len() == frozen_boundary.sealed_end,
-            "frozen V9 WAL identity or length changed before streaming archive"
-        );
+        if !(meta.file_type().is_file()
+            && meta.dev() == pinned_dev
+            && meta.ino() == pinned_ino
+            && meta.len() == frozen_boundary.sealed_end)
+        {
+            return Err(verify_err(
+                "frozen V9 WAL identity or length changed before streaming archive",
+            ));
+        }
         let (temp_name, temp) = crate::pitr::archive::ArchiveObjectStager::create_staging_temp(
             staging_dir,
             &placeholder_stem,
-        )?;
+        )
+        .map_err(classify_staging_io_error)?;
         let guard = StagedV9WalTemp {
-            wal_dir: staging_dir.try_clone()?,
+            wal_dir: staging_dir
+                .try_clone()
+                .map_err(|e| classify_staging_io_error(e.into()))?,
             temp_name,
             consumed: false,
         };
@@ -1821,7 +2210,11 @@ pub(crate) fn stream_verify_and_stage_v9_lane(
     };
 
     let charge_bytes = |bytes: u64| -> Result<()> {
-        let mult = if copied_mode { 2_u64 } else { 1_u64 };
+        let mult = if sync_mode == StagedWalSyncMode::CopyTemp {
+            2_u64
+        } else {
+            1_u64
+        };
         let mut remaining_charge = bytes.saturating_mul(mult);
         let mut now = Instant::now();
         while remaining_charge > 0 {
@@ -1866,8 +2259,10 @@ pub(crate) fn stream_verify_and_stage_v9_lane(
     source.read_exact(&mut header_bytes)?;
     source.read_exact(&mut gen_zero_bytes)?;
     if let Some(temp) = write_temp.as_mut() {
-        temp.write_all(&header_bytes)?;
-        temp.write_all(&gen_zero_bytes)?;
+        temp.write_all(&header_bytes)
+            .map_err(|e| classify_staging_io_error(e.into()))?;
+        temp.write_all(&gen_zero_bytes)
+            .map_err(|e| classify_staging_io_error(e.into()))?;
     }
 
     let local_pool = if verify_pool.is_none() && intra_lane_workers > 1 {
@@ -1888,7 +2283,11 @@ pub(crate) fn stream_verify_and_stage_v9_lane(
     )?;
 
     let mut remaining = frozen_boundary.sealed_end - fixed_prefix_len;
-    let mult = if copied_mode { 2_u64 } else { 1_u64 };
+    let mult = if sync_mode == StagedWalSyncMode::CopyTemp {
+        2_u64
+    } else {
+        1_u64
+    };
     let rate_limited_buf_cap = if limiter.is_rate_limited() {
         let per_byte_budget = (limiter.burst_bytes() / mult).max(WAL_V9_FRAME_LEN as u64);
         let aligned = (per_byte_budget / WAL_V9_FRAME_LEN as u64) * WAL_V9_FRAME_LEN as u64;
@@ -1920,7 +2319,8 @@ pub(crate) fn stream_verify_and_stage_v9_lane(
                 .expect("unique staging buffer between verify chunks")[..amount_usize];
             source.read_exact(slice)?;
             if let Some(temp) = write_temp.as_mut() {
-                temp.write_all(slice)?;
+                temp.write_all(slice)
+                    .map_err(|e| classify_staging_io_error(e.into()))?;
                 written = written.saturating_add(amount);
                 let pending = written.saturating_sub(synced_range_offset);
                 if pending >= 16 * 1024 * 1024 {
@@ -1944,11 +2344,24 @@ pub(crate) fn stream_verify_and_stage_v9_lane(
     drop(pinned);
     let output = verifier.finish()?;
 
-    if let Some(temp) = write_temp.as_ref() {
-        temp.sync_all()?;
+    #[cfg(feature = "chaos-testing")]
+    let injected_sync_err: Option<std::io::Error> = (|| {
+        crate::chaos::failpoint::fail_point!("pitr.v9_staging_sync_all_enospc", |_| {
+            Some(std::io::Error::from_raw_os_error(libc::ENOSPC))
+        });
+        None
+    })();
+    #[cfg(not(feature = "chaos-testing"))]
+    let injected_sync_err: Option<std::io::Error> = None;
+
+    let sync_result = if let Some(err) = injected_sync_err {
+        Err(err)
+    } else if let Some(temp) = write_temp.as_ref() {
+        temp.sync_all()
     } else {
-        source.sync_all()?;
-    }
+        source.sync_all()
+    };
+    sync_result.map_err(|e| classify_staged_wal_sync_error(sync_mode, e))?;
     let active_duration_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
     Ok(PreparedV9StagedLane {
@@ -2719,5 +3132,153 @@ mod tests {
         drop(pool);
 
         Ok(())
+    }
+
+    #[test]
+    fn verify_v9_archive_objects_and_decode_batches_round_trip_and_reject_corruption() -> Result<()>
+    {
+        for include_multifrag in [false, true] {
+            let header = make_v9_header(
+                WAL_V8_HEADER_FLAG_MULTI_LANE | WAL_V8_HEADER_FLAG_PACKED_DATA,
+                0,
+                2,
+            );
+            let (wal, boundary) = build_synthetic_v9_wal(header, include_multifrag)?;
+            let mut verifier = V9StreamingVerifier::new(
+                [0x77; 16],
+                wal[..WAL_V9_HEADER_LEN].try_into()?,
+                wal[WAL_V9_HEADER_LEN..2 * WAL_V9_FRAME_LEN].try_into()?,
+                header,
+                boundary,
+                LIVE_WAL_V5_LIMITS,
+                1,
+            )?;
+            verifier.feed_chunk(&wal[2 * WAL_V9_FRAME_LEN..])?;
+            let output = verifier.finish()?;
+
+            let verified = verify_v9_archive_objects(&output.metadata, &wal, &output.index_bytes)?;
+            assert_eq!(verified, output.index);
+
+            let batches = decode_v9_archive_batches(
+                &output.metadata,
+                &wal,
+                &output.index_bytes,
+                LIVE_WAL_V5_LIMITS,
+            )?;
+            assert_eq!(batches.len() as u64, output.metadata.batch_count);
+            for window in batches.windows(2) {
+                assert!(window[1].commit_ts > window[0].commit_ts);
+            }
+
+            // Corrupt WAL byte must fail verification & decode.
+            let mut bad_wal = wal.clone();
+            let last_idx = bad_wal.len() - 1;
+            bad_wal[last_idx] ^= 0xff;
+            assert!(
+                verify_v9_archive_objects(&output.metadata, &bad_wal, &output.index_bytes).is_err()
+            );
+            assert!(
+                decode_v9_archive_batches(
+                    &output.metadata,
+                    &bad_wal,
+                    &output.index_bytes,
+                    LIVE_WAL_V5_LIMITS,
+                )
+                .is_err()
+            );
+
+            // Corrupt index byte must fail verification.
+            let mut bad_idx = output.index_bytes.clone();
+            let last_idx = bad_idx.len() - 1;
+            bad_idx[last_idx] ^= 0x01;
+            assert!(verify_v9_archive_objects(&output.metadata, &wal, &bad_idx).is_err());
+        }
+
+        // Empty V9 segment verifies and decodes zero batches.
+        let empty_header = make_v9_header(WAL_V8_HEADER_FLAG_MULTI_LANE, 1, 2);
+        let empty_dir = tempfile::tempdir()?;
+        let empty_wal_path = empty_dir.path().join("empty.wal");
+        let empty_active =
+            crate::wal::v8::install::create_empty_active_v9_image(&empty_wal_path, empty_header)?;
+        let empty_wal = std::fs::read(&empty_wal_path)?;
+        let gen_zero_digest = crate::wal::v8::codec::frame_record_digest(
+            &empty_wal[WAL_V9_HEADER_LEN..2 * WAL_V9_FRAME_LEN],
+        )?;
+        let empty_logical_anchor = empty_header.logical_anchor_digest(&LogicalSegmentAnchor {
+            segment_id: empty_active.segment_id,
+            incarnation: empty_active.incarnation,
+            ticket_end: 0,
+            durable_end: WAL_V9_HEADER_LEN as u64,
+            last_commit_ts: 0,
+            prefix_digest: empty_active.prefix_digest,
+            terminal_frontier_digest: gen_zero_digest,
+        })?;
+        let empty_boundary = LogicalFrozenBoundary {
+            active: empty_active,
+            sealed_end: (WAL_V9_HEADER_LEN + WAL_V9_FRAME_LEN) as u64,
+            terminal_frontier_digest: gen_zero_digest,
+            logical_anchor_digest: empty_logical_anchor,
+        };
+        let verifier = V9StreamingVerifier::new(
+            [0x77; 16],
+            empty_wal[..WAL_V9_HEADER_LEN].try_into()?,
+            empty_wal[WAL_V9_HEADER_LEN..2 * WAL_V9_FRAME_LEN].try_into()?,
+            empty_header,
+            empty_boundary,
+            LIVE_WAL_V5_LIMITS,
+            1,
+        )?;
+        let empty_output = verifier.finish()?;
+        let verified_empty = verify_v9_archive_objects(
+            &empty_output.metadata,
+            &empty_wal,
+            &empty_output.index_bytes,
+        )?;
+        assert!(verified_empty.entries.is_empty());
+        let empty_batches = decode_v9_archive_batches(
+            &empty_output.metadata,
+            &empty_wal,
+            &empty_output.index_bytes,
+            LIVE_WAL_V5_LIMITS,
+        )?;
+        assert!(empty_batches.is_empty());
+
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn staged_wal_sync_error_classification_treats_reflink_like_copy_and_keeps_hardlink_fail_closed()
+     {
+        for mode in [StagedWalSyncMode::CopyTemp, StagedWalSyncMode::ReflinkTemp] {
+            for kind in [std::io::ErrorKind::StorageFull, std::io::ErrorKind::Other] {
+                let err = classify_staged_wal_sync_error(mode, std::io::Error::from(kind));
+                assert!(
+                    err.downcast_ref::<V9ArchiveTransientError>().is_some(),
+                    "expected {mode:?} {kind:?} to be classified as transient"
+                );
+            }
+            for kind in [
+                std::io::ErrorKind::InvalidData,
+                std::io::ErrorKind::UnexpectedEof,
+            ] {
+                let err = classify_staged_wal_sync_error(mode, std::io::Error::from(kind));
+                assert!(
+                    err.downcast_ref::<V9ArchiveTransientError>().is_none(),
+                    "expected {mode:?} {kind:?} to remain fail-closed"
+                );
+            }
+        }
+
+        for kind in [std::io::ErrorKind::StorageFull, std::io::ErrorKind::Other] {
+            let err = classify_staged_wal_sync_error(
+                StagedWalSyncMode::HardLinkSource,
+                std::io::Error::from(kind),
+            );
+            assert!(
+                err.downcast_ref::<V9ArchiveTransientError>().is_none(),
+                "expected HardLinkSource {kind:?} to remain fail-closed"
+            );
+        }
     }
 }

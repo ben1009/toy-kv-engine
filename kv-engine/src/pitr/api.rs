@@ -323,8 +323,14 @@ pub struct RecoveryInterval {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RecoveryChainAnchor {
-    Genesis { archive_epoch_id: [u8; 16] },
+    Genesis {
+        archive_epoch_id: [u8; 16],
+    },
     Segment(SegmentAnchor),
+    LogicalSegmentV9 {
+        segment_id: u64,
+        logical_anchor_digest: [u8; 32],
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1123,6 +1129,31 @@ impl PitrStatus {
 
 impl RecoveryChainAnchor {
     #[allow(dead_code)]
+    pub(crate) fn from_persisted(anchor: crate::pitr::manifest::PersistedChainAnchor) -> Self {
+        match anchor {
+            crate::pitr::manifest::PersistedChainAnchor::Genesis { archive_epoch_id } => {
+                Self::Genesis { archive_epoch_id }
+            }
+            crate::pitr::manifest::PersistedChainAnchor::Segment {
+                segment_id,
+                wal_digest,
+                seal_digest,
+            } => Self::Segment(SegmentAnchor {
+                segment_id,
+                wal_digest,
+                seal_digest,
+            }),
+            crate::pitr::manifest::PersistedChainAnchor::LogicalSegmentV9 {
+                segment_id,
+                logical_anchor_digest,
+            } => Self::LogicalSegmentV9 {
+                segment_id,
+                logical_anchor_digest,
+            },
+        }
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn to_persisted(self) -> crate::pitr::manifest::PersistedChainAnchor {
         match self {
             Self::Genesis { archive_epoch_id } => {
@@ -1133,7 +1164,19 @@ impl RecoveryChainAnchor {
                 wal_digest: anchor.wal_digest,
                 seal_digest: anchor.seal_digest,
             },
+            Self::LogicalSegmentV9 {
+                segment_id,
+                logical_anchor_digest,
+            } => crate::pitr::manifest::PersistedChainAnchor::LogicalSegmentV9 {
+                segment_id,
+                logical_anchor_digest,
+            },
         }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn to_archive_chain_anchor(self) -> crate::pitr::ArchiveChainAnchor {
+        self.to_persisted().to_archive_chain_anchor()
     }
 }
 

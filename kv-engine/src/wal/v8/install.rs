@@ -969,13 +969,42 @@ pub(crate) fn replay_installed_active_batches(
 /// Strictly verify and stream-replay batches from a frozen v9 WAL anchored to
 /// its persisted [`crate::pitr::manifest::LogicalFrozenBoundary`].
 #[cfg(unix)]
+pub(crate) struct ReplayedFrozenV9 {
+    pub(crate) pinned_wal: crate::wal::v9::PinnedV9WalFile,
+    pub(crate) last_recorded_at: Option<RecordedAt>,
+    pub(crate) installed_dev: u64,
+    pub(crate) installed_ino: u64,
+    pub(crate) observed_len: u64,
+}
+
+#[cfg(unix)]
 pub(crate) fn replay_frozen_v9_batches(
     path: impl AsRef<Path>,
     frozen_boundary: crate::pitr::manifest::LogicalFrozenBoundary,
     expected_header: crate::wal::v9::WalV9Header,
     limits: WalV5Limits,
-    mut apply: impl FnMut(&crate::pitr::WalBatch) -> Result<()>,
+    apply: impl FnMut(&crate::pitr::WalBatch) -> Result<()>,
 ) -> Result<Option<RecordedAt>> {
+    Ok(replay_frozen_v9_batches_with_mode(
+        path,
+        frozen_boundary,
+        expected_header,
+        limits,
+        false,
+        apply,
+    )?
+    .last_recorded_at)
+}
+
+#[cfg(unix)]
+pub(crate) fn replay_frozen_v9_batches_with_mode(
+    path: impl AsRef<Path>,
+    frozen_boundary: crate::pitr::manifest::LogicalFrozenBoundary,
+    expected_header: crate::wal::v9::WalV9Header,
+    limits: WalV5Limits,
+    allow_untruncated_tail: bool,
+    mut apply: impl FnMut(&crate::pitr::WalBatch) -> Result<()>,
+) -> Result<ReplayedFrozenV9> {
     use std::os::unix::fs::OpenOptionsExt;
 
     let path = path.as_ref();
@@ -996,12 +1025,19 @@ pub(crate) fn replay_frozen_v9_batches(
         .open(path)
         .context("open frozen v9 WAL for replay")?;
     let meta = file.metadata().context("inspect frozen v9 WAL metadata")?;
+    let len_ok = if allow_untruncated_tail {
+        meta.len() >= frozen_boundary.sealed_end
+    } else {
+        meta.len() == frozen_boundary.sealed_end
+    };
     ensure!(
         meta.file_type().is_file()
             && meta.dev() == pinned_dev
             && meta.ino() == pinned_ino
-            && meta.len() == frozen_boundary.sealed_end,
-        "frozen v9 WAL identity or length disagrees with sealed_end"
+            && len_ok,
+        "frozen v9 WAL identity or length disagrees with sealed_end ({} vs {})",
+        meta.len(),
+        frozen_boundary.sealed_end
     );
     let header_digest = expected_header.physical_digest()?;
     let initial_prefix_digest = expected_header.initial_prefix_digest()?;
@@ -1029,7 +1065,13 @@ pub(crate) fn replay_frozen_v9_batches(
         apply(&batch)
     })?;
 
-    Ok(replay_tickets.last().map(|ticket| ticket.recorded_at))
+    Ok(ReplayedFrozenV9 {
+        pinned_wal: pinned,
+        last_recorded_at: replay_tickets.last().map(|ticket| ticket.recorded_at),
+        installed_dev: pinned_dev,
+        installed_ino: pinned_ino,
+        observed_len: meta.len(),
+    })
 }
 
 fn validate_selected_candidate(
