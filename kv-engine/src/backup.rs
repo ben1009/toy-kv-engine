@@ -602,23 +602,7 @@ fn public_pitr_base_interval(
     base: &crate::pitr::base::PitrBaseMetadata,
     backup_id: u64,
 ) -> Result<crate::pitr::api::RecoveryInterval> {
-    let boundary = match base.boundary_anchor {
-        crate::pitr::manifest::PersistedChainAnchor::Genesis { archive_epoch_id } => {
-            crate::pitr::api::RecoveryChainAnchor::Genesis { archive_epoch_id }
-        }
-        crate::pitr::manifest::PersistedChainAnchor::Segment {
-            segment_id,
-            wal_digest,
-            seal_digest,
-        } => crate::pitr::api::RecoveryChainAnchor::Segment(crate::pitr::api::SegmentAnchor {
-            segment_id,
-            wal_digest,
-            seal_digest,
-        }),
-        crate::pitr::manifest::PersistedChainAnchor::LogicalSegmentV9 { .. } => {
-            anyhow::bail!("V9 logical chain anchor is not yet supported by legacy backup paths")
-        }
-    };
+    let boundary = crate::pitr::api::RecoveryChainAnchor::from_persisted(base.boundary_anchor);
     let base_recorded_at = crate::pitr::RecordedAt {
         secs: base.base_recorded_at.secs,
         nanos: base.base_recorded_at.nanos,
@@ -1961,11 +1945,6 @@ impl BackupRepository {
             options.depth,
             crate::pitr::api::VerifyPitrDepth::Deep { .. }
         );
-        let shallow_intervals = if deep {
-            Vec::new()
-        } else {
-            self.load_pitr_base_intervals(options.selector)?
-        };
         let catalog_digest =
             pitr_repository_view_digest(replay.prefix_digest, &self.load_replay()?);
         let query_digest = crate::pitr::api::verification_query_digest(options)?;
@@ -1983,32 +1962,58 @@ impl BackupRepository {
                     .map_err(|_| anyhow!("PITR verification cursor is too large"))?
             }
         };
+        #[derive(Clone, Copy)]
+        enum VerifySegment<'a> {
+            Legacy(&'a crate::pitr::catalog::SegmentMetadata),
+            V9(&'a crate::pitr::catalog::ArchiveSegmentMetadata),
+        }
         let mut segments = Vec::new();
         for record in &replay.records {
-            let candidates = match record {
+            match record {
                 crate::pitr::catalog::PitrCatalogRecord::CommitSegment { metadata } => {
-                    std::slice::from_ref(metadata)
+                    if options.selector.is_none_or(|selector| {
+                        metadata.key.timeline_id.0 == selector.timeline_id
+                            && selector
+                                .archive_epoch_id
+                                .is_none_or(|epoch| metadata.key.archive_epoch_id.0 == epoch)
+                    }) {
+                        segments.push(VerifySegment::Legacy(metadata));
+                    }
+                }
+                crate::pitr::catalog::PitrCatalogRecord::CommitSegmentV9 { metadata } => {
+                    if options.selector.is_none_or(|selector| {
+                        metadata.key.timeline_id.0 == selector.timeline_id
+                            && selector
+                                .archive_epoch_id
+                                .is_none_or(|epoch| metadata.key.archive_epoch_id.0 == epoch)
+                    }) {
+                        segments.push(VerifySegment::V9(metadata.as_ref()));
+                    }
                 }
                 crate::pitr::catalog::PitrCatalogRecord::RetentionSnapshot(snapshot) => {
-                    snapshot.ensure_legacy_only("backup verification")?;
-                    snapshot.segments.as_slice()
+                    for metadata in &snapshot.segments {
+                        if options.selector.is_none_or(|selector| {
+                            metadata.key.timeline_id.0 == selector.timeline_id
+                                && selector
+                                    .archive_epoch_id
+                                    .is_none_or(|epoch| metadata.key.archive_epoch_id.0 == epoch)
+                        }) {
+                            segments.push(VerifySegment::Legacy(metadata));
+                        }
+                    }
+                    for metadata in &snapshot.v9_segments {
+                        if options.selector.is_none_or(|selector| {
+                            metadata.key.timeline_id.0 == selector.timeline_id
+                                && selector
+                                    .archive_epoch_id
+                                    .is_none_or(|epoch| metadata.key.archive_epoch_id.0 == epoch)
+                        }) {
+                            segments.push(VerifySegment::V9(metadata));
+                        }
+                    }
                 }
-                crate::pitr::catalog::PitrCatalogRecord::CoverageBreak(_) => &[],
-                crate::pitr::catalog::PitrCatalogRecord::CommitSegmentV9 { .. }
-                | crate::pitr::catalog::PitrCatalogRecord::CoverageBreakV9(_) => {
-                    bail!("v9 PITR catalog records are not supported by backup verification yet")
-                }
-            };
-            for metadata in candidates {
-                if let Some(selector) = options.selector
-                    && (metadata.key.timeline_id.0 != selector.timeline_id
-                        || selector
-                            .archive_epoch_id
-                            .is_some_and(|epoch| metadata.key.archive_epoch_id.0 != epoch))
-                {
-                    continue;
-                }
-                segments.push(metadata);
+                crate::pitr::catalog::PitrCatalogRecord::CoverageBreak(_)
+                | crate::pitr::catalog::PitrCatalogRecord::CoverageBreakV9(_) => {}
             }
         }
         ensure!(
@@ -2018,161 +2023,300 @@ impl BackupRepository {
         let end = start
             .saturating_add(options.page_size.get())
             .min(segments.len());
-        // Deep reports can extend bases only through verified segments. Loading
-        // every seal before verification would bypass structured corruption
+        // Reports can extend bases only through verified segments. Loading
+        // every seal/index before verification would bypass structured corruption
         // reporting and inspect objects beyond the current page.
         let intervals_through = |verified_end: usize| {
-            if deep {
-                self.load_pitr_base_intervals_for_segments(
-                    options.selector,
-                    &segments[..verified_end],
-                )
-            } else {
-                Ok(shallow_intervals.clone())
+            let mut legacy = Vec::new();
+            let mut v9 = Vec::new();
+            for seg in &segments[..verified_end] {
+                match seg {
+                    VerifySegment::Legacy(m) => legacy.push(*m),
+                    VerifySegment::V9(m) => v9.push(*m),
+                }
             }
+            self.load_pitr_base_intervals_for_segments_with_v9(options.selector, &legacy, &v9)
         };
         let wal_dir = openat_no_follow(&self.root, "wal", libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
         let mut last_verified_commit_ts = None;
-        for (page_index, metadata) in segments[start..end].iter().enumerate() {
+        for (page_index, segment) in segments[start..end].iter().enumerate() {
             let verified_end = start + page_index;
-            let sealed_frontier_format = matches!(
-                metadata.wal_format_version,
-                crate::wal::format::WAL_FORMAT_VERSION_V7
-                    | crate::wal::format::WAL_FORMAT_VERSION_V8
-            );
-            let wal_name = crate::pitr::archive::archive_object_name(
-                metadata.key.timeline_id,
-                metadata.key.archive_epoch_id,
-                metadata.key.segment_id,
-                crate::pitr::archive::ArchiveObjectKind::Wal,
-                metadata.wal_digest,
-            );
-            let seal_name = crate::pitr::archive::archive_object_name(
-                metadata.key.timeline_id,
-                metadata.key.archive_epoch_id,
-                metadata.key.segment_id,
-                crate::pitr::archive::ArchiveObjectKind::Seal,
-                metadata.seal_digest,
-            );
-            let mut sealed_wal_bytes = None;
-            let mut sealed_seal_bytes = None;
-            for (name, expected_bytes, expected_digest, digest, kind, object_kind) in [
-                (
-                    wal_name,
-                    Some(metadata.wal_bytes),
-                    metadata.wal_digest,
-                    crate::pitr::archive::SourceObjectDigest::for_wal_format(
+            let (seg_id, seg_last_commit_ts) = match *segment {
+                VerifySegment::Legacy(metadata) => {
+                    let sealed_frontier_format = matches!(
                         metadata.wal_format_version,
-                    )?,
-                    crate::pitr::api::SegmentFailureKind::Missing,
-                    crate::pitr::archive::ArchiveObjectKind::Wal,
-                ),
-                (
-                    seal_name,
-                    None,
-                    metadata.seal_digest,
-                    crate::pitr::archive::SourceObjectDigest::WholeObject,
-                    crate::pitr::api::SegmentFailureKind::Missing,
-                    crate::pitr::archive::ArchiveObjectKind::Seal,
-                ),
-            ] {
-                let fd = match openat_no_follow(&wal_dir, &name, libc::O_RDONLY, 0) {
-                    Ok(fd) => fd,
-                    Err(_) => {
-                        return Ok(crate::pitr::api::VerifyPitrReport {
-                            verified_intervals: intervals_through(verified_end)?,
-                            next_cursor: None,
-                            first_failure: Some(crate::pitr::api::SegmentFailureLocator {
-                                expected_segment_id: Some(metadata.key.segment_id.0),
-                                decoded_anchor: None,
-                                catalog_sequence: None,
-                                kind,
-                            }),
-                            last_verified_commit_ts,
-                        });
+                        crate::wal::format::WAL_FORMAT_VERSION_V7
+                            | crate::wal::format::WAL_FORMAT_VERSION_V8
+                    );
+                    let wal_name = crate::pitr::archive::archive_object_name(
+                        metadata.key.timeline_id,
+                        metadata.key.archive_epoch_id,
+                        metadata.key.segment_id,
+                        crate::pitr::archive::ArchiveObjectKind::Wal,
+                        metadata.wal_digest,
+                    );
+                    let seal_name = crate::pitr::archive::archive_object_name(
+                        metadata.key.timeline_id,
+                        metadata.key.archive_epoch_id,
+                        metadata.key.segment_id,
+                        crate::pitr::archive::ArchiveObjectKind::Seal,
+                        metadata.seal_digest,
+                    );
+                    let mut sealed_wal_bytes = None;
+                    let mut sealed_seal_bytes = None;
+                    for (name, expected_bytes, expected_digest, digest, kind, object_kind) in [
+                        (
+                            wal_name,
+                            Some(metadata.wal_bytes),
+                            metadata.wal_digest,
+                            crate::pitr::archive::SourceObjectDigest::for_wal_format(
+                                metadata.wal_format_version,
+                            )?,
+                            crate::pitr::api::SegmentFailureKind::Missing,
+                            crate::pitr::archive::ArchiveObjectKind::Wal,
+                        ),
+                        (
+                            seal_name,
+                            None,
+                            metadata.seal_digest,
+                            crate::pitr::archive::SourceObjectDigest::WholeObject,
+                            crate::pitr::api::SegmentFailureKind::Missing,
+                            crate::pitr::archive::ArchiveObjectKind::Seal,
+                        ),
+                    ] {
+                        let fd = match openat_no_follow(&wal_dir, &name, libc::O_RDONLY, 0) {
+                            Ok(fd) => fd,
+                            Err(_) => {
+                                return Ok(crate::pitr::api::VerifyPitrReport {
+                                    verified_intervals: intervals_through(verified_end)?,
+                                    next_cursor: None,
+                                    first_failure: Some(crate::pitr::api::SegmentFailureLocator {
+                                        expected_segment_id: Some(metadata.key.segment_id.0),
+                                        decoded_anchor: None,
+                                        catalog_sequence: None,
+                                        kind,
+                                    }),
+                                    last_verified_commit_ts,
+                                });
+                            }
+                        };
+                        let mut file = File::from(fd);
+                        let mut bytes = Vec::new();
+                        file.read_to_end(&mut bytes)?;
+                        if expected_bytes.is_some_and(|size| size != bytes.len() as u64)
+                            || !digest
+                                .digest(&bytes)
+                                .is_ok_and(|actual| actual.as_slice() == expected_digest)
+                        {
+                            return Ok(crate::pitr::api::VerifyPitrReport {
+                                verified_intervals: intervals_through(verified_end)?,
+                                next_cursor: None,
+                                first_failure: Some(crate::pitr::api::SegmentFailureLocator {
+                                    expected_segment_id: Some(metadata.key.segment_id.0),
+                                    decoded_anchor: None,
+                                    catalog_sequence: None,
+                                    kind: crate::pitr::api::SegmentFailureKind::Corrupt,
+                                }),
+                                last_verified_commit_ts,
+                            });
+                        }
+                        if deep
+                            && !sealed_frontier_format
+                            && object_kind == crate::pitr::archive::ArchiveObjectKind::Wal
+                        {
+                            crate::pitr::restore::decode_restore_wal_batches_for_segment(
+                                &bytes,
+                                metadata,
+                                crate::pitr::LIVE_WAL_V5_LIMITS,
+                            )?;
+                        }
+                        if deep && sealed_frontier_format {
+                            match object_kind {
+                                crate::pitr::archive::ArchiveObjectKind::Wal => {
+                                    sealed_wal_bytes = Some(bytes);
+                                }
+                                crate::pitr::archive::ArchiveObjectKind::Seal => {
+                                    sealed_seal_bytes = Some(bytes);
+                                }
+                                crate::pitr::archive::ArchiveObjectKind::Index => {
+                                    unreachable!("legacy verification does not load V9 index")
+                                }
+                            }
+                        }
                     }
-                };
-                let mut file = File::from(fd);
-                let mut bytes = Vec::new();
-                file.read_to_end(&mut bytes)?;
-                // A digest that cannot even be derived - a WAL whose batches do
-                // not parse - is exactly as much a corruption as a mismatch.
-                if expected_bytes.is_some_and(|size| size != bytes.len() as u64)
-                    || !digest
-                        .digest(&bytes)
-                        .is_ok_and(|actual| actual.as_slice() == expected_digest)
-                {
-                    return Ok(crate::pitr::api::VerifyPitrReport {
-                        verified_intervals: intervals_through(verified_end)?,
-                        next_cursor: None,
-                        first_failure: Some(crate::pitr::api::SegmentFailureLocator {
-                            expected_segment_id: Some(metadata.key.segment_id.0),
-                            decoded_anchor: None,
-                            catalog_sequence: None,
-                            kind: crate::pitr::api::SegmentFailureKind::Corrupt,
-                        }),
-                        last_verified_commit_ts,
-                    });
-                }
-                if deep
-                    && !sealed_frontier_format
-                    && object_kind == crate::pitr::archive::ArchiveObjectKind::Wal
-                {
-                    crate::pitr::restore::decode_restore_wal_batches_for_segment(
-                        &bytes,
-                        metadata,
-                        crate::pitr::LIVE_WAL_V5_LIMITS,
-                    )?;
-                }
-                if deep && sealed_frontier_format {
-                    match object_kind {
-                        crate::pitr::archive::ArchiveObjectKind::Wal => {
-                            sealed_wal_bytes = Some(bytes);
-                        }
-                        crate::pitr::archive::ArchiveObjectKind::Seal => {
-                            sealed_seal_bytes = Some(bytes);
-                        }
-                        crate::pitr::archive::ArchiveObjectKind::Index => {
-                            bail!("v9 PITR index verification requires RFC 042 PR 6");
+                    if deep && sealed_frontier_format {
+                        let wal_bytes = sealed_wal_bytes
+                            .as_deref()
+                            .context("deep PITR verification did not load the sealed WAL object")?;
+                        let seal_bytes = sealed_seal_bytes
+                            .as_deref()
+                            .context("deep PITR verification did not load the seal object")?;
+                        let verification = match metadata.wal_format_version {
+                            crate::wal::format::WAL_FORMAT_VERSION_V7 => {
+                                crate::pitr::archive::verify_v7_archive_objects(
+                                    metadata, wal_bytes, seal_bytes,
+                                )
+                            }
+                            crate::wal::format::WAL_FORMAT_VERSION_V8 => {
+                                crate::pitr::archive::verify_v8_archive_objects(
+                                    metadata, wal_bytes, seal_bytes,
+                                )
+                            }
+                            _ => unreachable!("sealed frontier format was checked above"),
+                        };
+                        if verification.is_err() {
+                            return Ok(crate::pitr::api::VerifyPitrReport {
+                                verified_intervals: intervals_through(verified_end)?,
+                                next_cursor: None,
+                                first_failure: Some(crate::pitr::api::SegmentFailureLocator {
+                                    expected_segment_id: Some(metadata.key.segment_id.0),
+                                    decoded_anchor: None,
+                                    catalog_sequence: None,
+                                    kind: crate::pitr::api::SegmentFailureKind::Corrupt,
+                                }),
+                                last_verified_commit_ts,
+                            });
                         }
                     }
+                    (metadata.key.segment_id.0, metadata.last_commit_ts)
                 }
-            }
-            if deep && sealed_frontier_format {
-                let wal_bytes = sealed_wal_bytes
-                    .as_deref()
-                    .context("deep PITR verification did not load the sealed WAL object")?;
-                let seal_bytes = sealed_seal_bytes
-                    .as_deref()
-                    .context("deep PITR verification did not load the seal object")?;
-                let verification = match metadata.wal_format_version {
-                    crate::wal::format::WAL_FORMAT_VERSION_V7 => {
-                        crate::pitr::archive::verify_v7_archive_objects(
-                            metadata, wal_bytes, seal_bytes,
+                VerifySegment::V9(metadata) => {
+                    let wal_name = crate::pitr::archive::archive_object_name(
+                        metadata.key.timeline_id,
+                        metadata.key.archive_epoch_id,
+                        metadata.key.segment_id,
+                        crate::pitr::archive::ArchiveObjectKind::Wal,
+                        metadata.wal_digest,
+                    );
+                    let index_name = crate::pitr::archive::archive_object_name(
+                        metadata.key.timeline_id,
+                        metadata.key.archive_epoch_id,
+                        metadata.key.segment_id,
+                        crate::pitr::archive::ArchiveObjectKind::Index,
+                        metadata.index_digest,
+                    );
+                    let expected_index_len = (|| -> Result<u64> {
+                        let batch_count = usize::try_from(metadata.batch_count)?;
+                        let body_len =
+                            batch_count
+                                .checked_mul(crate::pitr::seal::V8_ENTRY_BYTES)
+                                .ok_or_else(|| anyhow!("v9 PITR index body size overflows"))?;
+                        let total = crate::pitr::v9_archive::V9_INDEX_HEADER_BYTES
+                            .checked_add(body_len)
+                            .ok_or_else(|| anyhow!("v9 PITR index expected size overflows"))?;
+                        Ok(u64::try_from(total)?)
+                    })()?;
+                    let mut v9_wal_bytes = None;
+                    let mut v9_index_bytes = None;
+                    for (name, expected_bytes, expected_digest, object_kind) in [
+                        (
+                            wal_name,
+                            metadata.wal_bytes,
+                            metadata.wal_digest,
+                            crate::pitr::archive::ArchiveObjectKind::Wal,
+                        ),
+                        (
+                            index_name,
+                            expected_index_len,
+                            metadata.index_digest,
+                            crate::pitr::archive::ArchiveObjectKind::Index,
+                        ),
+                    ] {
+                        let fd = match openat_no_follow(&wal_dir, &name, libc::O_RDONLY, 0) {
+                            Ok(fd) => fd,
+                            Err(_) => {
+                                return Ok(crate::pitr::api::VerifyPitrReport {
+                                    verified_intervals: intervals_through(verified_end)?,
+                                    next_cursor: None,
+                                    first_failure: Some(crate::pitr::api::SegmentFailureLocator {
+                                        expected_segment_id: Some(metadata.key.segment_id.0),
+                                        decoded_anchor: None,
+                                        catalog_sequence: None,
+                                        kind: crate::pitr::api::SegmentFailureKind::Missing,
+                                    }),
+                                    last_verified_commit_ts,
+                                });
+                            }
+                        };
+                        let file = File::from(fd);
+                        let actual_len = file.metadata()?.len();
+                        if actual_len != expected_bytes {
+                            return Ok(crate::pitr::api::VerifyPitrReport {
+                                verified_intervals: intervals_through(verified_end)?,
+                                next_cursor: None,
+                                first_failure: Some(crate::pitr::api::SegmentFailureLocator {
+                                    expected_segment_id: Some(metadata.key.segment_id.0),
+                                    decoded_anchor: None,
+                                    catalog_sequence: None,
+                                    kind: crate::pitr::api::SegmentFailureKind::Corrupt,
+                                }),
+                                last_verified_commit_ts,
+                            });
+                        }
+                        let mut bytes = Vec::new();
+                        file.take(expected_bytes.saturating_add(1))
+                            .read_to_end(&mut bytes)?;
+                        if bytes.len() as u64 != expected_bytes
+                            || Sha256::digest(&bytes).as_slice() != expected_digest
+                        {
+                            return Ok(crate::pitr::api::VerifyPitrReport {
+                                verified_intervals: intervals_through(verified_end)?,
+                                next_cursor: None,
+                                first_failure: Some(crate::pitr::api::SegmentFailureLocator {
+                                    expected_segment_id: Some(metadata.key.segment_id.0),
+                                    decoded_anchor: None,
+                                    catalog_sequence: None,
+                                    kind: crate::pitr::api::SegmentFailureKind::Corrupt,
+                                }),
+                                last_verified_commit_ts,
+                            });
+                        }
+                        if deep {
+                            match object_kind {
+                                crate::pitr::archive::ArchiveObjectKind::Wal => {
+                                    v9_wal_bytes = Some(bytes);
+                                }
+                                crate::pitr::archive::ArchiveObjectKind::Index => {
+                                    v9_index_bytes = Some(bytes);
+                                }
+                                crate::pitr::archive::ArchiveObjectKind::Seal => {
+                                    unreachable!("V9 verification does not load seal sidecars")
+                                }
+                            }
+                        }
+                    }
+                    if deep {
+                        let wal_bytes = v9_wal_bytes
+                            .as_deref()
+                            .context("deep V9 PITR verification did not load WAL object")?;
+                        let index_bytes = v9_index_bytes
+                            .as_deref()
+                            .context("deep V9 PITR verification did not load .v9idx object")?;
+                        if crate::pitr::v9_archive::verify_v9_archive_objects(
+                            metadata,
+                            wal_bytes,
+                            index_bytes,
                         )
+                        .is_err()
+                        {
+                            return Ok(crate::pitr::api::VerifyPitrReport {
+                                verified_intervals: intervals_through(verified_end)?,
+                                next_cursor: None,
+                                first_failure: Some(crate::pitr::api::SegmentFailureLocator {
+                                    expected_segment_id: Some(metadata.key.segment_id.0),
+                                    decoded_anchor: None,
+                                    catalog_sequence: None,
+                                    kind: crate::pitr::api::SegmentFailureKind::Corrupt,
+                                }),
+                                last_verified_commit_ts,
+                            });
+                        }
                     }
-                    crate::wal::format::WAL_FORMAT_VERSION_V8 => {
-                        crate::pitr::archive::verify_v8_archive_objects(
-                            metadata, wal_bytes, seal_bytes,
-                        )
-                    }
-                    _ => unreachable!("sealed frontier format was checked above"),
-                };
-                if verification.is_err() {
-                    return Ok(crate::pitr::api::VerifyPitrReport {
-                        verified_intervals: intervals_through(verified_end)?,
-                        next_cursor: None,
-                        first_failure: Some(crate::pitr::api::SegmentFailureLocator {
-                            expected_segment_id: Some(metadata.key.segment_id.0),
-                            decoded_anchor: None,
-                            catalog_sequence: None,
-                            kind: crate::pitr::api::SegmentFailureKind::Corrupt,
-                        }),
-                        last_verified_commit_ts,
-                    });
+                    (metadata.key.segment_id.0, metadata.last_commit_ts)
                 }
-            }
-            last_verified_commit_ts = metadata.last_commit_ts.or(last_verified_commit_ts);
+            };
+            let _ = seg_id;
+            last_verified_commit_ts = seg_last_commit_ts.or(last_verified_commit_ts);
         }
         let next_cursor = (end < segments.len()).then_some(crate::pitr::api::VerifyPitrCursor {
             catalog_digest,
@@ -2259,8 +2403,7 @@ impl BackupRepository {
                     (Vec::new(), vec![*metadata])
                 }
                 crate::pitr::catalog::PitrCatalogRecord::RetentionSnapshot(snapshot) => {
-                    snapshot.ensure_legacy_only("archive GC")?;
-                    (snapshot.segments, Vec::new())
+                    (snapshot.segments, snapshot.v9_segments)
                 }
                 crate::pitr::catalog::PitrCatalogRecord::CoverageBreak(_)
                 | crate::pitr::catalog::PitrCatalogRecord::CoverageBreakV9(_) => {
@@ -2390,8 +2533,8 @@ impl BackupRepository {
                     v9_segments.push(metadata.as_ref());
                 }
                 crate::pitr::catalog::PitrCatalogRecord::RetentionSnapshot(snapshot) => {
-                    snapshot.ensure_legacy_only("base interval loading")?;
                     segments.extend(&snapshot.segments);
+                    v9_segments.extend(&snapshot.v9_segments);
                 }
                 crate::pitr::catalog::PitrCatalogRecord::CoverageBreak(_)
                 | crate::pitr::catalog::PitrCatalogRecord::CoverageBreakV9(_) => {}
@@ -2673,42 +2816,76 @@ impl BackupRepository {
                     }
                 }
             } else {
-                let mut predecessor = match interval.boundary {
-                    crate::pitr::api::RecoveryChainAnchor::Genesis { archive_epoch_id } => {
-                        crate::pitr::ChainAnchor::Genesis {
-                            archive_epoch_id: crate::pitr::ArchiveEpochId(archive_epoch_id),
+                let mut predecessor = interval.boundary.to_archive_chain_anchor();
+                loop {
+                    let legacy_pred = match predecessor {
+                        crate::pitr::ArchiveChainAnchor::Genesis { archive_epoch_id } => {
+                            Some(crate::pitr::ChainAnchor::Genesis { archive_epoch_id })
                         }
-                    }
-                    crate::pitr::api::RecoveryChainAnchor::Segment(anchor) => {
-                        crate::pitr::ChainAnchor::Segment(crate::pitr::SegmentAnchor {
-                            segment_id: crate::pitr::SegmentId(anchor.segment_id),
-                            wal_digest: anchor.wal_digest,
-                            seal_digest: anchor.seal_digest,
+                        crate::pitr::ArchiveChainAnchor::LegacySegment(anchor) => {
+                            Some(crate::pitr::ChainAnchor::Segment(anchor))
+                        }
+                        crate::pitr::ArchiveChainAnchor::LogicalSegmentV9(_) => None,
+                    };
+                    if let Some(lp) = legacy_pred
+                        && let Some(metadata) = segments.iter().find(|metadata| {
+                            metadata.key.repository_id == interval.repository_id
+                                && metadata.key.timeline_id.0 == interval.timeline_id
+                                && metadata.key.archive_epoch_id.0 == interval.archive_epoch_id
+                                && metadata.predecessor == lp
                         })
+                    {
+                        if let Some(first) = metadata.first_commit_ts {
+                            commit_start = Some(commit_start.map_or(first, |old| old.min(first)));
+                        }
+                        if let Some(last) = metadata.last_commit_ts {
+                            commit_end = Some(commit_end.map_or(last, |old| old.max(last)));
+                        }
+                        let (first_recorded_at, last_recorded_at) =
+                            read_seal_time_bounds(metadata)?;
+                        if let Some(first) = first_recorded_at {
+                            let first = first.as_system_time()?;
+                            recorded_start =
+                                Some(recorded_start.map_or(first, |old| old.min(first)));
+                        }
+                        if let Some(last) = last_recorded_at {
+                            let last = last.as_system_time()?;
+                            recorded_end = Some(recorded_end.map_or(last, |old| old.max(last)));
+                        }
+                        predecessor =
+                            crate::pitr::ArchiveChainAnchor::LegacySegment(metadata.anchor);
+                        continue;
                     }
-                };
-                while let Some(metadata) = segments.iter().find(|metadata| {
-                    metadata.key.repository_id == interval.repository_id
-                        && metadata.key.timeline_id.0 == interval.timeline_id
-                        && metadata.key.archive_epoch_id.0 == interval.archive_epoch_id
-                        && metadata.predecessor == predecessor
-                }) {
-                    if let Some(first) = metadata.first_commit_ts {
-                        commit_start = Some(commit_start.map_or(first, |old| old.min(first)));
+                    if let Some(&metadata) = v9_segments.iter().find(|metadata| {
+                        metadata.key.repository_id == interval.repository_id
+                            && metadata.key.timeline_id.0 == interval.timeline_id
+                            && metadata.key.archive_epoch_id.0 == interval.archive_epoch_id
+                            && metadata.lane_count <= 1
+                            && metadata.lane_id == 0
+                            && metadata.predecessor == predecessor
+                    }) {
+                        if let Some(first) = metadata.first_commit_ts {
+                            commit_start = Some(commit_start.map_or(first, |old| old.min(first)));
+                        }
+                        if let Some(last) = metadata.last_commit_ts {
+                            commit_end = Some(commit_end.map_or(last, |old| old.max(last)));
+                        }
+                        let (first_recorded_at, last_recorded_at) =
+                            read_v9_index_time_bounds(metadata)?;
+                        if let Some(first) = first_recorded_at {
+                            let first = first.as_system_time()?;
+                            recorded_start =
+                                Some(recorded_start.map_or(first, |old| old.min(first)));
+                        }
+                        if let Some(last) = last_recorded_at {
+                            let last = last.as_system_time()?;
+                            recorded_end = Some(recorded_end.map_or(last, |old| old.max(last)));
+                        }
+                        predecessor =
+                            crate::pitr::ArchiveChainAnchor::LogicalSegmentV9(metadata.anchor);
+                        continue;
                     }
-                    if let Some(last) = metadata.last_commit_ts {
-                        commit_end = Some(commit_end.map_or(last, |old| old.max(last)));
-                    }
-                    let (first_recorded_at, last_recorded_at) = read_seal_time_bounds(metadata)?;
-                    if let Some(first) = first_recorded_at {
-                        let first = first.as_system_time()?;
-                        recorded_start = Some(recorded_start.map_or(first, |old| old.min(first)));
-                    }
-                    if let Some(last) = last_recorded_at {
-                        let last = last.as_system_time()?;
-                        recorded_end = Some(recorded_end.map_or(last, |old| old.max(last)));
-                    }
-                    predecessor = crate::pitr::ChainAnchor::Segment(metadata.anchor);
+                    break;
                 }
             }
             interval.commit_bounds = commit_start.zip(commit_end).map(|(start, end)| start..=end);
@@ -2859,20 +3036,19 @@ impl BackupRepository {
             .ok_or_else(|| anyhow!("PITR retention cutoff underflow"))?;
         let mut previous_cutoff = None;
         for record in &replay.records {
-            if let crate::pitr::catalog::PitrCatalogRecord::RetentionSnapshot(snapshot) = record {
-                snapshot.ensure_legacy_only("retention compaction")?;
-                if let Some(recorded) = snapshot.retention_cutoff {
-                    let recorded_at = crate::pitr::RecordedAt {
-                        secs: recorded.secs,
-                        nanos: recorded.nanos,
-                    }
-                    .as_system_time()?;
-                    previous_cutoff = Some(
-                        previous_cutoff.map_or(recorded_at, |previous: std::time::SystemTime| {
-                            previous.max(recorded_at)
-                        }),
-                    );
+            if let crate::pitr::catalog::PitrCatalogRecord::RetentionSnapshot(snapshot) = record
+                && let Some(recorded) = snapshot.retention_cutoff
+            {
+                let recorded_at = crate::pitr::RecordedAt {
+                    secs: recorded.secs,
+                    nanos: recorded.nanos,
                 }
+                .as_system_time()?;
+                previous_cutoff = Some(
+                    previous_cutoff.map_or(recorded_at, |previous: std::time::SystemTime| {
+                        previous.max(recorded_at)
+                    }),
+                );
             }
         }
         let cutoff =
@@ -2907,25 +3083,32 @@ impl BackupRepository {
         let mut repository_id = None;
         let mut segments = Vec::new();
         let mut breaks = Vec::new();
+        let mut v9_segments = Vec::new();
+        let mut v9_breaks = Vec::new();
         for record in &replay.records {
             match record {
                 crate::pitr::catalog::PitrCatalogRecord::CommitSegment { metadata } => {
                     repository_id = Some(metadata.key.repository_id);
                     segments.push(metadata.clone());
                 }
+                crate::pitr::catalog::PitrCatalogRecord::CommitSegmentV9 { metadata } => {
+                    repository_id = Some(metadata.key.repository_id);
+                    v9_segments.push((**metadata).clone());
+                }
                 crate::pitr::catalog::PitrCatalogRecord::CoverageBreak(break_record) => {
                     repository_id = Some(break_record.repository_id);
                     breaks.push(break_record.clone());
                 }
+                crate::pitr::catalog::PitrCatalogRecord::CoverageBreakV9(break_record) => {
+                    repository_id = Some(break_record.repository_id);
+                    v9_breaks.push(break_record.clone());
+                }
                 crate::pitr::catalog::PitrCatalogRecord::RetentionSnapshot(snapshot) => {
-                    snapshot.ensure_legacy_only("retention compaction")?;
                     repository_id = Some(snapshot.repository_id);
                     segments.extend(snapshot.segments.iter().cloned());
                     breaks.extend(snapshot.breaks.iter().cloned());
-                }
-                crate::pitr::catalog::PitrCatalogRecord::CommitSegmentV9 { .. }
-                | crate::pitr::catalog::PitrCatalogRecord::CoverageBreakV9(_) => {
-                    bail!("v9 PITR catalog records are not supported by retention compaction yet")
+                    v9_segments.extend(snapshot.v9_segments.iter().cloned());
+                    v9_breaks.extend(snapshot.v9_breaks.iter().cloned());
                 }
             }
         }
@@ -2938,7 +3121,17 @@ impl BackupRepository {
             )
         });
         segments.dedup_by_key(|metadata| metadata.key);
+        v9_segments.sort_by_key(|metadata| {
+            (
+                metadata.key.timeline_id.0,
+                metadata.key.archive_epoch_id.0,
+                metadata.lane_id,
+                metadata.key.segment_id.0,
+            )
+        });
+        v9_segments.dedup_by_key(|metadata| metadata.key);
         let all_segments = segments.clone();
+        let all_v9_segments = v9_segments.clone();
         breaks.sort_by_key(|break_record| {
             (
                 break_record.timeline_id.0,
@@ -2947,90 +3140,169 @@ impl BackupRepository {
             )
         });
         breaks.dedup();
+        v9_breaks.sort_by_key(|break_record| {
+            (
+                break_record.timeline_id.0,
+                break_record.archive_epoch_id.0,
+                break_record.lane_id,
+                break_record.first_uncovered_commit_ts,
+            )
+        });
+        v9_breaks.dedup();
         if retained_timelines.is_empty() {
             retained_timelines.extend(segments.iter().map(|metadata| metadata.key.timeline_id.0));
+            retained_timelines.extend(
+                v9_segments
+                    .iter()
+                    .map(|metadata| metadata.key.timeline_id.0),
+            );
         }
         segments.retain(|metadata| retained_timelines.contains(&metadata.key.timeline_id.0));
+        v9_segments.retain(|metadata| retained_timelines.contains(&metadata.key.timeline_id.0));
         breaks.retain(|record| retained_timelines.contains(&record.timeline_id.0));
+        v9_breaks.retain(|record| retained_timelines.contains(&record.timeline_id.0));
         let (backup_successor, backup_catalog_high_water, retained_ids) =
             self.build_backup_retention_successor(policy, cutoff, &retained_timelines)?;
         let retained_ids_set = retained_ids.iter().copied().collect::<HashSet<_>>();
-        let mut retained_boundaries = std::collections::HashMap::<
-            (crate::pitr::TimelineId, crate::pitr::ArchiveEpochId),
-            crate::pitr::ChainAnchor,
+        let mut retained_lane_boundaries = std::collections::HashMap::<
+            (crate::pitr::TimelineId, crate::pitr::ArchiveEpochId, u8),
+            (u8, u64, crate::pitr::ArchiveChainAnchor),
         >::new();
-        for interval in intervals
-            .iter()
-            .filter(|interval| retained_ids_set.contains(&interval.base_backup_id))
-        {
-            let chain = (
-                crate::pitr::TimelineId(interval.timeline_id),
-                crate::pitr::ArchiveEpochId(interval.archive_epoch_id),
-            );
-            let boundary = match interval.boundary {
-                crate::pitr::api::RecoveryChainAnchor::Genesis { archive_epoch_id } => {
-                    crate::pitr::ChainAnchor::Genesis {
-                        archive_epoch_id: crate::pitr::ArchiveEpochId(archive_epoch_id),
-                    }
-                }
-                crate::pitr::api::RecoveryChainAnchor::Segment(anchor) => {
-                    crate::pitr::ChainAnchor::Segment(crate::pitr::SegmentAnchor {
-                        segment_id: crate::pitr::SegmentId(anchor.segment_id),
-                        wal_digest: anchor.wal_digest,
-                        seal_digest: anchor.seal_digest,
-                    })
-                }
+        let backups_dir_for_meta =
+            openat_no_follow(&self.root, "backups", libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
+        for &backup_id in &retained_ids_set {
+            let backup_dir = openat_no_follow(
+                &backups_dir_for_meta,
+                &backup_id.to_string(),
+                libc::O_RDONLY | libc::O_DIRECTORY,
+                0,
+            )?;
+            let envelope: BackupMetadata =
+                serde_json::from_slice(&read_backup_metadata(&backup_dir, "BACKUP_METADATA")?)?;
+            let Some(base) = envelope.pitr_base else {
+                continue;
             };
-            retained_boundaries
-                .entry(chain)
-                .and_modify(|known| {
-                    let rank = |anchor: crate::pitr::ChainAnchor| match anchor {
-                        crate::pitr::ChainAnchor::Genesis { .. } => 0,
-                        crate::pitr::ChainAnchor::Segment(anchor) => {
-                            anchor.segment_id.0.saturating_add(1)
+            let timeline_id = crate::pitr::TimelineId(base.timeline_id);
+            let archive_epoch_id = crate::pitr::ArchiveEpochId(base.archive_epoch_id);
+            let lane_count = base.lane_count();
+            for (lane_id, lb) in base.resolved_lane_boundaries() {
+                let anchor = lb.boundary_anchor.to_archive_chain_anchor();
+                retained_lane_boundaries
+                    .entry((timeline_id, archive_epoch_id, lane_id))
+                    .and_modify(|known| {
+                        if lb.boundary_segment_id < known.1 {
+                            *known = (lane_count, lb.boundary_segment_id, anchor);
                         }
-                    };
-
-                    if rank(boundary) < rank(*known) {
-                        *known = boundary;
-                    }
-                })
-                .or_insert(boundary);
+                    })
+                    .or_insert((lane_count, lb.boundary_segment_id, anchor));
+            }
         }
         let mut retained_segments = Vec::new();
+        let mut retained_v9_segments = Vec::new();
         let mut chain_starts = Vec::new();
-        for (&(timeline_id, archive_epoch_id), &boundary) in &retained_boundaries {
-            let mut expected = boundary;
-            let mut chain_segments = segments
+        let mut v9_chain_starts = Vec::new();
+        let mut retained_lane_heads = std::collections::HashMap::<
+            (crate::pitr::TimelineId, crate::pitr::ArchiveEpochId, u8),
+            crate::pitr::ArchiveChainAnchor,
+        >::new();
+        let mut sorted_boundaries: Vec<_> = retained_lane_boundaries.iter().collect();
+        sorted_boundaries.sort_by_key(|((t, e, l), _)| (t.0, e.0, *l));
+        for (&(timeline_id, archive_epoch_id, lane_id), &(lane_count, _, boundary)) in
+            sorted_boundaries
+        {
+            let mut legacy_chain = segments
                 .iter()
                 .filter(|metadata| {
                     metadata.key.timeline_id == timeline_id
                         && metadata.key.archive_epoch_id == archive_epoch_id
+                        && metadata.lane_id() == lane_id
                 })
                 .collect::<Vec<_>>();
-            chain_segments.sort_by_key(|metadata| metadata.key.segment_id.0);
-            let mut started = false;
-            for metadata in chain_segments {
-                if !started {
-                    if metadata.predecessor != expected {
-                        continue;
+            legacy_chain.sort_by_key(|metadata| metadata.key.segment_id.0);
+            let mut v9_chain = v9_segments
+                .iter()
+                .filter(|metadata| {
+                    metadata.key.timeline_id == timeline_id
+                        && metadata.key.archive_epoch_id == archive_epoch_id
+                        && metadata.lane_id == lane_id
+                })
+                .collect::<Vec<_>>();
+            v9_chain.sort_by_key(|metadata| metadata.key.segment_id.0);
+            let mut expected = boundary;
+            let mut first_emitted_is_v9: Option<bool> = None;
+            let mut legacy_idx = 0_usize;
+            let mut v9_idx = 0_usize;
+            loop {
+                let legacy_next = match expected {
+                    crate::pitr::ArchiveChainAnchor::Genesis {
+                        archive_epoch_id: ep,
+                    } => Some(crate::pitr::ChainAnchor::Genesis {
+                        archive_epoch_id: ep,
+                    }),
+                    crate::pitr::ArchiveChainAnchor::LegacySegment(anchor) => {
+                        Some(crate::pitr::ChainAnchor::Segment(anchor))
                     }
-                    started = true;
-                    if !matches!(boundary, crate::pitr::ChainAnchor::Genesis { .. }) {
+                    crate::pitr::ArchiveChainAnchor::LogicalSegmentV9(_) => None,
+                };
+                if let Some(lp) = legacy_next
+                    && let Some(pos) = legacy_chain[legacy_idx..]
+                        .iter()
+                        .position(|m| m.predecessor == lp)
+                {
+                    let metadata = legacy_chain[legacy_idx + pos];
+                    legacy_idx += pos + 1;
+                    if first_emitted_is_v9.is_none() {
+                        first_emitted_is_v9 = Some(false);
+                    }
+                    expected = crate::pitr::ArchiveChainAnchor::LegacySegment(metadata.anchor);
+                    retained_segments.push(metadata.clone());
+                    continue;
+                }
+                if let Some(pos) = v9_chain[v9_idx..]
+                    .iter()
+                    .position(|m| m.predecessor == expected)
+                {
+                    let metadata = v9_chain[v9_idx + pos];
+                    v9_idx += pos + 1;
+                    if first_emitted_is_v9.is_none() {
+                        first_emitted_is_v9 = Some(true);
+                    }
+                    expected = crate::pitr::ArchiveChainAnchor::LogicalSegmentV9(metadata.anchor);
+                    retained_v9_segments.push(metadata.clone());
+                    continue;
+                }
+                break;
+            }
+            if let Some(is_v9_first) = first_emitted_is_v9 {
+                if !matches!(boundary, crate::pitr::ArchiveChainAnchor::Genesis { .. }) {
+                    if !is_v9_first
+                        && lane_count <= 1
+                        && lane_id == 0
+                        && let Some(legacy_boundary) = match boundary {
+                            crate::pitr::ArchiveChainAnchor::Genesis { archive_epoch_id } => {
+                                Some(crate::pitr::ChainAnchor::Genesis { archive_epoch_id })
+                            }
+                            crate::pitr::ArchiveChainAnchor::LegacySegment(anchor) => {
+                                Some(crate::pitr::ChainAnchor::Segment(anchor))
+                            }
+                            crate::pitr::ArchiveChainAnchor::LogicalSegmentV9(_) => None,
+                        }
+                    {
                         chain_starts.push(crate::pitr::catalog::RetainedChainStart {
                             timeline_id,
                             archive_epoch_id,
+                            predecessor: legacy_boundary,
+                        });
+                    } else {
+                        v9_chain_starts.push(crate::pitr::catalog::RetainedChainStartV9 {
+                            timeline_id,
+                            archive_epoch_id,
+                            lane_id,
                             predecessor: boundary,
                         });
                     }
-                } else {
-                    ensure!(
-                        metadata.predecessor == expected,
-                        "retained PITR segment chain is discontinuous"
-                    );
                 }
-                expected = crate::pitr::ChainAnchor::Segment(metadata.anchor);
-                retained_segments.push(metadata.clone());
+                retained_lane_heads.insert((timeline_id, archive_epoch_id, lane_id), expected);
             }
         }
         segments = retained_segments;
@@ -3041,12 +3313,33 @@ impl BackupRepository {
                 metadata.key.segment_id.0,
             )
         });
+        v9_segments = retained_v9_segments;
+        v9_segments.sort_by_key(|metadata| {
+            (
+                metadata.key.timeline_id.0,
+                metadata.key.archive_epoch_id.0,
+                metadata.lane_id,
+                metadata.key.segment_id.0,
+            )
+        });
         breaks.retain(|record| {
-            retained_boundaries.contains_key(&(record.timeline_id, record.archive_epoch_id))
+            retained_lane_heads.get(&(record.timeline_id, record.archive_epoch_id, 0))
+                == Some(&crate::pitr::ArchiveChainAnchor::from(record.after))
+        });
+        v9_breaks.retain(|record| {
+            retained_lane_heads.get(&(record.timeline_id, record.archive_epoch_id, record.lane_id))
+                == Some(&record.after)
         });
         chain_starts.sort_by(|left, right| {
             (left.timeline_id.0, left.archive_epoch_id.0)
                 .cmp(&(right.timeline_id.0, right.archive_epoch_id.0))
+        });
+        v9_chain_starts.sort_by(|left, right| {
+            (left.timeline_id.0, left.archive_epoch_id.0, left.lane_id).cmp(&(
+                right.timeline_id.0,
+                right.archive_epoch_id.0,
+                right.lane_id,
+            ))
         });
         let backup_catalog_digest: [u8; 32] = Sha256::digest(&backup_successor).into();
         // The object set has to follow the backups this purge actually keeps, not
@@ -3058,10 +3351,20 @@ impl BackupRepository {
         let oldest_advertised_commit_ts = segments
             .iter()
             .filter_map(|metadata| metadata.first_commit_ts)
+            .chain(
+                v9_segments
+                    .iter()
+                    .filter_map(|metadata| metadata.first_commit_ts),
+            )
             .min();
         let retained_interval_count = segments
             .iter()
             .map(|metadata| (metadata.key.timeline_id.0, metadata.key.archive_epoch_id.0))
+            .chain(
+                v9_segments
+                    .iter()
+                    .map(|metadata| (metadata.key.timeline_id.0, metadata.key.archive_epoch_id.0)),
+            )
             .collect::<std::collections::HashSet<_>>()
             .len() as u64;
         let snapshot = crate::pitr::catalog::RetentionSnapshot {
@@ -3075,9 +3378,9 @@ impl BackupRepository {
             oldest_advertised_commit_ts,
             backup_catalog_high_water,
             backup_catalog_digest,
-            v9_chain_starts: Vec::new(),
-            v9_segments: Vec::new(),
-            v9_breaks: Vec::new(),
+            v9_chain_starts,
+            v9_segments: v9_segments.clone(),
+            v9_breaks,
         };
         let successor = crate::pitr::catalog::encode_catalog(&[
             crate::pitr::catalog::PitrCatalogRecord::RetentionSnapshot(snapshot),
@@ -3086,12 +3389,21 @@ impl BackupRepository {
             .iter()
             .map(|metadata| metadata.key)
             .collect::<HashSet<_>>();
+        let retained_v9_keys = v9_segments
+            .iter()
+            .map(|metadata| metadata.key)
+            .collect::<HashSet<_>>();
         let removed_segments = all_segments
             .iter()
             .filter(|metadata| !retained_segment_keys.contains(&metadata.key))
             .cloned()
             .collect::<Vec<_>>();
-        let planned_reclaim_segments = removed_segments.len() as u64;
+        let removed_v9_segments = all_v9_segments
+            .iter()
+            .filter(|metadata| !retained_v9_keys.contains(&metadata.key))
+            .cloned()
+            .collect::<Vec<_>>();
+        let planned_reclaim_segments = (removed_segments.len() + removed_v9_segments.len()) as u64;
         let planning_wal_dir =
             openat_no_follow(&self.root, "wal", libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
         let mut planned_reclaim_bytes = 0_u64;
@@ -3110,6 +3422,29 @@ impl BackupRepository {
                     metadata.key.segment_id,
                     crate::pitr::archive::ArchiveObjectKind::Seal,
                     metadata.seal_digest,
+                ),
+            ] {
+                if let Ok(file) = openat_no_follow(&planning_wal_dir, &name, libc::O_RDONLY, 0) {
+                    planned_reclaim_bytes =
+                        planned_reclaim_bytes.saturating_add(File::from(file).metadata()?.len());
+                }
+            }
+        }
+        for metadata in &removed_v9_segments {
+            for name in [
+                crate::pitr::archive::archive_object_name(
+                    metadata.key.timeline_id,
+                    metadata.key.archive_epoch_id,
+                    metadata.key.segment_id,
+                    crate::pitr::archive::ArchiveObjectKind::Wal,
+                    metadata.wal_digest,
+                ),
+                crate::pitr::archive::archive_object_name(
+                    metadata.key.timeline_id,
+                    metadata.key.archive_epoch_id,
+                    metadata.key.segment_id,
+                    crate::pitr::archive::ArchiveObjectKind::Index,
+                    metadata.index_digest,
                 ),
             ] {
                 if let Ok(file) = openat_no_follow(&planning_wal_dir, &name, libc::O_RDONLY, 0) {
@@ -3209,6 +3544,28 @@ impl BackupRepository {
                 metadata.key,
             );
         }
+        for metadata in &removed_v9_segments {
+            reclaim_object_owner.insert(
+                crate::pitr::archive::archive_object_name(
+                    metadata.key.timeline_id,
+                    metadata.key.archive_epoch_id,
+                    metadata.key.segment_id,
+                    crate::pitr::archive::ArchiveObjectKind::Wal,
+                    metadata.wal_digest,
+                ),
+                metadata.key,
+            );
+            reclaim_object_owner.insert(
+                crate::pitr::archive::archive_object_name(
+                    metadata.key.timeline_id,
+                    metadata.key.archive_epoch_id,
+                    metadata.key.segment_id,
+                    crate::pitr::archive::ArchiveObjectKind::Index,
+                    metadata.index_digest,
+                ),
+                metadata.key,
+            );
+        }
         let mut deleted_segment_parts =
             std::collections::HashMap::<crate::pitr::catalog::SegmentKey, u8>::new();
         let cleanup_result = (|| -> Result<u64> {
@@ -3278,6 +3635,24 @@ impl BackupRepository {
                         ),
                     ]
                 })
+                .chain(v9_segments.iter().flat_map(|metadata| {
+                    [
+                        crate::pitr::archive::archive_object_name(
+                            metadata.key.timeline_id,
+                            metadata.key.archive_epoch_id,
+                            metadata.key.segment_id,
+                            crate::pitr::archive::ArchiveObjectKind::Wal,
+                            metadata.wal_digest,
+                        ),
+                        crate::pitr::archive::archive_object_name(
+                            metadata.key.timeline_id,
+                            metadata.key.archive_epoch_id,
+                            metadata.key.segment_id,
+                            crate::pitr::archive::ArchiveObjectKind::Index,
+                            metadata.index_digest,
+                        ),
+                    ]
+                }))
                 .collect::<std::collections::HashSet<_>>();
             let wal_listing = std::fs::read_dir(format!("/proc/self/fd/{}", wal_dir.as_raw_fd()))?;
             for entry in wal_listing {
@@ -3286,7 +3661,9 @@ impl BackupRepository {
                     continue;
                 };
                 if retained_objects.contains(&name)
-                    || !(name.ends_with(".wal") || name.ends_with(".seal"))
+                    || !(name.ends_with(".wal")
+                        || name.ends_with(".seal")
+                        || name.ends_with(".v9idx"))
                 {
                     continue;
                 }
@@ -3315,7 +3692,7 @@ impl BackupRepository {
                 }
             }
             fsync_fd(&wal_dir)?;
-            let deleted_segments = removed_segments
+            let deleted_legacy = removed_segments
                 .iter()
                 .filter(|metadata| {
                     [
@@ -3343,8 +3720,36 @@ impl BackupRepository {
                     })
                 })
                 .count() as u64;
+            let deleted_v9 = removed_v9_segments
+                .iter()
+                .filter(|metadata| {
+                    [
+                        crate::pitr::archive::archive_object_name(
+                            metadata.key.timeline_id,
+                            metadata.key.archive_epoch_id,
+                            metadata.key.segment_id,
+                            crate::pitr::archive::ArchiveObjectKind::Wal,
+                            metadata.wal_digest,
+                        ),
+                        crate::pitr::archive::archive_object_name(
+                            metadata.key.timeline_id,
+                            metadata.key.archive_epoch_id,
+                            metadata.key.segment_id,
+                            crate::pitr::archive::ArchiveObjectKind::Index,
+                            metadata.index_digest,
+                        ),
+                    ]
+                    .iter()
+                    .all(|name| {
+                        openat_no_follow(&wal_dir, name, libc::O_RDONLY, 0)
+                            .err()
+                            .and_then(|error| error.downcast::<std::io::Error>().ok())
+                            .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                    })
+                })
+                .count() as u64;
 
-            Ok(deleted_segments)
+            Ok(deleted_legacy.saturating_add(deleted_v9))
         })();
         // The post-cleanup count is the authoritative one for a purge that ran to
         // completion: a segment whose WAL or seal was already gone - one an earlier
@@ -3447,23 +3852,7 @@ impl BackupRepository {
         if let crate::pitr::api::RecoveryTarget::CommitTs(target_commit_ts) = target {
             ensure!(target_commit_ts != 0, "PITR restore commit target is zero");
         }
-        let boundary = match base.boundary_anchor {
-            crate::pitr::manifest::PersistedChainAnchor::Genesis { archive_epoch_id } => {
-                crate::pitr::api::RecoveryChainAnchor::Genesis { archive_epoch_id }
-            }
-            crate::pitr::manifest::PersistedChainAnchor::Segment {
-                segment_id,
-                wal_digest,
-                seal_digest,
-            } => crate::pitr::api::RecoveryChainAnchor::Segment(crate::pitr::api::SegmentAnchor {
-                segment_id,
-                wal_digest,
-                seal_digest,
-            }),
-            crate::pitr::manifest::PersistedChainAnchor::LogicalSegmentV9 { .. } => {
-                anyhow::bail!("V9 logical chain anchor is not yet supported by legacy restore")
-            }
-        };
+        let boundary = crate::pitr::api::RecoveryChainAnchor::from_persisted(base.boundary_anchor);
         let recorded_at = crate::pitr::RecordedAt {
             secs: base.base_recorded_at.secs,
             nanos: base.base_recorded_at.nanos,
@@ -3674,113 +4063,217 @@ impl BackupRepository {
                         && metadata.key.timeline_id.0 == base.timeline_id
                         && metadata.key.archive_epoch_id.0 == base.archive_epoch_id
                     {
-                        segments.push(metadata);
+                        segments.push(crate::pitr::restore::RestoreSegmentMetadata::Legacy(
+                            Box::new(metadata),
+                        ));
+                    }
+                }
+                crate::pitr::catalog::PitrCatalogRecord::CommitSegmentV9 { metadata } => {
+                    if metadata.key.repository_id == base.repository_id
+                        && metadata.key.timeline_id.0 == base.timeline_id
+                        && metadata.key.archive_epoch_id.0 == base.archive_epoch_id
+                    {
+                        segments.push(crate::pitr::restore::RestoreSegmentMetadata::V9(metadata));
                     }
                 }
                 crate::pitr::catalog::PitrCatalogRecord::RetentionSnapshot(snapshot) => {
-                    snapshot.ensure_legacy_only("restore")?;
-                    segments.extend(snapshot.segments.into_iter().filter(|metadata| {
-                        metadata.key.repository_id == base.repository_id
+                    segments.extend(snapshot.segments.into_iter().filter_map(|metadata| {
+                        (metadata.key.repository_id == base.repository_id
                             && metadata.key.timeline_id.0 == base.timeline_id
-                            && metadata.key.archive_epoch_id.0 == base.archive_epoch_id
+                            && metadata.key.archive_epoch_id.0 == base.archive_epoch_id)
+                            .then_some(crate::pitr::restore::RestoreSegmentMetadata::Legacy(
+                                Box::new(metadata),
+                            ))
+                    }));
+                    segments.extend(snapshot.v9_segments.into_iter().filter_map(|metadata| {
+                        (metadata.key.repository_id == base.repository_id
+                            && metadata.key.timeline_id.0 == base.timeline_id
+                            && metadata.key.archive_epoch_id.0 == base.archive_epoch_id)
+                            .then_some(crate::pitr::restore::RestoreSegmentMetadata::V9(Box::new(
+                                metadata,
+                            )))
                     }));
                 }
-                crate::pitr::catalog::PitrCatalogRecord::CoverageBreak(_) => {}
-                crate::pitr::catalog::PitrCatalogRecord::CommitSegmentV9 { .. }
-                | crate::pitr::catalog::PitrCatalogRecord::CoverageBreakV9(_) => {
-                    bail!("v9 PITR catalog records are not supported by restore yet")
-                }
+                crate::pitr::catalog::PitrCatalogRecord::CoverageBreak(_)
+                | crate::pitr::catalog::PitrCatalogRecord::CoverageBreakV9(_) => {}
             }
         }
-        segments.sort_by_key(|metadata| metadata.key.segment_id.0);
-        segments.dedup_by_key(|metadata| metadata.key);
+        segments.sort_by_key(|metadata| metadata.key().segment_id.0);
+        segments.dedup_by_key(|metadata| metadata.key());
         let wal_dir = openat_no_follow(&self.root, "wal", libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
-        let read_batches = |metadata: &crate::pitr::catalog::SegmentMetadata| -> Result<Vec<crate::pitr::WalBatch>> {
-            let name = crate::pitr::archive::archive_object_name(
-                metadata.key.timeline_id,
-                metadata.key.archive_epoch_id,
-                metadata.key.segment_id,
-                crate::pitr::archive::ArchiveObjectKind::Wal,
-                metadata.wal_digest,
-            );
-            let fd = openat_no_follow(&wal_dir, &name, libc::O_RDONLY, 0)?;
-            let mut file = File::from(fd);
-            let mut wal = Vec::new();
-            file.read_to_end(&mut wal)?;
-            let digest_policy = crate::pitr::archive::SourceObjectDigest::for_wal_format(
-                metadata.wal_format_version,
-            )?;
-            ensure!(
-                digest_policy.digest(&wal)?.as_slice() == metadata.wal_digest,
-                "PITR restore WAL digest mismatch"
-            );
-            let seal_name = crate::pitr::archive::archive_object_name(
-                metadata.key.timeline_id,
-                metadata.key.archive_epoch_id,
-                metadata.key.segment_id,
-                crate::pitr::archive::ArchiveObjectKind::Seal,
-                metadata.seal_digest,
-            );
-            let seal_fd = openat_no_follow(&wal_dir, &seal_name, libc::O_RDONLY, 0)?;
-            let (_, seal) =
-                crate::pitr::seal::read_seal_file(File::from(seal_fd), Some(metadata.wal_bytes))?;
-            ensure!(
-                Sha256::digest(&seal).as_slice() == metadata.seal_digest,
-                "PITR restore seal digest mismatch"
-            );
+        let read_v9_index_bounded =
+            |metadata: &crate::pitr::catalog::ArchiveSegmentMetadata| -> Result<Vec<u8>> {
+                let batch_count = usize::try_from(metadata.batch_count)
+                    .map_err(|_| anyhow!("v9 PITR index batch count overflows usize"))?;
+                let body_len = batch_count
+                    .checked_mul(crate::pitr::seal::V8_ENTRY_BYTES)
+                    .ok_or_else(|| anyhow!("v9 PITR index body size overflows"))?;
+                let expected_len = crate::pitr::v9_archive::V9_INDEX_HEADER_BYTES
+                    .checked_add(body_len)
+                    .ok_or_else(|| anyhow!("v9 PITR index expected size overflows"))?;
+                let expected_len_u64 = u64::try_from(expected_len)?;
+                let index_name = crate::pitr::archive::archive_object_name(
+                    metadata.key.timeline_id,
+                    metadata.key.archive_epoch_id,
+                    metadata.key.segment_id,
+                    crate::pitr::archive::ArchiveObjectKind::Index,
+                    metadata.index_digest,
+                );
+                let index_fd = openat_no_follow(&wal_dir, &index_name, libc::O_RDONLY, 0)?;
+                let file = File::from(index_fd);
+                let actual_len = file.metadata()?.len();
+                ensure!(
+                    actual_len == expected_len_u64,
+                    "v9 PITR index size mismatch: expected {expected_len_u64} bytes, found {actual_len}"
+                );
+                let mut index_bytes = Vec::new();
+                index_bytes.try_reserve_exact(expected_len)?;
+                file.take(expected_len_u64.saturating_add(1))
+                    .read_to_end(&mut index_bytes)?;
+                ensure!(
+                    index_bytes.len() == expected_len,
+                    "v9 PITR index size changed while reading"
+                );
+                Ok(index_bytes)
+            };
+        let read_batches = |metadata: &crate::pitr::restore::RestoreSegmentMetadata| -> Result<Vec<crate::pitr::WalBatch>> {
+            match metadata {
+                crate::pitr::restore::RestoreSegmentMetadata::Legacy(metadata) => {
+                    let name = crate::pitr::archive::archive_object_name(
+                        metadata.key.timeline_id,
+                        metadata.key.archive_epoch_id,
+                        metadata.key.segment_id,
+                        crate::pitr::archive::ArchiveObjectKind::Wal,
+                        metadata.wal_digest,
+                    );
+                    let fd = openat_no_follow(&wal_dir, &name, libc::O_RDONLY, 0)?;
+                    let mut file = File::from(fd);
+                    let mut wal = Vec::new();
+                    file.read_to_end(&mut wal)?;
+                    let digest_policy = crate::pitr::archive::SourceObjectDigest::for_wal_format(
+                        metadata.wal_format_version,
+                    )?;
+                    ensure!(
+                        digest_policy.digest(&wal)?.as_slice() == metadata.wal_digest,
+                        "PITR restore WAL digest mismatch"
+                    );
+                    let seal_name = crate::pitr::archive::archive_object_name(
+                        metadata.key.timeline_id,
+                        metadata.key.archive_epoch_id,
+                        metadata.key.segment_id,
+                        crate::pitr::archive::ArchiveObjectKind::Seal,
+                        metadata.seal_digest,
+                    );
+                    let seal_fd = openat_no_follow(&wal_dir, &seal_name, libc::O_RDONLY, 0)?;
+                    let (_, seal) = crate::pitr::seal::read_seal_file(
+                        File::from(seal_fd),
+                        Some(metadata.wal_bytes),
+                    )?;
+                    ensure!(
+                        Sha256::digest(&seal).as_slice() == metadata.seal_digest,
+                        "PITR restore seal digest mismatch"
+                    );
 
-            crate::pitr::restore::decode_restore_segment_batches(
-                &wal,
-                &seal,
-                metadata,
-                crate::pitr::LIVE_WAL_V5_LIMITS,
-            )
+                    crate::pitr::restore::decode_restore_segment_batches(
+                        &wal,
+                        &seal,
+                        metadata,
+                        crate::pitr::LIVE_WAL_V5_LIMITS,
+                    )
+                }
+                crate::pitr::restore::RestoreSegmentMetadata::V9(metadata) => {
+                    let name = crate::pitr::archive::archive_object_name(
+                        metadata.key.timeline_id,
+                        metadata.key.archive_epoch_id,
+                        metadata.key.segment_id,
+                        crate::pitr::archive::ArchiveObjectKind::Wal,
+                        metadata.wal_digest,
+                    );
+                    let fd = openat_no_follow(&wal_dir, &name, libc::O_RDONLY, 0)?;
+                    let file = File::from(fd);
+                    let actual_len = file.metadata()?.len();
+                    ensure!(
+                        actual_len == metadata.wal_bytes,
+                        "PITR restore V9 WAL size mismatch"
+                    );
+                    let mut wal = Vec::new();
+                    wal.try_reserve_exact(usize::try_from(metadata.wal_bytes)?)?;
+                    file.take(metadata.wal_bytes.saturating_add(1))
+                        .read_to_end(&mut wal)?;
+                    let index_bytes = read_v9_index_bounded(metadata)?;
+
+                    crate::pitr::v9_archive::decode_v9_archive_batches(
+                        metadata,
+                        &wal,
+                        &index_bytes,
+                        crate::pitr::LIVE_WAL_V5_LIMITS,
+                    )
+                }
+            }
         };
-        let read_seal_entries = |metadata: &crate::pitr::catalog::SegmentMetadata| -> Result<
+        let read_seal_entries = |metadata: &crate::pitr::restore::RestoreSegmentMetadata| -> Result<
             Vec<(u64, crate::pitr::RecordedAt)>,
         > {
-            let seal_name = crate::pitr::archive::archive_object_name(
-                metadata.key.timeline_id,
-                metadata.key.archive_epoch_id,
-                metadata.key.segment_id,
-                crate::pitr::archive::ArchiveObjectKind::Seal,
-                metadata.seal_digest,
-            );
-            let seal_fd = openat_no_follow(&wal_dir, &seal_name, libc::O_RDONLY, 0)?;
-            let (_, seal_bytes) =
-                crate::pitr::seal::read_seal_file(File::from(seal_fd), Some(metadata.wal_bytes))?;
-            ensure!(
-                Sha256::digest(&seal_bytes).as_slice() == metadata.seal_digest,
-                "PITR restore seal digest mismatch"
-            );
-            match metadata.wal_format_version {
-                crate::wal::format::WAL_FORMAT_VERSION_V7 => {
-                    let seal = crate::pitr::archive::decode_v7_archive_seal(metadata, &seal_bytes)?;
-                    Ok(seal
-                        .entries
-                        .into_iter()
-                        .map(|entry| (entry.commit_ts, entry.recorded_at))
-                        .collect())
-                }
-                crate::wal::format::WAL_FORMAT_VERSION_V8 => {
-                    let seal = crate::pitr::archive::decode_v8_archive_seal(metadata, &seal_bytes)?;
-                    Ok(seal
-                        .entries
-                        .into_iter()
-                        .map(|entry| (entry.commit_ts, entry.recorded_at))
-                        .collect())
-                }
-                _ => {
-                    let seal = crate::pitr::seal::V5Seal::decode(&seal_bytes)?;
-                    ensure!(
-                        seal.entries.len() as u64 == metadata.batch_count
-                            && seal.entries.first().map(|entry| entry.commit_ts)
-                                == metadata.first_commit_ts
-                            && seal.entries.last().map(|entry| entry.commit_ts)
-                                == metadata.last_commit_ts,
-                        "v5 archive seal commit range mismatch"
+            match metadata {
+                crate::pitr::restore::RestoreSegmentMetadata::Legacy(metadata) => {
+                    let seal_name = crate::pitr::archive::archive_object_name(
+                        metadata.key.timeline_id,
+                        metadata.key.archive_epoch_id,
+                        metadata.key.segment_id,
+                        crate::pitr::archive::ArchiveObjectKind::Seal,
+                        metadata.seal_digest,
                     );
-                    Ok(seal
+                    let seal_fd = openat_no_follow(&wal_dir, &seal_name, libc::O_RDONLY, 0)?;
+                    let (_, seal_bytes) = crate::pitr::seal::read_seal_file(
+                        File::from(seal_fd),
+                        Some(metadata.wal_bytes),
+                    )?;
+                    ensure!(
+                        Sha256::digest(&seal_bytes).as_slice() == metadata.seal_digest,
+                        "PITR restore seal digest mismatch"
+                    );
+                    match metadata.wal_format_version {
+                        crate::wal::format::WAL_FORMAT_VERSION_V7 => {
+                            let seal =
+                                crate::pitr::archive::decode_v7_archive_seal(metadata, &seal_bytes)?;
+                            Ok(seal
+                                .entries
+                                .into_iter()
+                                .map(|entry| (entry.commit_ts, entry.recorded_at))
+                                .collect())
+                        }
+                        crate::wal::format::WAL_FORMAT_VERSION_V8 => {
+                            let seal =
+                                crate::pitr::archive::decode_v8_archive_seal(metadata, &seal_bytes)?;
+                            Ok(seal
+                                .entries
+                                .into_iter()
+                                .map(|entry| (entry.commit_ts, entry.recorded_at))
+                                .collect())
+                        }
+                        _ => {
+                            let seal = crate::pitr::seal::V5Seal::decode(&seal_bytes)?;
+                            ensure!(
+                                seal.entries.len() as u64 == metadata.batch_count
+                                    && seal.entries.first().map(|entry| entry.commit_ts)
+                                        == metadata.first_commit_ts
+                                    && seal.entries.last().map(|entry| entry.commit_ts)
+                                        == metadata.last_commit_ts,
+                                "v5 archive seal commit range mismatch"
+                            );
+                            Ok(seal
+                                .entries
+                                .into_iter()
+                                .map(|entry| (entry.commit_ts, entry.recorded_at))
+                                .collect())
+                        }
+                    }
+                }
+                crate::pitr::restore::RestoreSegmentMetadata::V9(metadata) => {
+                    let index_bytes = read_v9_index_bounded(metadata)?;
+                    let index =
+                        crate::pitr::v9_archive::decode_v9_archive_index(metadata, &index_bytes)?;
+                    Ok(index
                         .entries
                         .into_iter()
                         .map(|entry| (entry.commit_ts, entry.recorded_at))
@@ -3789,9 +4282,9 @@ impl BackupRepository {
             }
         };
         let lane_chains =
-            crate::pitr::restore::partition_post_base_lane_segments(&base, &segments)?;
+            crate::pitr::restore::partition_post_base_lane_segments_with_v9(&base, &segments)?;
         let safe_max_commit_ts =
-            crate::pitr::restore::multi_lane_safe_covered_commit_ts(&base, &lane_chains);
+            crate::pitr::restore::multi_lane_safe_covered_commit_ts_with_v9(&base, &lane_chains);
         let target = match requested_target {
             crate::pitr::api::RecoveryTarget::Latest => match safe_max_commit_ts {
                 Some(ts) if base.included_commit_ts != Some(ts) => {
@@ -3857,7 +4350,7 @@ impl BackupRepository {
                 }
             };
         }
-        let plan = crate::pitr::restore::plan_exact_restore(&base, segments, target)?;
+        let plan = crate::pitr::restore::plan_exact_restore_with_v9(&base, segments, target)?;
         let destination = destination.as_ref();
         let parent = destination.parent().unwrap_or_else(|| Path::new("."));
         let target_name = destination
@@ -3920,7 +4413,7 @@ impl BackupRepository {
                     ensure!(
                         batch.commit_ts > target_commit_ts,
                         "PITR restore proof segment {} contains commit_ts {} <= target {}",
-                        metadata.key.segment_id.0,
+                        metadata.key().segment_id.0,
                         batch.commit_ts,
                         target_commit_ts
                     );
@@ -3940,7 +4433,7 @@ impl BackupRepository {
                         ensure!(
                             prev_ts.is_none_or(|prev| batch.commit_ts > prev),
                             "PITR restore segment {} batches are not strictly ordered",
-                            metadata.key.segment_id.0
+                            metadata.key().segment_id.0
                         );
                         prev_ts = Some(batch.commit_ts);
                         if batch.commit_ts > target_commit_ts || batch.commit_ts <= min_replay_ts {
@@ -3950,7 +4443,8 @@ impl BackupRepository {
                         gen_batches.push(batch);
                     }
                     if seg_contributed {
-                        gen_replayed_bytes = gen_replayed_bytes.saturating_add(metadata.wal_bytes);
+                        gen_replayed_bytes =
+                            gen_replayed_bytes.saturating_add(metadata.wal_bytes());
                     }
                 }
                 gen_batches.sort_by_key(|batch| batch.commit_ts);
@@ -3987,7 +4481,7 @@ impl BackupRepository {
                     last_commit_ts = Some(batch.commit_ts);
                 }
                 if applied_any {
-                    replayed_bytes = replayed_bytes.saturating_add(metadata.wal_bytes);
+                    replayed_bytes = replayed_bytes.saturating_add(metadata.wal_bytes());
                 }
             }
         }
@@ -11401,7 +11895,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn legacy_backup_paths_reject_v9_retention_snapshot() {
+    fn v9_retention_snapshot_is_supported_by_backup_paths() {
         let dir = tempfile::tempdir().unwrap();
         let engine = crate::lsm_storage::KvEngine::open(
             dir.path().join("db"),
@@ -11487,42 +11981,1093 @@ mod tests {
         ])
         .unwrap();
         std::fs::write(repo_path.join("PITR_CATALOG_LOG"), encoded).unwrap();
+        std::fs::create_dir_all(repo_path.join("wal")).unwrap();
 
         let repo = BackupRepository::open(&repo_path).unwrap();
-        let verify_err = repo
+        let report = repo
             .verify_pitr(crate::pitr::api::VerifyPitrOptions {
                 depth: crate::pitr::api::VerifyPitrDepth::Shallow,
                 selector: None,
                 cursor: None,
                 page_size: std::num::NonZeroUsize::new(10).unwrap(),
             })
-            .unwrap_err()
-            .to_string();
-        assert!(
-            verify_err.contains("v9 PITR retention snapshot entries are not supported"),
-            "unexpected verify_pitr error: {verify_err}"
+            .unwrap();
+        assert_eq!(
+            report
+                .first_failure
+                .map(|f| (f.expected_segment_id, f.kind)),
+            Some((Some(1), crate::pitr::api::SegmentFailureKind::Missing))
         );
-        let accounting_err = repo.pitr_storage_accounting().unwrap_err().to_string();
-        assert!(
-            accounting_err.contains("v9 PITR retention snapshot entries are not supported"),
-            "unexpected pitr_storage_accounting error: {accounting_err}"
-        );
-        let intervals_err = repo.load_pitr_base_intervals(None).unwrap_err().to_string();
-        assert!(
-            intervals_err.contains("v9 PITR retention snapshot entries are not supported"),
-            "unexpected load_pitr_base_intervals error: {intervals_err}"
-        );
-        let purge_err = repo
+        assert_eq!(repo.pitr_storage_accounting().unwrap(), (0, 0));
+        assert!(repo.load_pitr_base_intervals(None).unwrap().is_empty());
+        let purge_outcome = repo
             .purge_pitr(crate::pitr::api::PitrRetentionPolicy {
                 minimum_window: std::time::Duration::from_secs(60),
                 retain_timelines: std::num::NonZeroUsize::new(1).unwrap(),
                 retain_base_backups: std::num::NonZeroUsize::new(1).unwrap(),
             })
-            .unwrap_err()
-            .to_string();
-        assert!(
-            purge_err.contains("v9 PITR retention snapshot entries are not supported"),
-            "unexpected purge_pitr error: {purge_err}"
+            .unwrap();
+        assert!(matches!(
+            purge_outcome,
+            crate::pitr::api::PitrPurgeOutcome::Purged(_)
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v9_multi_lane_verify_pitr_shallow_and_deep_detects_missing_and_corrupt_objects()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("db");
+        let repo_path = dir.path().join("repo");
+        let opts = crate::lsm_storage::LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo_path.clone()),
+            pitr_writer_format: crate::PitrWriterFormat::V9,
+            wal_v8_lane_count: 2,
+            ..crate::lsm_storage::LsmStorageOptions::default_for_test()
+        };
+        let engine = match crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+            crate::lsm_storage::KvEngine::open_with_wal_io_mode(
+                &db,
+                opts,
+                crate::wal::WalIoMode::Parallel,
+            )
+        }) {
+            Ok(e) => e,
+            Err(e) if crate::tests::harness::is_io_uring_unavailable_error(&e) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+            engine.enable_pitr(crate::pitr::api::PitrOptions {
+                repository: repo_path.clone(),
+                config: crate::pitr::api::PersistedPitrConfig {
+                    archive_interval: std::time::Duration::from_secs(3600),
+                    max_segment_bytes: 512 * 1024,
+                    max_unarchived_bytes: 16 * 1024 * 1024,
+                    max_source_spool_bytes: 16 * 1024 * 1024,
+                },
+                runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+            })
+        })?;
+        for i in 0..8_u32 {
+            engine.put(
+                format!("v9-ver-{i:04}").as_bytes(),
+                format!("val-{i:04}").as_bytes(),
+            )?;
+        }
+        assert!(matches!(
+            engine.create_recovery_point()?,
+            crate::pitr::api::RecoveryPointOutcome::Durable(_)
+        ));
+        for i in 8..16_u32 {
+            engine.put(
+                format!("v9-ver-{i:04}").as_bytes(),
+                format!("val-{i:04}").as_bytes(),
+            )?;
+        }
+        assert!(matches!(
+            engine.create_recovery_point()?,
+            crate::pitr::api::RecoveryPointOutcome::Durable(_)
+        ));
+        engine.close()?;
+        drop(engine);
+
+        let repo = BackupRepository::open(&repo_path)?;
+        // Paginated deep verification succeeds across all V9 segments.
+        let mut cursor = None;
+        let mut pages = 0_usize;
+        loop {
+            let report = repo.verify_pitr(crate::pitr::api::VerifyPitrOptions {
+                depth: crate::pitr::api::VerifyPitrDepth::Deep {
+                    sampled_targets: std::num::NonZeroUsize::new(1).unwrap(),
+                },
+                selector: None,
+                cursor,
+                page_size: std::num::NonZeroUsize::new(1).unwrap(),
+            })?;
+            assert!(
+                report.first_failure.is_none(),
+                "unexpected failure in deep verify: {:?}",
+                report.first_failure
+            );
+            pages += 1;
+            cursor = report.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert!(pages >= 4, "expected at least 4 V9 segments verified");
+
+        let replay = crate::pitr::catalog::replay_catalog(&std::fs::read(
+            repo_path.join("PITR_CATALOG_LOG"),
+        )?)?;
+        let first_v9 = replay
+            .records
+            .iter()
+            .find_map(|r| match r {
+                crate::pitr::catalog::PitrCatalogRecord::CommitSegmentV9 { metadata } => {
+                    Some(metadata.as_ref().clone())
+                }
+                _ => None,
+            })
+            .expect("expected CommitSegmentV9 record");
+        let idx_path = repo_path
+            .join("wal")
+            .join(crate::pitr::archive::archive_object_name(
+                first_v9.key.timeline_id,
+                first_v9.key.archive_epoch_id,
+                first_v9.key.segment_id,
+                crate::pitr::archive::ArchiveObjectKind::Index,
+                first_v9.index_digest,
+            ));
+        let orig_idx = std::fs::read(&idx_path)?;
+        let mut bad_idx = orig_idx.clone();
+        let last = bad_idx.len() - 1;
+        bad_idx[last] ^= 0xff;
+        std::fs::write(&idx_path, bad_idx)?;
+        let corrupt_report = repo.verify_pitr(crate::pitr::api::VerifyPitrOptions {
+            depth: crate::pitr::api::VerifyPitrDepth::Deep {
+                sampled_targets: std::num::NonZeroUsize::new(1).unwrap(),
+            },
+            selector: None,
+            cursor: None,
+            page_size: std::num::NonZeroUsize::new(16).unwrap(),
+        })?;
+        assert_eq!(
+            corrupt_report
+                .first_failure
+                .map(|f| (f.expected_segment_id, f.kind)),
+            Some((
+                Some(first_v9.key.segment_id.0),
+                crate::pitr::api::SegmentFailureKind::Corrupt
+            ))
         );
+
+        std::fs::remove_file(&idx_path)?;
+        let missing_report = repo.verify_pitr(crate::pitr::api::VerifyPitrOptions {
+            depth: crate::pitr::api::VerifyPitrDepth::Shallow,
+            selector: None,
+            cursor: None,
+            page_size: std::num::NonZeroUsize::new(16).unwrap(),
+        })?;
+        assert_eq!(
+            missing_report
+                .first_failure
+                .map(|f| (f.expected_segment_id, f.kind)),
+            Some((
+                Some(first_v9.key.segment_id.0),
+                crate::pitr::api::SegmentFailureKind::Missing
+            ))
+        );
+        std::fs::write(&idx_path, orig_idx)?;
+
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v9_multi_lane_restore_latest_commit_ts_and_system_time_with_future_gen_isolation()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("db");
+        let repo_path = dir.path().join("repo");
+        let opts = crate::lsm_storage::LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo_path.clone()),
+            pitr_writer_format: crate::PitrWriterFormat::V9,
+            wal_v8_lane_count: 2,
+            ..crate::lsm_storage::LsmStorageOptions::default_for_test()
+        };
+        let engine = match crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+            crate::lsm_storage::KvEngine::open_with_wal_io_mode(
+                &db,
+                opts,
+                crate::wal::WalIoMode::Parallel,
+            )
+        }) {
+            Ok(e) => e,
+            Err(e) if crate::tests::harness::is_io_uring_unavailable_error(&e) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+            engine.enable_pitr(crate::pitr::api::PitrOptions {
+                repository: repo_path.clone(),
+                config: crate::pitr::api::PersistedPitrConfig {
+                    archive_interval: std::time::Duration::from_secs(3600),
+                    max_segment_bytes: 512 * 1024,
+                    max_unarchived_bytes: 16 * 1024 * 1024,
+                    max_source_spool_bytes: 16 * 1024 * 1024,
+                },
+                runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+            })
+        })?;
+        // Base key present before G0.
+        engine.put(b"base-k", b"base-v")?;
+        let base_rp = match engine.create_recovery_point()? {
+            crate::pitr::api::RecoveryPointOutcome::Durable(p) => p,
+            other => anyhow::bail!("expected durable base rp, got {other:?}"),
+        };
+        let selector = {
+            let replay = crate::pitr::catalog::replay_catalog(&std::fs::read(
+                repo_path.join("PITR_CATALOG_LOG"),
+            )?)?;
+            replay
+                .records
+                .iter()
+                .find_map(|r| match r {
+                    crate::pitr::catalog::PitrCatalogRecord::CommitSegmentV9 { metadata } => {
+                        Some(crate::pitr::api::RecoverySelector {
+                            timeline_id: metadata.key.timeline_id.0,
+                            archive_epoch_id: Some(metadata.key.archive_epoch_id.0),
+                            base_backup_id: None,
+                        })
+                    }
+                    _ => None,
+                })
+                .expect("expected CommitSegmentV9 record")
+        };
+        // G0 writes.
+        for i in 0..6_u32 {
+            engine.put(
+                format!("g0-{i:02}").as_bytes(),
+                format!("v0-{i:02}").as_bytes(),
+            )?;
+        }
+        let g0_rp = match engine.create_recovery_point()? {
+            crate::pitr::api::RecoveryPointOutcome::Durable(p) => p,
+            other => anyhow::bail!("expected durable g0 rp, got {other:?}"),
+        };
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let between_g0_g1 = std::time::SystemTime::now();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        // G1 writes + overwrite + DelRange.
+        engine.put(b"g0-00", b"g0-00-overwritten")?;
+        engine.write_batch(&[crate::lsm_storage::WriteBatchRecord::DelRange(
+            b"g0-02", b"g0-04",
+        )])?;
+        engine.put(b"g1-only", b"v1")?;
+        let _g1_rp = match engine.create_recovery_point()? {
+            crate::pitr::api::RecoveryPointOutcome::Durable(p) => p,
+            other => anyhow::bail!("expected durable g1 rp, got {other:?}"),
+        };
+        // G2 writes.
+        engine.put(b"g2-only", b"v2")?;
+        let _g2_rp = match engine.create_recovery_point()? {
+            crate::pitr::api::RecoveryPointOutcome::Durable(p) => p,
+            other => anyhow::bail!("expected durable g2 rp, got {other:?}"),
+        };
+        engine.close()?;
+        drop(engine);
+
+        let repo = BackupRepository::open(&repo_path)?;
+        // Full Latest restore before corruption.
+        let latest_dir = dir.path().join("restored-latest");
+        let latest_out = repo.restore_to(
+            crate::pitr::api::RecoveryTarget::Latest,
+            &latest_dir,
+            crate::pitr::api::PitrRestoreOptions {
+                selector,
+                implementations: crate::pitr::api::ImplementationRegistry,
+                executor_threads: std::num::NonZeroUsize::new(1).unwrap(),
+                cache_capacity: 4096,
+                storage: crate::lsm_storage::LsmStorageOptions::default_for_test(),
+            },
+        )?;
+        assert!(matches!(
+            latest_out,
+            crate::pitr::api::RestoreToOutcome::Restored(_)
+        ));
+        let latest_db = crate::lsm_storage::KvEngine::open(
+            &latest_dir,
+            crate::lsm_storage::LsmStorageOptions::default_for_test(),
+        )?;
+        assert_eq!(
+            latest_db.get(b"base-k")?.as_deref(),
+            Some(b"base-v".as_slice())
+        );
+        assert_eq!(
+            latest_db.get(b"g0-00")?.as_deref(),
+            Some(b"g0-00-overwritten".as_slice())
+        );
+        assert_eq!(latest_db.get(b"g0-02")?, None);
+        assert_eq!(latest_db.get(b"g0-03")?, None);
+        assert_eq!(
+            latest_db.get(b"g0-04")?.as_deref(),
+            Some(b"v0-04".as_slice())
+        );
+        assert_eq!(
+            latest_db.get(b"g1-only")?.as_deref(),
+            Some(b"v1".as_slice())
+        );
+        assert_eq!(
+            latest_db.get(b"g2-only")?.as_deref(),
+            Some(b"v2".as_slice())
+        );
+        latest_db.close()?;
+
+        // Corrupt the newest generation (G2) .wal & .v9idx; CommitTs and
+        // AtOrBeforeSystemTime targeting G0 must still succeed without reading G2.
+        let replay = crate::pitr::catalog::replay_catalog(&std::fs::read(
+            repo_path.join("PITR_CATALOG_LOG"),
+        )?)?;
+        let max_seg_id = replay
+            .records
+            .iter()
+            .filter_map(|r| match r {
+                crate::pitr::catalog::PitrCatalogRecord::CommitSegmentV9 { metadata } => {
+                    Some(metadata.key.segment_id.0)
+                }
+                _ => None,
+            })
+            .max()
+            .expect("v9 segments");
+        for r in &replay.records {
+            if let crate::pitr::catalog::PitrCatalogRecord::CommitSegmentV9 { metadata } = r
+                && metadata.key.segment_id.0 >= max_seg_id.saturating_sub(1)
+            {
+                let wal_p = repo_path
+                    .join("wal")
+                    .join(crate::pitr::archive::archive_object_name(
+                        metadata.key.timeline_id,
+                        metadata.key.archive_epoch_id,
+                        metadata.key.segment_id,
+                        crate::pitr::archive::ArchiveObjectKind::Wal,
+                        metadata.wal_digest,
+                    ));
+                let idx_p = repo_path
+                    .join("wal")
+                    .join(crate::pitr::archive::archive_object_name(
+                        metadata.key.timeline_id,
+                        metadata.key.archive_epoch_id,
+                        metadata.key.segment_id,
+                        crate::pitr::archive::ArchiveObjectKind::Index,
+                        metadata.index_digest,
+                    ));
+                std::fs::write(wal_p, b"corrupt-g2-wal")?;
+                std::fs::write(idx_p, b"corrupt-g2-idx")?;
+            }
+        }
+        let g0_ts = g0_rp.commit_ts.expect("g0 commit_ts");
+        let _ = base_rp;
+        drop(repo);
+        let repo = BackupRepository::open(&repo_path)?;
+        let ts_dir = dir.path().join("restored-g0-ts");
+        let ts_out = repo.restore_to(
+            crate::pitr::api::RecoveryTarget::CommitTs(g0_ts),
+            &ts_dir,
+            crate::pitr::api::PitrRestoreOptions {
+                selector,
+                implementations: crate::pitr::api::ImplementationRegistry,
+                executor_threads: std::num::NonZeroUsize::new(1).unwrap(),
+                cache_capacity: 4096,
+                storage: crate::lsm_storage::LsmStorageOptions::default_for_test(),
+            },
+        )?;
+        assert!(matches!(
+            ts_out,
+            crate::pitr::api::RestoreToOutcome::Restored(_)
+        ));
+        let ts_db = crate::lsm_storage::KvEngine::open(
+            &ts_dir,
+            crate::lsm_storage::LsmStorageOptions::default_for_test(),
+        )?;
+        assert_eq!(ts_db.get(b"g0-00")?.as_deref(), Some(b"v0-00".as_slice()));
+        assert_eq!(ts_db.get(b"g0-02")?.as_deref(), Some(b"v0-02".as_slice()));
+        assert_eq!(ts_db.get(b"g1-only")?, None);
+        assert_eq!(ts_db.get(b"g2-only")?, None);
+        ts_db.close()?;
+
+        drop(repo);
+        let repo = BackupRepository::open(&repo_path)?;
+        let time_dir = dir.path().join("restored-g0-time");
+        let time_out = repo.restore_to(
+            crate::pitr::api::RecoveryTarget::AtOrBeforeSystemTime(between_g0_g1),
+            &time_dir,
+            crate::pitr::api::PitrRestoreOptions {
+                selector,
+                implementations: crate::pitr::api::ImplementationRegistry,
+                executor_threads: std::num::NonZeroUsize::new(1).unwrap(),
+                cache_capacity: 4096,
+                storage: crate::lsm_storage::LsmStorageOptions::default_for_test(),
+            },
+        )?;
+        assert!(matches!(
+            time_out,
+            crate::pitr::api::RestoreToOutcome::Restored(_)
+        ));
+        let time_db = crate::lsm_storage::KvEngine::open(
+            &time_dir,
+            crate::lsm_storage::LsmStorageOptions::default_for_test(),
+        )?;
+        assert_eq!(time_db.get(b"g0-00")?.as_deref(), Some(b"v0-00".as_slice()));
+        assert_eq!(time_db.get(b"g1-only")?, None);
+        assert_eq!(time_db.get(b"g2-only")?, None);
+        time_db.close()?;
+
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v9_multi_lane_purge_pitr_compacts_catalog_v3_and_reclaims_v9_objects() -> anyhow::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("db");
+        let repo_path = dir.path().join("repo");
+        let opts = crate::lsm_storage::LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo_path.clone()),
+            pitr_writer_format: crate::PitrWriterFormat::V9,
+            wal_v8_lane_count: 2,
+            ..crate::lsm_storage::LsmStorageOptions::default_for_test()
+        };
+        let engine = match crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+            crate::lsm_storage::KvEngine::open_with_wal_io_mode(
+                &db,
+                opts,
+                crate::wal::WalIoMode::Parallel,
+            )
+        }) {
+            Ok(e) => e,
+            Err(e) if crate::tests::harness::is_io_uring_unavailable_error(&e) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+            engine.enable_pitr(crate::pitr::api::PitrOptions {
+                repository: repo_path.clone(),
+                config: crate::pitr::api::PersistedPitrConfig {
+                    archive_interval: std::time::Duration::from_secs(3600),
+                    max_segment_bytes: 512 * 1024,
+                    max_unarchived_bytes: 16 * 1024 * 1024,
+                    max_source_spool_bytes: 16 * 1024 * 1024,
+                },
+                runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+            })
+        })?;
+        // Base 1 + G0.
+        engine.put(b"p0", b"v0")?;
+        assert!(matches!(
+            engine.create_recovery_point()?,
+            crate::pitr::api::RecoveryPointOutcome::Durable(_)
+        ));
+        let selector = {
+            let replay = crate::pitr::catalog::replay_catalog(&std::fs::read(
+                repo_path.join("PITR_CATALOG_LOG"),
+            )?)?;
+            replay
+                .records
+                .iter()
+                .find_map(|r| match r {
+                    crate::pitr::catalog::PitrCatalogRecord::CommitSegmentV9 { metadata } => {
+                        Some(crate::pitr::api::RecoverySelector {
+                            timeline_id: metadata.key.timeline_id.0,
+                            archive_epoch_id: Some(metadata.key.archive_epoch_id.0),
+                            base_backup_id: None,
+                        })
+                    }
+                    _ => None,
+                })
+                .expect("expected CommitSegmentV9 record")
+        };
+        engine.put(b"p1", b"v1")?;
+        assert!(matches!(
+            engine.create_recovery_point()?,
+            crate::pitr::api::RecoveryPointOutcome::Durable(_)
+        ));
+        // Base 2 after G1 (so purging to keep 1 base drops Base 1 + G0/G1 segments).
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let base2 = engine.create_backup(BackupOptions {
+            repository: repo_path.clone(),
+            use_hard_links: false,
+        })?;
+        assert!(
+            matches!(base2, crate::backup::CreateBackupOutcome::Committed(_)),
+            "expected Base 2 committed, got {base2:?}"
+        );
+        let pre_purge_replay = crate::pitr::catalog::replay_catalog(&std::fs::read(
+            repo_path.join("PITR_CATALOG_LOG"),
+        )?)?;
+        let g0_g1_objects: Vec<std::path::PathBuf> = pre_purge_replay
+            .records
+            .iter()
+            .filter_map(|r| match r {
+                crate::pitr::catalog::PitrCatalogRecord::CommitSegmentV9 { metadata } => {
+                    let wal_path =
+                        repo_path
+                            .join("wal")
+                            .join(crate::pitr::archive::archive_object_name(
+                                metadata.key.timeline_id,
+                                metadata.key.archive_epoch_id,
+                                metadata.key.segment_id,
+                                crate::pitr::archive::ArchiveObjectKind::Wal,
+                                metadata.wal_digest,
+                            ));
+                    let idx_path =
+                        repo_path
+                            .join("wal")
+                            .join(crate::pitr::archive::archive_object_name(
+                                metadata.key.timeline_id,
+                                metadata.key.archive_epoch_id,
+                                metadata.key.segment_id,
+                                crate::pitr::archive::ArchiveObjectKind::Index,
+                                metadata.index_digest,
+                            ));
+                    Some([wal_path, idx_path])
+                }
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert!(
+            g0_g1_objects.len() >= 8,
+            "expected at least 8 G0/G1 .wal/.v9idx objects before G2, got {}",
+            g0_g1_objects.len()
+        );
+        engine.put(b"p2", b"v2")?;
+        assert!(matches!(
+            engine.create_recovery_point()?,
+            crate::pitr::api::RecoveryPointOutcome::Durable(_)
+        ));
+        engine.close()?;
+        drop(engine);
+
+        let repo = BackupRepository::open(&repo_path)?;
+        let purge = repo.purge_pitr(crate::pitr::api::PitrRetentionPolicy {
+            minimum_window: std::time::Duration::from_secs(0),
+            retain_timelines: std::num::NonZeroUsize::new(1).unwrap(),
+            retain_base_backups: std::num::NonZeroUsize::new(1).unwrap(),
+        })?;
+        let crate::pitr::api::PitrPurgeOutcome::Purged(purge_info) = purge else {
+            anyhow::bail!("expected Purged, got {purge:?}");
+        };
+        assert!(
+            purge_info.deleted_segments.unwrap_or(0) >= 4,
+            "expected at least 4 purged V9 segments (G0+G1 across 2 lanes), got {purge_info:?}"
+        );
+        for path in &g0_g1_objects {
+            assert!(
+                !path.exists(),
+                "purged V9 object must be unlinked: {}",
+                path.display()
+            );
+        }
+        let replay = crate::pitr::catalog::replay_catalog(&std::fs::read(
+            repo_path.join("PITR_CATALOG_LOG"),
+        )?)?;
+        assert!(
+            replay.records.iter().any(|r| matches!(
+                r,
+                crate::pitr::catalog::PitrCatalogRecord::RetentionSnapshot(s)
+                    if !s.v9_chain_starts.is_empty() && !s.v9_segments.is_empty()
+            )),
+            "compacted catalog must retain both v9_chain_starts and v9_segments in RetentionSnapshot"
+        );
+        assert_eq!(repo.pitr_storage_accounting()?, (0, 0));
+        let verify = repo.verify_pitr(crate::pitr::api::VerifyPitrOptions {
+            depth: crate::pitr::api::VerifyPitrDepth::Deep {
+                sampled_targets: std::num::NonZeroUsize::new(1).unwrap(),
+            },
+            selector: Some(selector),
+            cursor: None,
+            page_size: std::num::NonZeroUsize::new(32).unwrap(),
+        })?;
+        assert!(
+            verify.first_failure.is_none(),
+            "deep verify after purge failed: {:?}",
+            verify.first_failure
+        );
+        let restored = dir.path().join("restored-after-purge");
+        let out = repo.restore_to(
+            crate::pitr::api::RecoveryTarget::Latest,
+            &restored,
+            crate::pitr::api::PitrRestoreOptions {
+                selector,
+                implementations: crate::pitr::api::ImplementationRegistry,
+                executor_threads: std::num::NonZeroUsize::new(1).unwrap(),
+                cache_capacity: 4096,
+                storage: crate::lsm_storage::LsmStorageOptions::default_for_test(),
+            },
+        )?;
+        assert!(matches!(
+            out,
+            crate::pitr::api::RestoreToOutcome::Restored(_)
+        ));
+        let rdb = crate::lsm_storage::KvEngine::open(
+            &restored,
+            crate::lsm_storage::LsmStorageOptions::default_for_test(),
+        )?;
+        assert_eq!(rdb.get(b"p0")?.as_deref(), Some(b"v0".as_slice()));
+        assert_eq!(rdb.get(b"p1")?.as_deref(), Some(b"v1".as_slice()));
+        assert_eq!(rdb.get(b"p2")?.as_deref(), Some(b"v2".as_slice()));
+        rdb.close()?;
+
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v8_to_v9_mixed_chain_verify_restore_and_purge_end_to_end() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("db");
+        let repo_path = dir.path().join("repo");
+        let opts = crate::lsm_storage::LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo_path.clone()),
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            wal_v8_lane_count: 2,
+            ..crate::lsm_storage::LsmStorageOptions::default_for_test()
+        };
+        let engine = match crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+            crate::lsm_storage::KvEngine::open_with_wal_io_mode(
+                &db,
+                opts,
+                crate::wal::WalIoMode::Parallel,
+            )
+        }) {
+            Ok(e) => e,
+            Err(e) if crate::tests::harness::is_io_uring_unavailable_error(&e) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        crate::wal::v8::multi_lane::with_test_wal_v8_worker_count(2, || {
+            engine.enable_pitr(crate::pitr::api::PitrOptions {
+                repository: repo_path.clone(),
+                config: crate::pitr::api::PersistedPitrConfig {
+                    archive_interval: std::time::Duration::from_secs(3600),
+                    max_segment_bytes: 512 * 1024,
+                    max_unarchived_bytes: 16 * 1024 * 1024,
+                    max_source_spool_bytes: 16 * 1024 * 1024,
+                },
+                runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+            })
+        })?;
+        engine.put(b"v8-k0", b"v8-orig")?;
+        engine.put(b"v8-k1", b"v8-keep")?;
+        let v8_rp = match engine.create_recovery_point()? {
+            crate::pitr::api::RecoveryPointOutcome::Durable(p) => p,
+            other => anyhow::bail!("expected durable V8 recovery point, got {other:?}"),
+        };
+        let v8_rp_ts = v8_rp.commit_ts.expect("v8 recovery point commit_ts");
+        engine.close()?;
+        drop(engine);
+
+        // Read committed V8 G0 records so we can chain real V9 G1 segments onto them.
+        let catalog_path = repo_path.join("PITR_CATALOG_LOG");
+        let existing_replay = crate::pitr::catalog::replay_catalog(&std::fs::read(&catalog_path)?)?;
+        let mut v8_by_lane: std::collections::BTreeMap<u8, crate::pitr::catalog::SegmentMetadata> =
+            std::collections::BTreeMap::new();
+        for rec in &existing_replay.records {
+            if let crate::pitr::catalog::PitrCatalogRecord::CommitSegment { metadata } = rec {
+                let lane_id = metadata.lane_id();
+                v8_by_lane.insert(lane_id, metadata.clone());
+            }
+        }
+        assert_eq!(v8_by_lane.len(), 2, "expected 2 committed V8 G0 lanes");
+        let v8_l0 = &v8_by_lane[&0];
+        let v8_l1 = &v8_by_lane[&1];
+        let repo_id = v8_l0.key.repository_id;
+        let timeline_id = v8_l0.key.timeline_id;
+        let epoch_id = v8_l0.key.archive_epoch_id;
+        let selector = crate::pitr::api::RecoverySelector {
+            timeline_id: timeline_id.0,
+            archive_epoch_id: Some(epoch_id.0),
+            base_backup_id: None,
+        };
+        let max_v8_seg = v8_l0.key.segment_id.0.max(v8_l1.key.segment_id.0);
+        let max_v8_ts = v8_l0
+            .last_commit_ts
+            .unwrap_or(0)
+            .max(v8_l1.last_commit_ts.unwrap_or(0))
+            .max(v8_rp_ts);
+        let max_v8_secs = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs(),
+        )?;
+
+        // Helper to build a chained V9 segment carrying the given logical entries.
+        let build_chained_v9 = |v8_pred: &crate::pitr::catalog::SegmentMetadata,
+                                lane_id: u8,
+                                seg_id: u64,
+                                entries: Vec<(u64, i64, Vec<crate::pitr::WalEntry>)>|
+         -> anyhow::Result<(
+            crate::pitr::catalog::ArchiveSegmentMetadata,
+            Vec<u8>,
+            Vec<u8>,
+        )> {
+            let header = crate::wal::v9::WalV9Header {
+                timeline_id,
+                archive_epoch_id: epoch_id,
+                segment_id: crate::pitr::SegmentId(seg_id),
+                predecessor: crate::pitr::ArchiveChainAnchor::LegacySegment(v8_pred.anchor),
+                incarnation: [0x90 + lane_id; 16],
+                flags: crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE,
+                lane_id,
+                lane_count: 2,
+            };
+            let header_bytes = header.encode()?;
+            let phys_digest = header.physical_digest()?;
+            let init_prefix = header.initial_prefix_digest()?;
+            let gen0 =
+                crate::wal::v8::codec::encode_generation_zero_frontier(phys_digest, init_prefix)?;
+            let mut last_frontier = crate::wal::v8::codec::WalV8Frontier::decode_body(
+                crate::wal::v8::codec::decode_frame_structural_ref(
+                    &gen0,
+                    crate::wal::v9::WAL_V9_HEADER_LEN as u64,
+                    &phys_digest,
+                    &init_prefix,
+                )?
+                .body,
+            )?;
+            let last_frontier_offset = crate::wal::v9::WAL_V9_HEADER_LEN as u64;
+            let last_frontier_digest = crate::wal::v8::codec::frame_record_digest(&gen0)?;
+            let mut prefix_digest = init_prefix;
+            let mut last_commit_ts = 0_u64;
+            let mut ticket = 0_u64;
+            let mut wal = Vec::new();
+            wal.extend_from_slice(&header_bytes);
+            wal.extend_from_slice(&gen0);
+
+            for (commit_ts, secs, batch_entries) in entries {
+                let batch = crate::pitr::WalBatch {
+                    commit_ts,
+                    recorded_at: crate::pitr::RecordedAt { secs, nanos: 0 },
+                    entries: batch_entries,
+                };
+                let v5_enc = crate::pitr::encode_v5_batch(&batch, crate::pitr::LIVE_WAL_V5_LIMITS)?;
+                let data_len = usize::try_from(u32::from_be_bytes(v5_enc[24..28].try_into()?))?;
+                let entry_bytes = &v5_enc[crate::pitr::WAL_V5_BATCH_HEADER_LEN
+                    ..crate::pitr::WAL_V5_BATCH_HEADER_LEN + data_len];
+                let lh = crate::wal::v8::codec::WalV8LogicalBatchHeader {
+                    segment_ticket: ticket,
+                    commit_ts,
+                    recorded_at_secs: secs,
+                    recorded_at_nanos: 0,
+                    entry_count: u32::try_from(batch.entries.len())?,
+                };
+                let mut raw = Vec::with_capacity(
+                    crate::wal::v8::codec::WAL_V8_LOGICAL_BATCH_HEADER_LEN + entry_bytes.len(),
+                );
+                raw.extend_from_slice(&lh.encode(entry_bytes, crate::pitr::LIVE_WAL_V5_LIMITS)?);
+                raw.extend_from_slice(entry_bytes);
+                let entry_digest = crate::wal::v8::digest::entry_digest_one_shot(entry_bytes)?;
+                let hdr_arr: &[u8; crate::wal::v8::codec::WAL_V8_LOGICAL_BATCH_HEADER_LEN] =
+                    raw[..crate::wal::v8::codec::WAL_V8_LOGICAL_BATCH_HEADER_LEN].try_into()?;
+                let bd = crate::wal::v8::digest::batch_digest(hdr_arr, &entry_digest);
+                prefix_digest = crate::wal::v8::digest::advance_prefix(
+                    &prefix_digest,
+                    ticket,
+                    raw.len() as u64,
+                    &bd,
+                );
+                last_commit_ts = commit_ts;
+
+                let chunks: Vec<&[u8]> = raw
+                    .chunks(crate::wal::v8::codec::WAL_V8_DATA_FRAGMENT_PAYLOAD_CAPACITY)
+                    .collect();
+                let frag_count = u32::try_from(chunks.len())?;
+                let start_offset = wal.len() as u64;
+                for (idx, chunk) in chunks.into_iter().enumerate() {
+                    let mut frame = [0_u8; crate::wal::v8::codec::WAL_V8_FRAME_LEN];
+                    crate::wal::v8::codec::encode_data_fragment_frame_into::<true>(
+                        phys_digest,
+                        init_prefix,
+                        start_offset
+                            + (idx as u64) * crate::wal::v8::codec::WAL_V8_FRAME_LEN as u64,
+                        crate::wal::v8::codec::WalV8DataFragmentHeader {
+                            segment_ticket: ticket,
+                            fragment_index: u32::try_from(idx)?,
+                            fragment_count: frag_count,
+                            batch_bytes: u64::try_from(raw.len())?,
+                        },
+                        chunk,
+                        &mut frame,
+                    )?;
+                    wal.extend_from_slice(&frame);
+                }
+                ticket += 1;
+            }
+
+            let durable_end = wal.len() as u64;
+            let f_offset = wal.len() as u64;
+            let next_frontier = crate::wal::v8::codec::WalV8Frontier {
+                generation: last_frontier.generation + 1,
+                ticket_end: ticket,
+                durable_end,
+                last_commit_ts,
+                prefix_digest,
+                previous_frontier_offset: last_frontier_offset,
+                previous_frontier_digest: last_frontier_digest,
+            };
+            let f_bytes = crate::wal::v8::codec::encode_frontier_successor(
+                next_frontier,
+                last_frontier,
+                last_frontier_offset,
+                &last_frontier_digest,
+                f_offset,
+                phys_digest,
+                init_prefix,
+            )?;
+            let terminal_frontier_digest = crate::wal::v8::codec::frame_record_digest(&f_bytes)?;
+            last_frontier = next_frontier;
+            let _ = last_frontier;
+            wal.extend_from_slice(&f_bytes);
+            let sealed_end = wal.len() as u64;
+            let logical_anchor = crate::wal::v9::LogicalSegmentAnchor {
+                segment_id: seg_id,
+                incarnation: header.incarnation,
+                ticket_end: ticket,
+                durable_end,
+                last_commit_ts,
+                prefix_digest,
+                terminal_frontier_digest,
+            };
+            let boundary = crate::pitr::manifest::LogicalFrozenBoundary {
+                active: crate::pitr::manifest::ActiveBoundary {
+                    timeline_id: timeline_id.0,
+                    archive_epoch_id: epoch_id.0,
+                    segment_id: seg_id,
+                    incarnation: header.incarnation,
+                    ticket_end: ticket,
+                    durable_end,
+                    last_commit_ts,
+                    prefix_digest,
+                    wal_format: crate::pitr::manifest::PitrWalFormat::V9,
+                    wal_header_flags: header.flags,
+                    lane_id,
+                    lane_count: 2,
+                },
+                sealed_end,
+                terminal_frontier_digest,
+                logical_anchor_digest: header.logical_anchor_digest(&logical_anchor)?,
+            };
+            let mut verifier = crate::pitr::v9_archive::V9StreamingVerifier::new(
+                repo_id,
+                wal[..crate::wal::v9::WAL_V9_HEADER_LEN].try_into()?,
+                wal[crate::wal::v9::WAL_V9_HEADER_LEN..2 * crate::wal::v9::WAL_V9_FRAME_LEN]
+                    .try_into()?,
+                header,
+                boundary,
+                crate::pitr::LIVE_WAL_V5_LIMITS,
+                1,
+            )?;
+            if wal.len() > 2 * crate::wal::v9::WAL_V9_FRAME_LEN {
+                verifier.feed_chunk(&wal[2 * crate::wal::v9::WAL_V9_FRAME_LEN..])?;
+            }
+            let out = verifier.finish()?;
+            Ok((out.metadata, wal, out.index_bytes))
+        };
+
+        let (v9_l0_meta, v9_l0_wal, v9_l0_idx) = build_chained_v9(
+            v8_l0,
+            0,
+            max_v8_seg + 1,
+            vec![(
+                max_v8_ts + 1,
+                max_v8_secs + 10,
+                vec![crate::pitr::WalEntry::Put {
+                    key: b"v8-k0".to_vec(),
+                    value: b"v9-updated".to_vec(),
+                }],
+            )],
+        )?;
+        let (v9_l1_meta, v9_l1_wal, v9_l1_idx) = build_chained_v9(
+            v8_l1,
+            1,
+            max_v8_seg + 2,
+            vec![(
+                max_v8_ts + 2,
+                max_v8_secs + 20,
+                vec![crate::pitr::WalEntry::Put {
+                    key: b"v9-k0".to_vec(),
+                    value: b"v9-val".to_vec(),
+                }],
+            )],
+        )?;
+        for (meta, wal_bytes, idx_bytes) in [
+            (&v9_l0_meta, &v9_l0_wal, &v9_l0_idx),
+            (&v9_l1_meta, &v9_l1_wal, &v9_l1_idx),
+        ] {
+            let wal_dest = repo_path
+                .join("wal")
+                .join(crate::pitr::archive::archive_object_name(
+                    meta.key.timeline_id,
+                    meta.key.archive_epoch_id,
+                    meta.key.segment_id,
+                    crate::pitr::archive::ArchiveObjectKind::Wal,
+                    meta.wal_digest,
+                ));
+            let idx_dest = repo_path
+                .join("wal")
+                .join(crate::pitr::archive::archive_object_name(
+                    meta.key.timeline_id,
+                    meta.key.archive_epoch_id,
+                    meta.key.segment_id,
+                    crate::pitr::archive::ArchiveObjectKind::Index,
+                    meta.index_digest,
+                ));
+            std::fs::write(&wal_dest, wal_bytes)?;
+            std::fs::write(&idx_dest, idx_bytes)?;
+        }
+        let mut records = existing_replay.records;
+        records.push(crate::pitr::catalog::PitrCatalogRecord::CommitSegmentV9 {
+            metadata: Box::new(v9_l0_meta.clone()),
+        });
+        records.push(crate::pitr::catalog::PitrCatalogRecord::CommitSegmentV9 {
+            metadata: Box::new(v9_l1_meta.clone()),
+        });
+        std::fs::write(
+            &catalog_path,
+            crate::pitr::catalog::encode_catalog(&records)?,
+        )?;
+
+        let repo = BackupRepository::open(&repo_path)?;
+        let shallow = repo.verify_pitr(crate::pitr::api::VerifyPitrOptions {
+            depth: crate::pitr::api::VerifyPitrDepth::Shallow,
+            selector: Some(selector),
+            cursor: None,
+            page_size: std::num::NonZeroUsize::new(32).unwrap(),
+        })?;
+        assert!(
+            shallow.first_failure.is_none(),
+            "shallow verify failed: {:?}",
+            shallow.first_failure
+        );
+        let deep = repo.verify_pitr(crate::pitr::api::VerifyPitrOptions {
+            depth: crate::pitr::api::VerifyPitrDepth::Deep {
+                sampled_targets: std::num::NonZeroUsize::new(1).unwrap(),
+            },
+            selector: Some(selector),
+            cursor: None,
+            page_size: std::num::NonZeroUsize::new(32).unwrap(),
+        })?;
+        assert!(
+            deep.first_failure.is_none(),
+            "deep verify failed: {:?}",
+            deep.first_failure
+        );
+        assert_eq!(repo.pitr_storage_accounting()?, (0, 0));
+
+        // Restore at V8 recovery point commit_ts: sees only V8 state.
+        let v8_dir = dir.path().join("restored-v8-ts");
+        let v8_out = repo.restore_to(
+            crate::pitr::api::RecoveryTarget::CommitTs(v8_rp_ts),
+            &v8_dir,
+            crate::pitr::api::PitrRestoreOptions {
+                selector,
+                implementations: crate::pitr::api::ImplementationRegistry,
+                executor_threads: std::num::NonZeroUsize::new(1).unwrap(),
+                cache_capacity: 4096,
+                storage: crate::lsm_storage::LsmStorageOptions::default_for_test(),
+            },
+        )?;
+        assert!(matches!(
+            v8_out,
+            crate::pitr::api::RestoreToOutcome::Restored(_)
+        ));
+        let v8_db = crate::lsm_storage::KvEngine::open(
+            &v8_dir,
+            crate::lsm_storage::LsmStorageOptions::default_for_test(),
+        )?;
+        assert_eq!(v8_db.get(b"v8-k0")?.as_deref(), Some(b"v8-orig".as_slice()));
+        assert_eq!(v8_db.get(b"v8-k1")?.as_deref(), Some(b"v8-keep".as_slice()));
+        assert_eq!(v8_db.get(b"v9-k0")?, None);
+        v8_db.close()?;
+
+        // Restore Latest across mixed V8 G0 + V9 G1: sees V9 overwrite & new key.
+        drop(repo);
+        let repo = BackupRepository::open(&repo_path)?;
+        let latest_dir = dir.path().join("restored-mixed-latest");
+        let latest_out = repo.restore_to(
+            crate::pitr::api::RecoveryTarget::Latest,
+            &latest_dir,
+            crate::pitr::api::PitrRestoreOptions {
+                selector,
+                implementations: crate::pitr::api::ImplementationRegistry,
+                executor_threads: std::num::NonZeroUsize::new(1).unwrap(),
+                cache_capacity: 4096,
+                storage: crate::lsm_storage::LsmStorageOptions::default_for_test(),
+            },
+        )?;
+        assert!(matches!(
+            latest_out,
+            crate::pitr::api::RestoreToOutcome::Restored(_)
+        ));
+        let latest_db = crate::lsm_storage::KvEngine::open(
+            &latest_dir,
+            crate::lsm_storage::LsmStorageOptions::default_for_test(),
+        )?;
+        assert_eq!(
+            latest_db.get(b"v8-k0")?.as_deref(),
+            Some(b"v9-updated".as_slice())
+        );
+        assert_eq!(
+            latest_db.get(b"v8-k1")?.as_deref(),
+            Some(b"v8-keep".as_slice())
+        );
+        assert_eq!(
+            latest_db.get(b"v9-k0")?.as_deref(),
+            Some(b"v9-val".as_slice())
+        );
+        latest_db.close()?;
+
+        // Corrupt V9 G1 WAL: deep verify flags Corrupt, while V8 CommitTs restore still succeeds.
+        let v9_l0_wal_path = repo_path
+            .join("wal")
+            .join(crate::pitr::archive::archive_object_name(
+                v9_l0_meta.key.timeline_id,
+                v9_l0_meta.key.archive_epoch_id,
+                v9_l0_meta.key.segment_id,
+                crate::pitr::archive::ArchiveObjectKind::Wal,
+                v9_l0_meta.wal_digest,
+            ));
+        std::fs::write(&v9_l0_wal_path, b"corrupt-v9-g1-wal")?;
+        drop(repo);
+        let repo = BackupRepository::open(&repo_path)?;
+        let corrupt_verify = repo.verify_pitr(crate::pitr::api::VerifyPitrOptions {
+            depth: crate::pitr::api::VerifyPitrDepth::Deep {
+                sampled_targets: std::num::NonZeroUsize::new(1).unwrap(),
+            },
+            selector: Some(selector),
+            cursor: None,
+            page_size: std::num::NonZeroUsize::new(32).unwrap(),
+        })?;
+        assert_eq!(
+            corrupt_verify
+                .first_failure
+                .map(|f| (f.expected_segment_id, f.kind)),
+            Some((
+                Some(v9_l0_meta.key.segment_id.0),
+                crate::pitr::api::SegmentFailureKind::Corrupt
+            ))
+        );
+        let iso_dir = dir.path().join("restored-v8-isolated");
+        let iso_out = repo.restore_to(
+            crate::pitr::api::RecoveryTarget::CommitTs(v8_rp_ts),
+            &iso_dir,
+            crate::pitr::api::PitrRestoreOptions {
+                selector,
+                implementations: crate::pitr::api::ImplementationRegistry,
+                executor_threads: std::num::NonZeroUsize::new(1).unwrap(),
+                cache_capacity: 4096,
+                storage: crate::lsm_storage::LsmStorageOptions::default_for_test(),
+            },
+        )?;
+        assert!(matches!(
+            iso_out,
+            crate::pitr::api::RestoreToOutcome::Restored(_)
+        ));
+        let iso_db = crate::lsm_storage::KvEngine::open(
+            &iso_dir,
+            crate::lsm_storage::LsmStorageOptions::default_for_test(),
+        )?;
+        assert_eq!(
+            iso_db.get(b"v8-k0")?.as_deref(),
+            Some(b"v8-orig".as_slice())
+        );
+        assert_eq!(iso_db.get(b"v9-k0")?, None);
+        iso_db.close()?;
+
+        Ok(())
     }
 }

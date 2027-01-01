@@ -6384,6 +6384,58 @@ impl MemTable {
         Ok((ret, max_commit_ts))
     }
 
+    /// Replay a multi-lane V9 generation left in `Freezing` across restart
+    /// (before truncation and successor installation completed). Returns the
+    /// read-only memtable plus each lane's pinned read-only WAL handle and
+    /// observed identity/length so `resume_pitr` can truncate and install the
+    /// successor safely without `(dev, ino)` reuse.
+    #[cfg(unix)]
+    pub(crate) fn recover_from_v9_multi_lane_freezing(
+        id: usize,
+        vlog_enabled: bool,
+        lanes: &[(
+            PathBuf,
+            crate::pitr::manifest::LogicalFrozenBoundary,
+            crate::wal::v9::WalV9Header,
+        )],
+        limits: crate::pitr::WalV5Limits,
+    ) -> Result<(Self, u64, Vec<crate::wal::v8::install::ReplayedFrozenV9>)> {
+        let mut ret = Self::create(id, vlog_enabled);
+        anyhow::ensure!(
+            !lanes.is_empty(),
+            "multi-lane V9 freezing recovery requires at least one lane"
+        );
+        let mut max_commit_ts = 0_u64;
+        let mut recovered_recorded_at: Option<crate::pitr::RecordedAt> = None;
+        let mut replayed = Vec::with_capacity(lanes.len());
+        for (wal_path, frozen_boundary, expected_header) in lanes {
+            max_commit_ts = max_commit_ts.max(frozen_boundary.active.last_commit_ts);
+            let lane_replay = crate::wal::v8::install::replay_frozen_v9_batches_with_mode(
+                wal_path,
+                *frozen_boundary,
+                *expected_header,
+                limits,
+                true,
+                |batch| {
+                    max_commit_ts = max_commit_ts.max(batch.commit_ts);
+                    ret.apply_recovered_batch(batch)
+                },
+            )?;
+            if let Some(current) = lane_replay.last_recorded_at {
+                recovered_recorded_at =
+                    Some(recovered_recorded_at.map_or(current, |prev| prev.max(current)));
+            }
+            replayed.push(lane_replay);
+        }
+        ret.wal_path = Some(lanes[0].0.clone());
+        ret.wal_v8_source = true;
+        ret.recovered_recorded_at = recovered_recorded_at;
+        ret.freeze_range_tombstones();
+        ret.rebuild_bloom();
+
+        Ok((ret, max_commit_ts, replayed))
+    }
+
     /// Recover an Active v7 image covered by a durable Sealing obligation as a
     /// read-only source. The recovered cursor and resource owner are retained
     /// so explicit PITR resume can build and install the seal without starting
@@ -6577,6 +6629,46 @@ impl MemTable {
             "multi-lane v8 sealing recovery requires at least one lane owner"
         );
         self.attach_v8_reservation_owner(Arc::clone(&owners[0]))?;
+        self.wal_v8_sealing_lane_owners = owners;
+
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn attach_v9_multi_lane_freezing_owners(
+        &mut self,
+        owners: Vec<Arc<crate::wal::v8::resource::WalV8ReservationOwner>>,
+        lane0_sealed_end: u64,
+    ) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+
+        anyhow::ensure!(
+            !owners.is_empty(),
+            "multi-lane v9 freezing recovery requires at least one lane owner"
+        );
+        anyhow::ensure!(
+            self.wal_v8_source && self.wal.is_none() && self.wal_v8_reservation_owner.is_none(),
+            "v9 freezing reservation owners can only attach to an unowned freezing source"
+        );
+        let path = self
+            .wal_path
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("freezing v9 source has no WAL path"))?;
+        let metadata = std::fs::symlink_metadata(path)
+            .with_context(|| format!("inspect freezing v9 source {}", path.display()))?;
+        anyhow::ensure!(
+            metadata.is_file() && !metadata.file_type().is_symlink(),
+            "freezing v9 source path is not a regular file"
+        );
+        owners[0]
+            .image_owner()
+            .validate_image(metadata.dev(), metadata.ino())?;
+        anyhow::ensure!(
+            metadata.len() >= lane0_sealed_end,
+            "freezing v9 source is shorter than its durable sealed_end ({} < {lane0_sealed_end})",
+            metadata.len()
+        );
+        self.wal_v8_reservation_owner = Some(Arc::clone(&owners[0]));
         self.wal_v8_sealing_lane_owners = owners;
 
         Ok(())

@@ -437,6 +437,10 @@ impl PinnedV9WalFile {
         (self.dev, self.ino)
     }
 
+    pub(crate) fn into_file(self) -> std::fs::File {
+        self.file
+    }
+
     pub(crate) fn header(&self) -> WalV9Header {
         self.header
     }

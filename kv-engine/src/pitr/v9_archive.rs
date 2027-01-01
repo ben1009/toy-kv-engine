@@ -487,6 +487,259 @@ pub(crate) fn decode_v9_archive_index(
     Ok(index)
 }
 
+/// Strictly verify a V9 archived `(wal, .v9idx)` object pair against its
+/// catalog metadata in a single pass (physical SHA-256, frame CRCs, BLAKE3
+/// prefix chain, terminal `FRONTIER`, logical anchor, and exact `.v9idx` bytes).
+pub(crate) fn verify_v9_archive_objects(
+    metadata: &ArchiveSegmentMetadata,
+    wal: &[u8],
+    index_bytes: &[u8],
+) -> Result<V9ArchiveIndex> {
+    verify_v9_archive_objects_with_limits(
+        metadata,
+        wal,
+        index_bytes,
+        crate::pitr::LIVE_WAL_V5_LIMITS,
+    )
+}
+
+fn verify_v9_archive_objects_with_limits(
+    metadata: &ArchiveSegmentMetadata,
+    wal: &[u8],
+    index_bytes: &[u8],
+    limits: WalV5Limits,
+) -> Result<V9ArchiveIndex> {
+    let index = decode_v9_archive_index(metadata, index_bytes)?;
+    let sealed_end = metadata.logical_anchor.sealed_end()?;
+    let wal_len = u64::try_from(wal.len())?;
+    ensure!(
+        wal_len == metadata.wal_bytes && wal_len == sealed_end,
+        "v9 archive WAL length differs from catalog metadata"
+    );
+    let min_len = WAL_V9_HEADER_LEN + WAL_V9_FRAME_LEN;
+    ensure!(
+        wal.len() >= min_len && (wal.len() - WAL_V9_HEADER_LEN).is_multiple_of(WAL_V9_FRAME_LEN),
+        "v9 archive WAL length is not frame-aligned"
+    );
+    let header_bytes: &[u8; WAL_V9_HEADER_LEN] = wal[..WAL_V9_HEADER_LEN].try_into()?;
+    let gen_zero_bytes: &[u8; WAL_V9_FRAME_LEN] = wal[WAL_V9_HEADER_LEN..min_len].try_into()?;
+    let expected_header = WalV9Header {
+        timeline_id: metadata.key.timeline_id,
+        archive_epoch_id: metadata.key.archive_epoch_id,
+        segment_id: metadata.key.segment_id,
+        predecessor: metadata.predecessor,
+        incarnation: metadata.logical_anchor.incarnation,
+        flags: metadata.wal_header_flags,
+        lane_id: metadata.lane_id,
+        lane_count: metadata.lane_count,
+    };
+    let frozen_boundary = LogicalFrozenBoundary {
+        active: crate::pitr::manifest::ActiveBoundary {
+            timeline_id: metadata.key.timeline_id.0,
+            archive_epoch_id: metadata.key.archive_epoch_id.0,
+            segment_id: metadata.key.segment_id.0,
+            incarnation: metadata.logical_anchor.incarnation,
+            wal_format: crate::pitr::manifest::PitrWalFormat::V9,
+            wal_header_flags: metadata.wal_header_flags,
+            lane_id: metadata.lane_id,
+            lane_count: metadata.lane_count,
+            ticket_end: metadata.logical_anchor.ticket_end,
+            durable_end: metadata.logical_anchor.durable_end,
+            last_commit_ts: metadata.logical_anchor.last_commit_ts,
+            prefix_digest: metadata.logical_anchor.prefix_digest,
+        },
+        sealed_end,
+        terminal_frontier_digest: metadata.logical_anchor.terminal_frontier_digest,
+        logical_anchor_digest: metadata.anchor.logical_anchor_digest,
+    };
+    let mut verifier = V9StreamingVerifier::new(
+        metadata.key.repository_id,
+        header_bytes,
+        gen_zero_bytes,
+        expected_header,
+        frozen_boundary,
+        limits,
+        1,
+    )?;
+    const CHUNK_BYTES: usize = 64 * 1024;
+    let mut offset = min_len;
+    while offset < wal.len() {
+        let end = offset.saturating_add(CHUNK_BYTES).min(wal.len());
+        verifier.feed_chunk(&wal[offset..end])?;
+        offset = end;
+    }
+    let verified = verifier.finish()?;
+    ensure!(
+        verified.metadata == *metadata,
+        "v9 archive verified metadata disagrees with catalog metadata"
+    );
+    ensure!(
+        verified.index_bytes == index_bytes,
+        "v9 archive verified index bytes disagree with stored .v9idx object"
+    );
+
+    Ok(index)
+}
+
+/// Strictly verify a V9 archived `(wal, .v9idx)` pair and decode every
+/// committed [`crate::pitr::WalBatch`] in ticket order.
+pub(crate) fn decode_v9_archive_batches(
+    metadata: &ArchiveSegmentMetadata,
+    wal: &[u8],
+    index_bytes: &[u8],
+    limits: WalV5Limits,
+) -> Result<Vec<crate::pitr::WalBatch>> {
+    let index = verify_v9_archive_objects_with_limits(metadata, wal, index_bytes, limits)?;
+    if index.entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let expected_header = &index.header;
+    let physical_header_digest = expected_header.physical_digest()?;
+    let initial_prefix_digest = expected_header.initial_prefix_digest()?;
+    let supports_packed = expected_header.supports_packed_data();
+    let max_batch_len = WAL_V8_LOGICAL_BATCH_HEADER_LEN
+        .checked_add(limits.max_batch_data_bytes)
+        .context("v9 maximum logical batch length overflows")?;
+
+    let mut batches = Vec::with_capacity(index.entries.len());
+    let mut in_progress: Option<InProgressDataBatch> = None;
+    let mut offset = WAL_V9_HEADER_LEN + WAL_V9_FRAME_LEN;
+    let mut decode_logical = |ticket: u64,
+                              first_offset: u64,
+                              packed_record_index: Option<u16>,
+                              payload: &[u8]|
+     -> Result<()> {
+        let entry = index.entries.get(usize::try_from(ticket)?).ok_or_else(|| {
+            anyhow::anyhow!("v9 restore batch ticket {ticket} out of index range")
+        })?;
+        ensure!(
+            entry.ticket == ticket
+                && entry.first_data_offset == first_offset
+                && entry.packed_record_index == packed_record_index,
+            "v9 restore batch location disagrees with .v9idx entry for ticket {ticket}"
+        );
+        ensure!(
+            payload.len() >= WAL_V8_LOGICAL_BATCH_HEADER_LEN && payload.len() <= max_batch_len,
+            "v9 restore logical batch length out of bounds"
+        );
+        let entry_bytes = &payload[WAL_V8_LOGICAL_BATCH_HEADER_LEN..];
+        let logical_header = WalV8LogicalBatchHeader::decode(
+            &payload[..WAL_V8_LOGICAL_BATCH_HEADER_LEN],
+            entry_bytes,
+            ticket,
+            u64::try_from(payload.len())?,
+            limits,
+        )?;
+        let recorded_at = RecordedAt {
+            secs: logical_header.recorded_at_secs,
+            nanos: logical_header.recorded_at_nanos,
+        };
+        ensure!(
+            logical_header.commit_ts == entry.commit_ts && recorded_at == entry.recorded_at,
+            "v9 restore batch timestamp disagrees with .v9idx entry for ticket {ticket}"
+        );
+        let batch = crate::pitr::decode_wal_entry_stream(
+            logical_header.commit_ts,
+            recorded_at,
+            logical_header.entry_count,
+            entry_bytes,
+            limits,
+        )?;
+        if let Some(prev) = batches.last() {
+            let prev: &crate::pitr::WalBatch = prev;
+            ensure!(
+                batch.commit_ts > prev.commit_ts,
+                "v9 restore batch commit timestamps are not strictly increasing"
+            );
+        }
+        batches.push(batch);
+        Ok(())
+    };
+
+    while offset < wal.len() {
+        let frame_slice = &wal[offset..offset + WAL_V9_FRAME_LEN];
+        let frame_offset = u64::try_from(offset)?;
+        let frame = decode_frame_structural_ref(
+            frame_slice,
+            frame_offset,
+            &physical_header_digest,
+            &initial_prefix_digest,
+        )?;
+        match frame.kind {
+            WalV8FrameKind::Data => {
+                let (frag, payload) = WalV8DataFragmentHeader::decode_body(frame.body)?;
+                if frag.fragment_index == 0 {
+                    ensure!(in_progress.is_none(), "v9 restore overlapping DATA batch");
+                    if frag.fragment_count == 1 {
+                        decode_logical(frag.segment_ticket, frame_offset, None, payload)?;
+                    } else {
+                        let batch_len = usize::try_from(frag.batch_bytes)?;
+                        let mut logical_bytes = Vec::new();
+                        logical_bytes.try_reserve_exact(batch_len)?;
+                        logical_bytes.extend_from_slice(payload);
+                        in_progress = Some(InProgressDataBatch {
+                            first_offset: frame_offset,
+                            ticket: frag.segment_ticket,
+                            next_fragment_index: 1,
+                            fragment_count: frag.fragment_count,
+                            batch_bytes: frag.batch_bytes,
+                            logical_bytes,
+                        });
+                    }
+                } else {
+                    let prog = in_progress
+                        .as_mut()
+                        .ok_or_else(|| anyhow::anyhow!("v9 restore orphan DATA fragment"))?;
+                    prog.logical_bytes.extend_from_slice(payload);
+                    prog.next_fragment_index += 1;
+                    if prog.next_fragment_index == prog.fragment_count {
+                        let completed = in_progress.take().expect("in_progress checked Some");
+                        ensure!(
+                            completed.logical_bytes.len()
+                                == usize::try_from(completed.batch_bytes)?,
+                            "v9 restore DATA batch length mismatch"
+                        );
+                        decode_logical(
+                            completed.ticket,
+                            completed.first_offset,
+                            None,
+                            &completed.logical_bytes,
+                        )?;
+                    }
+                }
+            }
+            WalV8FrameKind::PackedData => {
+                ensure!(in_progress.is_none(), "v9 restore interleaved PACKED_DATA");
+                ensure!(supports_packed, "v9 restore unexpected PACKED_DATA frame");
+                let view = WalV8PackedDataHeader::decode_body(frame.body)?;
+                for idx in 0..view.record_count() {
+                    let record = view.record(idx)?;
+                    let ticket = view
+                        .header()
+                        .first_segment_ticket
+                        .checked_add(u64::try_from(idx)?)
+                        .ok_or_else(|| anyhow::anyhow!("v9 restore ticket overflow"))?;
+                    decode_logical(ticket, frame_offset, Some(u16::try_from(idx)?), record)?;
+                }
+            }
+            WalV8FrameKind::Frontier => {
+                ensure!(in_progress.is_none(), "v9 restore interleaved FRONTIER");
+            }
+        }
+        offset += WAL_V9_FRAME_LEN;
+    }
+    ensure!(
+        in_progress.is_none(),
+        "v9 restore ended inside incomplete DATA batch"
+    );
+    ensure!(
+        u64::try_from(batches.len())? == metadata.batch_count,
+        "v9 restore decoded batch count disagrees with catalog metadata"
+    );
+
+    Ok(batches)
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Checkpoint {
     data_start: u64,
@@ -2717,6 +2970,118 @@ mod tests {
         let output = retry_v.finish()?;
         assert_eq!(output.metadata.batch_count, boundary.active.ticket_end);
         drop(pool);
+
+        Ok(())
+    }
+
+    #[test]
+    fn verify_v9_archive_objects_and_decode_batches_round_trip_and_reject_corruption() -> Result<()>
+    {
+        for include_multifrag in [false, true] {
+            let header = make_v9_header(
+                WAL_V8_HEADER_FLAG_MULTI_LANE | WAL_V8_HEADER_FLAG_PACKED_DATA,
+                0,
+                2,
+            );
+            let (wal, boundary) = build_synthetic_v9_wal(header, include_multifrag)?;
+            let mut verifier = V9StreamingVerifier::new(
+                [0x77; 16],
+                wal[..WAL_V9_HEADER_LEN].try_into()?,
+                wal[WAL_V9_HEADER_LEN..2 * WAL_V9_FRAME_LEN].try_into()?,
+                header,
+                boundary,
+                LIVE_WAL_V5_LIMITS,
+                1,
+            )?;
+            verifier.feed_chunk(&wal[2 * WAL_V9_FRAME_LEN..])?;
+            let output = verifier.finish()?;
+
+            let verified = verify_v9_archive_objects(&output.metadata, &wal, &output.index_bytes)?;
+            assert_eq!(verified, output.index);
+
+            let batches = decode_v9_archive_batches(
+                &output.metadata,
+                &wal,
+                &output.index_bytes,
+                LIVE_WAL_V5_LIMITS,
+            )?;
+            assert_eq!(batches.len() as u64, output.metadata.batch_count);
+            for window in batches.windows(2) {
+                assert!(window[1].commit_ts > window[0].commit_ts);
+            }
+
+            // Corrupt WAL byte must fail verification & decode.
+            let mut bad_wal = wal.clone();
+            let last_idx = bad_wal.len() - 1;
+            bad_wal[last_idx] ^= 0xff;
+            assert!(
+                verify_v9_archive_objects(&output.metadata, &bad_wal, &output.index_bytes).is_err()
+            );
+            assert!(
+                decode_v9_archive_batches(
+                    &output.metadata,
+                    &bad_wal,
+                    &output.index_bytes,
+                    LIVE_WAL_V5_LIMITS,
+                )
+                .is_err()
+            );
+
+            // Corrupt index byte must fail verification.
+            let mut bad_idx = output.index_bytes.clone();
+            let last_idx = bad_idx.len() - 1;
+            bad_idx[last_idx] ^= 0x01;
+            assert!(verify_v9_archive_objects(&output.metadata, &wal, &bad_idx).is_err());
+        }
+
+        // Empty V9 segment verifies and decodes zero batches.
+        let empty_header = make_v9_header(WAL_V8_HEADER_FLAG_MULTI_LANE, 1, 2);
+        let empty_dir = tempfile::tempdir()?;
+        let empty_wal_path = empty_dir.path().join("empty.wal");
+        let empty_active =
+            crate::wal::v8::install::create_empty_active_v9_image(&empty_wal_path, empty_header)?;
+        let empty_wal = std::fs::read(&empty_wal_path)?;
+        let gen_zero_digest = crate::wal::v8::codec::frame_record_digest(
+            &empty_wal[WAL_V9_HEADER_LEN..2 * WAL_V9_FRAME_LEN],
+        )?;
+        let empty_logical_anchor = empty_header.logical_anchor_digest(&LogicalSegmentAnchor {
+            segment_id: empty_active.segment_id,
+            incarnation: empty_active.incarnation,
+            ticket_end: 0,
+            durable_end: WAL_V9_HEADER_LEN as u64,
+            last_commit_ts: 0,
+            prefix_digest: empty_active.prefix_digest,
+            terminal_frontier_digest: gen_zero_digest,
+        })?;
+        let empty_boundary = LogicalFrozenBoundary {
+            active: empty_active,
+            sealed_end: (WAL_V9_HEADER_LEN + WAL_V9_FRAME_LEN) as u64,
+            terminal_frontier_digest: gen_zero_digest,
+            logical_anchor_digest: empty_logical_anchor,
+        };
+        let verifier = V9StreamingVerifier::new(
+            [0x77; 16],
+            empty_wal[..WAL_V9_HEADER_LEN].try_into()?,
+            empty_wal[WAL_V9_HEADER_LEN..2 * WAL_V9_FRAME_LEN].try_into()?,
+            empty_header,
+            empty_boundary,
+            LIVE_WAL_V5_LIMITS,
+            1,
+        )?;
+        let empty_output = verifier.finish()?;
+        let verified_empty = verify_v9_archive_objects(
+            &empty_output.metadata,
+            &empty_wal,
+            &empty_output.index_bytes,
+        )?;
+        assert!(verified_empty.entries.is_empty());
+        let empty_batches = decode_v9_archive_batches(
+            &empty_output.metadata,
+            &empty_wal,
+            &empty_output.index_bytes,
+            LIVE_WAL_V5_LIMITS,
+        )?;
+        assert!(empty_batches.is_empty());
 
         Ok(())
     }
