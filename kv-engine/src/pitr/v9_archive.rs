@@ -695,6 +695,8 @@ pub(crate) struct V9FrameVerifyPool {
     workers: Vec<JoinHandle<()>>,
     #[cfg(test)]
     thread_ids: Vec<std::thread::ThreadId>,
+    #[cfg(test)]
+    panic_next_task: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl V9FrameVerifyPool {
@@ -710,11 +712,34 @@ impl V9FrameVerifyPool {
         let mut workers = Vec::with_capacity(count);
         #[cfg(test)]
         let mut thread_ids = Vec::with_capacity(count);
+        #[cfg(test)]
+        let panic_next_task = Arc::new(std::sync::atomic::AtomicBool::new(false));
         for _ in 0..count {
             let shared = Arc::clone(&inner);
+            #[cfg(test)]
+            let panic_flag = Arc::clone(&panic_next_task);
             let handle = std::thread::Builder::new()
                 .name("v9-verify".into())
                 .spawn(move || {
+                    struct TaskCompletionGuard {
+                        batch: Arc<V9VerifyBatchState>,
+                        slot: usize,
+                        result: Option<FramePreverifyResult>,
+                    }
+                    impl Drop for TaskCompletionGuard {
+                        fn drop(&mut self) {
+                            let result = self.result.take().unwrap_or_else(|| {
+                                Err(anyhow::anyhow!("v9 frame verifier worker panicked"))
+                            });
+                            let mut guard = self.batch.state.lock();
+                            guard.1[self.slot] = Some(result);
+                            guard.0 = guard.0.saturating_sub(1);
+                            if guard.0 == 0 {
+                                self.batch.done.notify_one();
+                            }
+                        }
+                    }
+
                     loop {
                         let task = {
                             let mut queue = shared.queue.lock();
@@ -729,34 +754,66 @@ impl V9FrameVerifyPool {
                         let Some(task) = task else {
                             continue;
                         };
-                        let sub_slice = &task.chunk[task.byte_start..task.byte_end];
-                        let local_frames = sub_slice.len() / WAL_V9_FRAME_LEN;
-                        let result = (|| -> Result<Vec<FramePreverifyOutcome>> {
-                            let mut outcomes = Vec::with_capacity(local_frames);
-                            for i in 0..local_frames {
-                                let frame_slice =
-                                    &sub_slice[i * WAL_V9_FRAME_LEN..(i + 1) * WAL_V9_FRAME_LEN];
-                                let offset =
-                                    task.base_offset + (i as u64) * WAL_V9_FRAME_LEN as u64;
-                                outcomes.push(preverify_single_frame(
-                                    frame_slice,
-                                    offset,
-                                    &task.physical_header_digest,
-                                    &task.initial_prefix_digest,
-                                    task.supports_packed_data,
-                                    task.max_batch_len,
-                                    task.limits,
-                                )?);
+                        let V9VerifyTask {
+                            chunk,
+                            byte_start,
+                            byte_end,
+                            base_offset,
+                            physical_header_digest,
+                            initial_prefix_digest,
+                            supports_packed_data,
+                            max_batch_len,
+                            limits,
+                            slot,
+                            batch,
+                        } = task;
+                        let mut completion = TaskCompletionGuard {
+                            batch,
+                            slot,
+                            result: None,
+                        };
+                        #[cfg(test)]
+                        let inject_panic = panic_flag.swap(false, Ordering::AcqRel);
+                        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                            move || -> Result<Vec<FramePreverifyOutcome>> {
+                                #[cfg(test)]
+                                if inject_panic {
+                                    panic!("injected v9 frame verifier panic");
+                                }
+                                let sub_slice = &chunk[byte_start..byte_end];
+                                let local_frames = sub_slice.len() / WAL_V9_FRAME_LEN;
+                                let mut outcomes = Vec::with_capacity(local_frames);
+                                for i in 0..local_frames {
+                                    let frame_slice = &sub_slice
+                                        [i * WAL_V9_FRAME_LEN..(i + 1) * WAL_V9_FRAME_LEN];
+                                    let offset = base_offset + (i as u64) * WAL_V9_FRAME_LEN as u64;
+                                    outcomes.push(preverify_single_frame(
+                                        frame_slice,
+                                        offset,
+                                        &physical_header_digest,
+                                        &initial_prefix_digest,
+                                        supports_packed_data,
+                                        max_batch_len,
+                                        limits,
+                                    )?);
+                                }
+                                drop(chunk);
+                                Ok(outcomes)
+                            },
+                        ));
+                        completion.result = Some(match caught {
+                            Ok(res) => res,
+                            Err(payload) => {
+                                let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                                    (*s).to_string()
+                                } else if let Some(s) = payload.downcast_ref::<String>() {
+                                    s.clone()
+                                } else {
+                                    "unknown panic payload".to_string()
+                                };
+                                Err(anyhow::anyhow!("v9 frame verifier worker panicked: {msg}"))
                             }
-                            Ok(outcomes)
-                        })();
-                        drop(task.chunk);
-                        let mut guard = task.batch.state.lock();
-                        guard.1[task.slot] = Some(result);
-                        guard.0 = guard.0.saturating_sub(1);
-                        if guard.0 == 0 {
-                            task.batch.done.notify_one();
-                        }
+                        });
                     }
                 })
                 .context("spawn v9 frame verify pool worker")?;
@@ -769,6 +826,8 @@ impl V9FrameVerifyPool {
             workers,
             #[cfg(test)]
             thread_ids,
+            #[cfg(test)]
+            panic_next_task,
         })
     }
 
@@ -779,6 +838,11 @@ impl V9FrameVerifyPool {
     #[cfg(test)]
     fn thread_ids(&self) -> Vec<std::thread::ThreadId> {
         self.thread_ids.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_panic_next_task_for_test(&self) {
+        self.panic_next_task.store(true, Ordering::Release);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2572,5 +2636,51 @@ mod tests {
         assert_eq!(snap.archived_segments_total, 2);
         assert_eq!(snap.archived_wal_bytes_total, 24_576);
         assert_eq!(snap.oldest_unarchived_generation_age, None);
+    }
+
+    #[test]
+    fn v9_frame_verify_pool_recovers_from_worker_panic_without_hanging() -> Result<()> {
+        let header = make_v9_header(
+            WAL_V8_HEADER_FLAG_MULTI_LANE | WAL_V8_HEADER_FLAG_PACKED_DATA,
+            0,
+            2,
+        );
+        let (wal, boundary) = build_synthetic_v9_wal(header, false)?;
+        let body = Arc::new(wal[2 * WAL_V9_FRAME_LEN..].to_vec());
+        let pool = V9FrameVerifyPool::new(2)?;
+        pool.arm_panic_next_task_for_test();
+
+        let mut panic_v = V9StreamingVerifier::new(
+            [0x66; 16],
+            wal[..WAL_V9_HEADER_LEN].try_into()?,
+            wal[WAL_V9_HEADER_LEN..2 * WAL_V9_FRAME_LEN].try_into()?,
+            header,
+            boundary,
+            LIVE_WAL_V5_LIMITS,
+            2,
+        )?;
+        let err = panic_v
+            .feed_chunk_arc(&body, body.len(), Some(&pool))
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("panicked"),
+            "expected panic error from pool, got: {err:#}"
+        );
+
+        let mut retry_v = V9StreamingVerifier::new(
+            [0x66; 16],
+            wal[..WAL_V9_HEADER_LEN].try_into()?,
+            wal[WAL_V9_HEADER_LEN..2 * WAL_V9_FRAME_LEN].try_into()?,
+            header,
+            boundary,
+            LIVE_WAL_V5_LIMITS,
+            2,
+        )?;
+        retry_v.feed_chunk_arc(&body, body.len(), Some(&pool))?;
+        let output = retry_v.finish()?;
+        assert_eq!(output.metadata.batch_count, boundary.active.ticket_end);
+        drop(pool);
+
+        Ok(())
     }
 }

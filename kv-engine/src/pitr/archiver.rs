@@ -188,47 +188,106 @@ impl PitrArchiver {
         &mut self,
         metadata: crate::pitr::catalog::ArchiveSegmentMetadata,
     ) -> Result<ArchiveTransactionOutcome> {
-        self.settle_unconfirmed_catalog_durability()?;
+        if !self.unconfirmed_segment_ids.is_empty() {
+            self.sync_and_reload_catalog_durably()?;
+        }
         let previous_catalog = self.catalog.clone();
         let expected = metadata.clone();
         let segment_id = expected.key.segment_id.0;
         let publication = self.catalog.commit_segment_v9(metadata)?;
 
-        if matches!(publication, ArchivePublicationOutcome::Committed { .. })
-            && let Err(error) = self.persist_catalog()
-        {
-            let sequence = match publication {
-                ArchivePublicationOutcome::Committed { sequence } => sequence,
+        if matches!(publication, ArchivePublicationOutcome::Committed { .. }) {
+            if let Err(error) = self.persist_catalog() {
+                let sequence = match publication {
+                    ArchivePublicationOutcome::Committed { sequence } => sequence,
+                    ArchivePublicationOutcome::AlreadyCommitted { .. } => unreachable!(),
+                };
+                return match self.revalidate_v9_segment(&expected) {
+                    Ok(true) => {
+                        self.unconfirmed_segment_ids.insert(segment_id);
+                        Ok(ArchiveTransactionOutcome::PublishedButNotDurable { sequence, error })
+                    }
+                    Ok(false) => {
+                        self.catalog = previous_catalog;
+                        Err(error)
+                    }
+                    Err(revalidation_error) => {
+                        self.unconfirmed_segment_ids.insert(segment_id);
+                        Ok(ArchiveTransactionOutcome::PublicationUnknown {
+                            sequence,
+                            fsync_error: error,
+                            revalidation_error,
+                        })
+                    }
+                };
+            }
+            return Ok(match publication {
+                ArchivePublicationOutcome::Committed { sequence } => {
+                    ArchiveTransactionOutcome::Committed { sequence }
+                }
                 ArchivePublicationOutcome::AlreadyCommitted { .. } => unreachable!(),
-            };
+            });
+        }
+
+        let sequence = match publication {
+            ArchivePublicationOutcome::AlreadyCommitted { sequence } => sequence,
+            ArchivePublicationOutcome::Committed { .. } => unreachable!(),
+        };
+        if let Err(error) = self.sync_and_reload_catalog_durably() {
+            self.unconfirmed_segment_ids.insert(segment_id);
             return match self.revalidate_v9_segment(&expected) {
                 Ok(true) => {
-                    self.unconfirmed_segment_ids.insert(segment_id);
                     Ok(ArchiveTransactionOutcome::PublishedButNotDurable { sequence, error })
                 }
                 Ok(false) => {
                     self.catalog = previous_catalog;
                     Err(error)
                 }
-                Err(revalidation_error) => {
-                    self.unconfirmed_segment_ids.insert(segment_id);
-                    Ok(ArchiveTransactionOutcome::PublicationUnknown {
-                        sequence,
-                        fsync_error: error,
-                        revalidation_error,
-                    })
-                }
+                Err(revalidation_error) => Ok(ArchiveTransactionOutcome::PublicationUnknown {
+                    sequence,
+                    fsync_error: error,
+                    revalidation_error,
+                }),
             };
         }
-
-        Ok(match publication {
-            ArchivePublicationOutcome::Committed { sequence } => {
-                ArchiveTransactionOutcome::Committed { sequence }
+        let replay = crate::pitr::catalog::replay_catalog(self.catalog.bytes())?;
+        match crate::pitr::catalog::reconcile_v9_segment_commit(&replay, &expected)? {
+            crate::pitr::catalog::V9CommitReconciliation::AlreadyCommitted => {
+                let first_sequence = match replay.records.first() {
+                    Some(crate::pitr::catalog::PitrCatalogRecord::RetentionSnapshot(snapshot)) => {
+                        snapshot
+                            .replaced_prefix_high_water
+                            .checked_add(1)
+                            .ok_or_else(|| anyhow::anyhow!("catalog sequence exhausted"))?
+                    }
+                    _ => 1,
+                };
+                let index = replay
+                    .records
+                    .iter()
+                    .position(|record| match record {
+                        crate::pitr::catalog::PitrCatalogRecord::CommitSegmentV9 { metadata } => {
+                            metadata.key == expected.key
+                        }
+                        crate::pitr::catalog::PitrCatalogRecord::RetentionSnapshot(snapshot) => {
+                            snapshot.v9_segments.iter().any(|m| m.key == expected.key)
+                        }
+                        _ => false,
+                    })
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("v9 catalog entry disappeared after durability barrier")
+                    })?;
+                let verified_sequence = first_sequence
+                    .checked_add(index as u64)
+                    .ok_or_else(|| anyhow::anyhow!("catalog sequence exhausted"))?;
+                Ok(ArchiveTransactionOutcome::AlreadyCommitted {
+                    sequence: verified_sequence,
+                })
             }
-            ArchivePublicationOutcome::AlreadyCommitted { sequence } => {
-                ArchiveTransactionOutcome::AlreadyCommitted { sequence }
+            crate::pitr::catalog::V9CommitReconciliation::NotPresent => {
+                anyhow::bail!("v9 catalog entry disappeared after durability barrier")
             }
-        })
+        }
     }
 
     fn revalidate_v9_segment(
@@ -475,46 +534,110 @@ impl PitrArchiver {
         metadata: SegmentMetadata,
         prepared: &crate::pitr::archive::PreparedArchiveObjects,
     ) -> Result<ArchiveTransactionOutcome> {
-        self.settle_unconfirmed_catalog_durability()?;
+        if !self.unconfirmed_segment_ids.is_empty() {
+            self.sync_and_reload_catalog_durably()?;
+        }
         let previous_catalog = self.catalog.clone();
         let expected = metadata.clone();
         let segment_id = expected.key.segment_id.0;
         let publication = self.catalog.commit_segment(metadata, prepared)?;
 
-        if matches!(publication, ArchivePublicationOutcome::Committed { .. })
-            && let Err(error) = self.persist_catalog()
-        {
-            let sequence = match publication {
-                ArchivePublicationOutcome::Committed { sequence } => sequence,
+        if matches!(publication, ArchivePublicationOutcome::Committed { .. }) {
+            if let Err(error) = self.persist_catalog() {
+                let sequence = match publication {
+                    ArchivePublicationOutcome::Committed { sequence } => sequence,
+                    ArchivePublicationOutcome::AlreadyCommitted { .. } => unreachable!(),
+                };
+                return match self.revalidate_segment(&expected) {
+                    Ok(true) => {
+                        self.unconfirmed_segment_ids.insert(segment_id);
+                        Ok(ArchiveTransactionOutcome::PublishedButNotDurable { sequence, error })
+                    }
+                    Ok(false) => {
+                        self.catalog = previous_catalog;
+                        Err(error)
+                    }
+                    Err(revalidation_error) => {
+                        self.unconfirmed_segment_ids.insert(segment_id);
+                        Ok(ArchiveTransactionOutcome::PublicationUnknown {
+                            sequence,
+                            fsync_error: error,
+                            revalidation_error,
+                        })
+                    }
+                };
+            }
+            return Ok(match publication {
+                ArchivePublicationOutcome::Committed { sequence } => {
+                    ArchiveTransactionOutcome::Committed { sequence }
+                }
                 ArchivePublicationOutcome::AlreadyCommitted { .. } => unreachable!(),
-            };
+            });
+        }
+
+        let sequence = match publication {
+            ArchivePublicationOutcome::AlreadyCommitted { sequence } => sequence,
+            ArchivePublicationOutcome::Committed { .. } => unreachable!(),
+        };
+        if let Err(error) = self.sync_and_reload_catalog_durably() {
+            self.unconfirmed_segment_ids.insert(segment_id);
             return match self.revalidate_segment(&expected) {
                 Ok(true) => {
-                    self.unconfirmed_segment_ids.insert(segment_id);
                     Ok(ArchiveTransactionOutcome::PublishedButNotDurable { sequence, error })
                 }
                 Ok(false) => {
                     self.catalog = previous_catalog;
                     Err(error)
                 }
-                Err(revalidation_error) => {
-                    self.unconfirmed_segment_ids.insert(segment_id);
-                    Ok(ArchiveTransactionOutcome::PublicationUnknown {
-                        sequence,
-                        fsync_error: error,
-                        revalidation_error,
-                    })
-                }
+                Err(revalidation_error) => Ok(ArchiveTransactionOutcome::PublicationUnknown {
+                    sequence,
+                    fsync_error: error,
+                    revalidation_error,
+                }),
             };
         }
-
-        Ok(match publication {
-            ArchivePublicationOutcome::Committed { sequence } => {
-                ArchiveTransactionOutcome::Committed { sequence }
+        let replay = crate::pitr::catalog::replay_catalog(self.catalog.bytes())?;
+        let first_sequence = match replay.records.first() {
+            Some(crate::pitr::catalog::PitrCatalogRecord::RetentionSnapshot(snapshot)) => snapshot
+                .replaced_prefix_high_water
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("catalog sequence exhausted"))?,
+            _ => 1,
+        };
+        let mut matched_index = None;
+        for (idx, record) in replay.records.iter().enumerate() {
+            let existing = match record {
+                crate::pitr::catalog::PitrCatalogRecord::CommitSegment { metadata }
+                    if metadata.key == expected.key =>
+                {
+                    Some(metadata)
+                }
+                crate::pitr::catalog::PitrCatalogRecord::RetentionSnapshot(snapshot) => {
+                    snapshot.segments.iter().find(|m| m.key == expected.key)
+                }
+                _ => None,
+            };
+            if let Some(existing) = existing {
+                if existing != &expected {
+                    return Err(anyhow::Error::new(
+                        crate::pitr::catalog::CatalogConflictError(
+                            "catalog conflict after durability barrier: differing segment metadata"
+                                .to_string(),
+                        ),
+                    ));
+                }
+                matched_index = Some(idx);
+                break;
             }
-            ArchivePublicationOutcome::AlreadyCommitted { sequence } => {
-                ArchiveTransactionOutcome::AlreadyCommitted { sequence }
-            }
+        }
+        let Some(index) = matched_index else {
+            anyhow::bail!("catalog entry disappeared after durability barrier");
+        };
+        let verified_sequence = first_sequence
+            .checked_add(index as u64)
+            .ok_or_else(|| anyhow::anyhow!("catalog sequence exhausted"))?;
+        Ok(ArchiveTransactionOutcome::AlreadyCommitted {
+            sequence: verified_sequence,
         })
     }
 
@@ -839,10 +962,8 @@ impl PitrArchiver {
     pub(crate) fn committed_segment_ids_after_durability_barrier(
         &mut self,
     ) -> Result<std::collections::BTreeSet<u64>> {
-        if !self.unconfirmed_segment_ids.is_empty() {
-            let _repository_lock = self.stager.lock_exclusive()?;
-            self.settle_unconfirmed_catalog_durability()?;
-        }
+        let _repository_lock = self.stager.lock_exclusive()?;
+        self.sync_and_reload_catalog_durably()?;
 
         self.committed_segment_ids()
     }
@@ -855,11 +976,16 @@ impl PitrArchiver {
         }
         #[cfg(test)]
         {
-            let test_mode = {
+            let should_fail = {
                 let mut configured = CATALOG_PUBLICATION_TEST_MODE.lock().unwrap();
-                configured.remove(&self.catalog_path).unwrap_or(0)
+                if configured.get(&self.catalog_path).copied() == Some(1) {
+                    configured.remove(&self.catalog_path);
+                    true
+                } else {
+                    false
+                }
             };
-            if test_mode == 1 {
+            if should_fail {
                 return Err(
                     std::io::Error::other("injected catalog directory fsync failure").into(),
                 );
@@ -875,10 +1001,7 @@ impl PitrArchiver {
         Ok(())
     }
 
-    fn settle_unconfirmed_catalog_durability(&mut self) -> Result<()> {
-        if self.unconfirmed_segment_ids.is_empty() {
-            return Ok(());
-        }
+    fn sync_and_reload_catalog_durably(&mut self) -> Result<()> {
         self.sync_catalog_durability_barrier()?;
         self.catalog = match std::fs::read(&self.catalog_path) {
             Ok(bytes) => PitrArchiveCatalog::open(bytes)?,
@@ -2178,7 +2301,7 @@ mod tests {
         let seg_id = meta.key.segment_id.0;
         set_catalog_publication_test_mode(root.path(), 1);
         let outcome = archiver
-            .archive_segment(meta, &wal_bytes(), b"seal", Instant::now())
+            .archive_segment(meta.clone(), &wal_bytes(), b"seal", Instant::now())
             .unwrap();
         assert!(matches!(
             outcome,
@@ -2205,5 +2328,44 @@ mod tests {
             .committed_segment_ids_after_durability_barrier()
             .unwrap();
         assert!(committed.contains(&seg_id));
+
+        // A freshly constructed archiver has empty unconfirmed_segment_ids, yet
+        // both committed_segment_ids_after_durability_barrier() and
+        // AlreadyCommitted must still enforce the directory fsync barrier.
+        let mut fresh = PitrArchiver::new(
+            root.path(),
+            ArchiveLimiterOptions {
+                bytes_per_second: None,
+                burst_bytes: NonZeroU64::new(4096).unwrap(),
+            },
+            Instant::now(),
+        )
+        .unwrap();
+        set_catalog_publication_test_mode(root.path(), 1);
+        assert!(
+            fresh
+                .committed_segment_ids_after_durability_barrier()
+                .is_err(),
+            "fresh archiver barrier must still sync catalog directory"
+        );
+        set_catalog_publication_test_mode(root.path(), 1);
+        let retry_outcome = fresh
+            .archive_segment(meta, &wal_bytes(), b"seal", Instant::now())
+            .unwrap();
+        assert!(
+            matches!(
+                retry_outcome,
+                ArchiveTransactionOutcome::PublishedButNotDurable { .. }
+            ),
+            "fresh archiver AlreadyCommitted must fail closed when dir fsync fails, got {retry_outcome:?}"
+        );
+        assert!(
+            !fresh.committed_segment_ids().unwrap().contains(&seg_id),
+            "segment must be marked unconfirmed when AlreadyCommitted barrier fails"
+        );
+        let settled = fresh
+            .committed_segment_ids_after_durability_barrier()
+            .unwrap();
+        assert!(settled.contains(&seg_id));
     }
 }
