@@ -3199,6 +3199,7 @@ impl BackupRepository {
         }
         let mut retained_segments = Vec::new();
         let mut retained_v9_segments = Vec::new();
+        let mut head_only_segment_keys = std::collections::HashSet::new();
         let mut chain_starts = Vec::new();
         let mut v9_chain_starts = Vec::new();
         let mut retained_lane_heads = std::collections::HashMap::<
@@ -3369,6 +3370,7 @@ impl BackupRepository {
                                 (timeline_id, archive_epoch_id, lane_id),
                                 crate::pitr::ArchiveChainAnchor::LegacySegment(metadata.anchor),
                             );
+                            head_only_segment_keys.insert(metadata.key);
                             retained_segments.push(metadata.clone());
                         }
                         HeadSeg::V9(metadata) => {
@@ -3387,6 +3389,7 @@ impl BackupRepository {
                                 (timeline_id, archive_epoch_id, lane_id),
                                 crate::pitr::ArchiveChainAnchor::LogicalSegmentV9(metadata.anchor),
                             );
+                            head_only_segment_keys.insert(metadata.key);
                             retained_v9_segments.push(metadata.clone());
                         }
                     }
@@ -3437,10 +3440,12 @@ impl BackupRepository {
         let cutoff = crate::pitr::RecordedAt::from_system_time(cutoff)?;
         let oldest_advertised_commit_ts = segments
             .iter()
+            .filter(|metadata| !head_only_segment_keys.contains(&metadata.key))
             .filter_map(|metadata| metadata.first_commit_ts)
             .chain(
                 v9_segments
                     .iter()
+                    .filter(|metadata| !head_only_segment_keys.contains(&metadata.key))
                     .filter_map(|metadata| metadata.first_commit_ts),
             )
             .min();
@@ -13445,10 +13450,13 @@ mod tests {
             retain_timelines: std::num::NonZeroUsize::new(1).unwrap(),
             retain_base_backups: std::num::NonZeroUsize::new(1).unwrap(),
         })?;
-        assert!(matches!(
-            purge,
-            crate::pitr::api::PitrPurgeOutcome::Purged(_)
-        ));
+        let crate::pitr::api::PitrPurgeOutcome::Purged(purge_info) = purge else {
+            anyhow::bail!("expected Purged, got {purge:?}");
+        };
+        assert_eq!(
+            purge_info.oldest_recoverable_commit_ts, None,
+            "head-only pre-base segments must not be advertised as recoverable timestamps"
+        );
         for p in &g0_objects {
             assert!(!p.exists(), "G0 object should be purged: {}", p.display());
         }

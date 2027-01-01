@@ -11699,8 +11699,38 @@ impl KvEngine {
             .ok_or_else(|| anyhow!("V9 PITR recovery point requires MVCC"))?;
         sequencer.stop_commit_admission_and_capture()?;
         let mut admission_reopened = false;
-        let mut transient_busy = false;
+        let mut reopen_safe_transient_error = false;
         let busy_deadline = std::time::Instant::now() + Duration::from_millis(500);
+        let rollback_archiving = |rollback_ids: &[u64]| -> Result<()> {
+            if rollback_ids.is_empty() {
+                return Ok(());
+            }
+            let (_state_trace, state_lock) = lock_state!(
+                self.inner.rotation_flush_stall,
+                self.inner.state_lock,
+                crate::rotation_flush_stall::LockHolderId::BgArchiveStatePersist
+            );
+            let cur = self.inner.pitr_state.lock().clone();
+            if cur.mode == PitrMode::Enabled {
+                let recs: Vec<_> = rollback_ids
+                    .iter()
+                    .copied()
+                    .filter(|id| {
+                        cur.obligations
+                            .get(id)
+                            .is_some_and(|ob| ob.state == ObligationState::Archiving)
+                    })
+                    .map(|segment_id| PitrManifestRecord::V9SegmentArchiveFailed { segment_id })
+                    .collect();
+                if !recs.is_empty() {
+                    let next = recs
+                        .iter()
+                        .try_fold(cur, Self::replay_pitr_lifecycle_record)?;
+                    self.persist_pitr_lifecycle_locked(&recs, next, state_lock)?;
+                }
+            }
+            Ok(())
+        };
         let result = (|| -> Result<crate::pitr::api::RecoveryPointOutcome> {
             let mut state = self.pitr_manifest_state.lock().clone();
             state = self.reconcile_durable_archive_obligations_with_reclaim(state, false)?;
@@ -11806,12 +11836,13 @@ impl KvEngine {
                     .as_ref()
                     .ok_or_else(|| anyhow!("PITR archiver is not attached"))?
                     .v9_staging_context()?;
+                let staging_ids: Vec<u64> = to_archive.iter().map(|(_, s, _, _, _)| *s).collect();
                 let mut prepared_lanes = Vec::with_capacity(to_archive.len());
                 let mut lane_started_at = std::collections::BTreeMap::new();
                 for (lane_id, seg_id, wal_path, frozen_boundary, expected_header) in to_archive {
                     check_pitr_cancellation(cancellation)?;
                     let lane_started = std::time::Instant::now();
-                    let prepared = stream_verify_and_stage_v9_lane(
+                    let prepared = match stream_verify_and_stage_v9_lane(
                         repository_id,
                         &wal_path,
                         &staging_ctx.wal_dir,
@@ -11824,7 +11855,19 @@ impl KvEngine {
                         &staging_ctx.priority,
                         *staging_ctx.transfer_mode.lock(),
                         cancellation,
-                    )?;
+                    ) {
+                        Ok(prepared) => prepared,
+                        Err(err) => {
+                            if err
+                                .downcast_ref::<crate::pitr::v9_archive::V9ArchiveVerifyError>()
+                                .is_none()
+                            {
+                                let _ = rollback_archiving(&staging_ids);
+                                reopen_safe_transient_error = true;
+                            }
+                            return Err(err);
+                        }
+                    };
                     lane_started_at.insert(seg_id, lane_started);
                     let _ = lane_id;
                     prepared_lanes.push(prepared);
@@ -11876,39 +11919,8 @@ impl KvEngine {
                                         .map(|p| p.segment_id)
                                         .filter(|id| !committed_seg_ids.contains(id))
                                         .collect();
-                                    if !rollback_ids.is_empty() {
-                                        let (_state_trace, state_lock) = lock_state!(
-                                            self.inner.rotation_flush_stall,
-                                            self.inner.state_lock,
-                                            crate::rotation_flush_stall::LockHolderId::BgArchiveStatePersist
-                                        );
-                                        let cur = self.inner.pitr_state.lock().clone();
-                                        if cur.mode == PitrMode::Enabled {
-                                            let recs: Vec<_> = rollback_ids
-                                                .into_iter()
-                                                .filter(|id| {
-                                                    cur.obligations.get(id).is_some_and(|ob| {
-                                                        ob.state == ObligationState::Archiving
-                                                    })
-                                                })
-                                                .map(|segment_id| {
-                                                    PitrManifestRecord::V9SegmentArchiveFailed {
-                                                        segment_id,
-                                                    }
-                                                })
-                                                .collect();
-                                            if !recs.is_empty() {
-                                                let next = recs.iter().try_fold(
-                                                    cur,
-                                                    Self::replay_pitr_lifecycle_record,
-                                                )?;
-                                                self.persist_pitr_lifecycle_locked(
-                                                    &recs, next, state_lock,
-                                                )?;
-                                            }
-                                        }
-                                    }
-                                    transient_busy = true;
+                                    rollback_archiving(&rollback_ids)?;
+                                    reopen_safe_transient_error = true;
                                     anyhow::bail!(
                                         "PITR repository LOCK is busy; retry create_recovery_point later"
                                     );
@@ -12099,13 +12111,21 @@ impl KvEngine {
         })();
 
         if resume_admission_on_success && !admission_reopened {
-            let reopen_after_busy = transient_busy
+            let reopen_after_safe_error = reopen_safe_transient_error
                 && !self.pitr_publication_unknown.load(Ordering::Acquire)
-                && self.pitr_manifest_state.lock().mode == PitrMode::Enabled;
+                && {
+                    let st = self.pitr_manifest_state.lock();
+                    st.mode == PitrMode::Enabled
+                        && st.v9_pending_switch_plan.is_none()
+                        && !st
+                            .obligations
+                            .values()
+                            .any(|ob| ob.state == ObligationState::Freezing)
+                };
             if matches!(
                 result,
                 Ok(crate::pitr::api::RecoveryPointOutcome::Durable(_))
-            ) || reopen_after_busy
+            ) || reopen_after_safe_error
             {
                 sequencer.resume_commit_admission();
             }
@@ -79452,6 +79472,19 @@ mod tests {
                 "pending successor must be reserved before resume"
             );
         }
+        let spool_before_resume = retained.snapshot().source_spool_bytes;
+        let expected_staging_bytes: u64 = plan
+            .lanes
+            .keys()
+            .map(|&lane_id| {
+                let lane_dir = crate::wal::v8::multi_lane::lane_dir_for_lane(&db, &[], lane_id);
+                crate::pitr::segment::filesystem_allocation_reservation(
+                    lane_dir,
+                    (crate::wal::v9::WAL_V9_HEADER_LEN + crate::wal::v9::WAL_V9_FRAME_LEN) as u64,
+                )
+                .expect("staging alloc")
+            })
+            .sum();
         assert!(matches!(
             engine.resume_pitr(&repo)?,
             crate::pitr::api::PitrResumeOutcome::Resumed
@@ -79466,36 +79499,10 @@ mod tests {
                 "active successor persistent reservation must be promoted after resume"
             );
         }
-        let expected_spool: u64 = plan
-            .lanes
-            .iter()
-            .map(|(&lane_id, lp)| {
-                let frozen_p = crate::wal::v8::multi_lane::lane_wal_path(
-                    &db,
-                    &[],
-                    lane_id,
-                    lp.frozen_segment_id,
-                );
-                let active_p = crate::wal::v8::multi_lane::lane_wal_path(
-                    &db,
-                    &[],
-                    lane_id,
-                    lp.successor_segment_id,
-                );
-                LsmStorageInner::filesystem_allocated_bytes(
-                    &std::fs::metadata(frozen_p).expect("frozen meta"),
-                )
-                .expect("frozen alloc")
-                    + LsmStorageInner::filesystem_allocated_bytes(
-                        &std::fs::metadata(active_p).expect("active meta"),
-                    )
-                    .expect("active alloc")
-            })
-            .sum();
         assert_eq!(
             retained.snapshot().source_spool_bytes,
-            expected_spool,
-            "in-process resume must not leak successor staging quota"
+            spool_before_resume - expected_staging_bytes,
+            "in-process resume must release exact successor staging quota without leaking"
         );
         engine.put(b"v9-after-inproc-resume", b"ok")?;
         while !engine.inner.state.load().imm_memtables.is_empty() {
@@ -79503,6 +79510,17 @@ mod tests {
         }
         engine.set_v9_archive_paused_for_test(false);
         assert!(engine.wait_until_v9_archive_idle_for_test(std::time::Duration::from_secs(15)));
+        {
+            let _barrier = engine.pitr_barrier_lock.lock();
+            let cur_state = engine.pitr_manifest_state.lock().clone();
+            let _ = engine.reclaim_reclaimable_pitr_sources(cur_state)?;
+        }
+        for lane_plan in plan.lanes.values() {
+            assert!(
+                !retained.has_segment_reservation(lane_plan.frozen_segment_id),
+                "frozen lane reservation (including any fallocate slack) must be released on reclaim"
+            );
+        }
         engine.close()?;
 
         Ok(())
