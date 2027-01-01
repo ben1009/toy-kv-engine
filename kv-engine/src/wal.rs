@@ -22,8 +22,8 @@ use sha2::{Digest, Sha256};
 
 use crate::{key::KeySlice, range_tombstone::RangeTombstone};
 use format::{
-    WAL_FORMAT_VERSION_V4, WAL_FORMAT_VERSION_V7, WAL_FORMAT_VERSION_V8, WAL_HEADER_SIZE,
-    WAL_MVCC_MAGIC, WalFormatDescriptor, WalFraming, WalIoPath,
+    WAL_FORMAT_VERSION_V4, WAL_FORMAT_VERSION_V7, WAL_FORMAT_VERSION_V8, WAL_FORMAT_VERSION_V9,
+    WAL_HEADER_SIZE, WAL_MVCC_MAGIC, WalFormatDescriptor, WalFraming, WalIoPath,
 };
 use v7::{allocator::WalV7FrontierCursor, codec::WAL_V7_FRAME_LEN, leader::WalV7LeaderWriter};
 
@@ -2387,10 +2387,14 @@ impl Wal {
         let append_offset = installed.image_len;
         let data_start = u64::try_from(v8::WAL_V8_HEADER_LEN + v8::codec::WAL_V8_FRAME_LEN)?;
 
+        let format_version = match installed.selection.header.wal_format() {
+            crate::pitr::manifest::PitrWalFormat::V9 => WAL_FORMAT_VERSION_V9,
+            _ => WAL_FORMAT_VERSION_V8,
+        };
         Ok(Self {
             buffered_file: Arc::new(Mutex::new(BufWriter::new(buffered_file))),
             mvcc_format: true,
-            format_version: WAL_FORMAT_VERSION_V8,
+            format_version,
             io_mode: WalIoMode::Leader,
             parallel_runtime: None,
             v7_leader: None,
@@ -2444,10 +2448,14 @@ impl Wal {
         let append_offset = installed.image_len;
         let data_start = u64::try_from(v8::WAL_V8_HEADER_LEN + v8::codec::WAL_V8_FRAME_LEN)?;
 
+        let format_version = match installed.selection.header.wal_format() {
+            crate::pitr::manifest::PitrWalFormat::V9 => WAL_FORMAT_VERSION_V9,
+            _ => WAL_FORMAT_VERSION_V8,
+        };
         Ok(Self {
             buffered_file: Arc::new(Mutex::new(BufWriter::new(buffered_file))),
             mvcc_format: true,
-            format_version: WAL_FORMAT_VERSION_V8,
+            format_version,
             io_mode: WalIoMode::Parallel,
             parallel_runtime: None,
             v7_leader: None,
@@ -2484,10 +2492,14 @@ impl Wal {
         let buffered_file = lane0.try_clone_sync_file()?;
         let data_start = u64::try_from(v8::WAL_V8_HEADER_LEN + v8::codec::WAL_V8_FRAME_LEN)?;
 
+        let format_version = match multi_lane.wal_format() {
+            crate::pitr::manifest::PitrWalFormat::V9 => WAL_FORMAT_VERSION_V9,
+            _ => WAL_FORMAT_VERSION_V8,
+        };
         Ok(Self {
             buffered_file: Arc::new(Mutex::new(BufWriter::new(buffered_file))),
             mvcc_format: true,
-            format_version: WAL_FORMAT_VERSION_V8,
+            format_version,
             io_mode: WalIoMode::Parallel,
             parallel_runtime: None,
             v7_leader: None,
@@ -2625,7 +2637,10 @@ impl Wal {
     }
 
     pub(crate) fn is_v8(&self) -> bool {
-        self.format_version == WAL_FORMAT_VERSION_V8
+        matches!(
+            self.format_version,
+            WAL_FORMAT_VERSION_V8 | WAL_FORMAT_VERSION_V9
+        )
     }
 
     pub(crate) fn v8_requires_recovery(&self) -> bool {
@@ -3156,7 +3171,7 @@ impl Wal {
         &self,
         reserved_bytes: u64,
     ) -> Result<Option<v8::parallel::WalV8AsyncResourceCredit>> {
-        if self.format_version != WAL_FORMAT_VERSION_V8 {
+        if !self.is_v8() {
             return Ok(None);
         }
         let Some(writer) = self.v8_parallel.as_ref() else {
@@ -3245,7 +3260,7 @@ impl Wal {
         limits: crate::pitr::WalV5Limits,
         profile: Option<&crate::mem_table::WriteProfile>,
     ) -> Result<u64> {
-        if self.format_version == WAL_FORMAT_VERSION_V8 {
+        if self.is_v8() {
             return self.put_v8_leader_batch(batch, limits);
         }
         if self.format_version == WAL_FORMAT_VERSION_V7 {
@@ -3672,7 +3687,7 @@ impl Wal {
         limits: crate::pitr::WalV5Limits,
     ) -> Result<v8::leader::WalV8PreparedBatch<'a>> {
         ensure!(
-            self.format_version == WAL_FORMAT_VERSION_V8,
+            self.is_v8(),
             "v8 point put preflight selected for format {}",
             self.format_version
         );
@@ -3690,7 +3705,7 @@ impl Wal {
         credit: Option<&mut v8::parallel::WalV8AsyncResourceCredit>,
     ) -> Result<v8::leader::WalV8PreparedBatch<'a>> {
         ensure!(
-            self.format_version == WAL_FORMAT_VERSION_V8,
+            self.is_v8(),
             "v8 batch preflight selected for format {}",
             self.format_version
         );
@@ -3777,7 +3792,7 @@ impl Wal {
         scratch: &mut v8::leader::WalV8PointAdmissionScratch<'_>,
     ) -> Result<()> {
         ensure!(
-            self.format_version == WAL_FORMAT_VERSION_V8,
+            self.is_v8(),
             "v8 batch admission selected for format {}",
             self.format_version
         );
@@ -3801,7 +3816,7 @@ impl Wal {
         prepared: &v8::leader::WalV8PreparedBatch<'_>,
     ) -> Result<v8::leader::WalV8AdmissionResources> {
         ensure!(
-            self.format_version == WAL_FORMAT_VERSION_V8,
+            self.is_v8(),
             "v8 batch admission selected for format {}",
             self.format_version
         );
@@ -3851,7 +3866,7 @@ impl Wal {
         guard: Option<&mut v8::leader::WriteExecutionGuard<'_>>,
     ) -> Result<(u64, v8::leader::WalV8FrameJob<'a>)> {
         ensure!(
-            self.format_version == WAL_FORMAT_VERSION_V8,
+            self.is_v8(),
             "v8 batch admission selected for format {}",
             self.format_version
         );
@@ -4049,7 +4064,7 @@ impl Wal {
         >,
     > {
         ensure!(
-            self.format_version == WAL_FORMAT_VERSION_V8,
+            self.is_v8(),
             "v8 batch admission selected for format {}",
             self.format_version
         );
@@ -4084,7 +4099,7 @@ impl Wal {
         admission_guard: v8::parallel::WalV8ParallelAdmissionGuard,
     ) -> Result<(u64, v8::leader::WalV8FrameJob<'a>)> {
         ensure!(
-            self.format_version == WAL_FORMAT_VERSION_V8,
+            self.is_v8(),
             "v8 batch admission selected for format {}",
             self.format_version
         );
@@ -4125,7 +4140,7 @@ impl Wal {
         guard: Option<&mut v8::leader::WriteExecutionGuard<'_>>,
     ) -> Result<(u64, v8::leader::WalV8FrameJob<'a>)> {
         ensure!(
-            self.format_version == WAL_FORMAT_VERSION_V8,
+            self.is_v8(),
             "v8 batch admission selected for format {}",
             self.format_version
         );

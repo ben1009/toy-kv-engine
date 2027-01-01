@@ -619,7 +619,12 @@ impl WalRunInfo {
     }
 
     fn runtime_counters_available(self) -> bool {
-        cfg!(feature = "bench") && matches!(self.format_version, 4..=8)
+        cfg!(feature = "bench") && matches!(self.format_version, 4..=9)
+    }
+
+    #[cfg(any(feature = "bench", test))]
+    fn supports_v8_diagnostics(self) -> bool {
+        matches!(self.format_version, 8 | 9)
     }
 }
 
@@ -631,7 +636,7 @@ fn effective_wal_v8_durability_sample_every(
     progress_ring_enabled: bool,
 ) -> Option<u64> {
     explicit_sample_every.or_else(|| {
-        (wal_run_info.format_version == 8
+        (wal_run_info.supports_v8_diagnostics()
             && wal_run_info.io_mode == "parallel"
             && !progress_ring_enabled)
             .then_some(cpu_attribution_sample_every)
@@ -3966,7 +3971,7 @@ struct WalV8DigestRecord {
 
 #[cfg(feature = "bench")]
 fn wal_v8_digest_record(engine: &KvEngine, wal_run_info: WalRunInfo) -> Option<WalV8DigestRecord> {
-    if wal_run_info.format_version != 8 {
+    if !wal_run_info.supports_v8_diagnostics() {
         return None;
     }
 
@@ -4162,18 +4167,19 @@ fn wal_pipeline_record(
                 .map(WalCompletionHandoffTimelineRecord::from)
                 .collect(),
         });
-    let v8_completion_timeline = (completion_timeline_enabled && wal_run_info.format_version == 8)
-        .then(|| WalV8CompletionTimelineRunRecord {
-            sample_every: profile
-                .wal_v8_completion_timeline_sample_every
-                .unwrap_or_default(),
-            dropped_samples: engine.wal_v8_completion_timeline_dropped_samples(),
-            samples: engine
-                .wal_v8_completion_timeline_observations()
-                .into_iter()
-                .map(WalV8CompletionTimelineRecord::from)
-                .collect(),
-        });
+    let v8_completion_timeline = (completion_timeline_enabled
+        && wal_run_info.supports_v8_diagnostics())
+    .then(|| WalV8CompletionTimelineRunRecord {
+        sample_every: profile
+            .wal_v8_completion_timeline_sample_every
+            .unwrap_or_default(),
+        dropped_samples: engine.wal_v8_completion_timeline_dropped_samples(),
+        samples: engine
+            .wal_v8_completion_timeline_observations()
+            .into_iter()
+            .map(WalV8CompletionTimelineRecord::from)
+            .collect(),
+    });
     let v8_durability_diagnostics = profile.wal_v8_durability_sample_every.map(|sample_every| {
         let counts = engine.wal_v8_durability_diagnostic_counts();
         WalV8DurabilityDiagnosticsRunRecord {
@@ -4279,7 +4285,7 @@ fn wal_pipeline_record(
         commit_solo_groups: profile.wal_commit_solo_groups,
         commit_buffers: profile.wal_commit_buffers,
         commit_bytes: profile.wal_commit_bytes,
-        worker_group_sizes: (wal_run_info.format_version == 8
+        worker_group_sizes: (wal_run_info.supports_v8_diagnostics()
             && wal_run_info.io_mode == "parallel"
             && profile.wal_worker_group_size_histogram_enabled)
             .then_some(WalWorkerGroupSizesRecord {
@@ -4289,7 +4295,7 @@ fn wal_pipeline_record(
                 five_to_eight_tickets: profile.wal_worker_group_size_five_to_eight_tickets,
                 nine_or_more_tickets: profile.wal_worker_group_size_nine_or_more_tickets,
             }),
-        v8_data_submit_order: (wal_run_info.format_version == 8
+        v8_data_submit_order: (wal_run_info.supports_v8_diagnostics()
             && wal_run_info.io_mode == "parallel")
             .then(
                 || match std::env::var("TOYKV_BENCH_V8_DATA_SUBMIT_ORDER").as_deref() {
@@ -4297,7 +4303,7 @@ fn wal_pipeline_record(
                     _ => "ticket_prefix",
                 },
             ),
-        v8_point_direct_frame_enabled: (wal_run_info.format_version == 8
+        v8_point_direct_frame_enabled: (wal_run_info.supports_v8_diagnostics()
             && wal_run_info.io_mode == "parallel")
             .then_some(
                 cfg!(feature = "bench")
@@ -4329,7 +4335,7 @@ fn wal_pipeline_record(
         v8_data_group_size_5_8_count: profile.v8_data_group_size_5_8_count,
         v8_data_group_size_9_16_count: profile.v8_data_group_size_9_16_count,
         v8_data_group_size_17_plus_count: profile.v8_data_group_size_17_plus_count,
-        v8_hol_diagnostics_enabled: (wal_run_info.format_version == 8
+        v8_hol_diagnostics_enabled: (wal_run_info.supports_v8_diagnostics()
             && wal_run_info.io_mode == "parallel")
             .then_some(hol_diagnostics_enabled),
         v8_completion_timeline,
@@ -4661,6 +4667,14 @@ mod bench_cpu_affinity {
         wal_helpers: Vec<WalHelperPlacement>,
     }
 
+    pub(super) fn validate_format_version(format_version: u16) -> Result<()> {
+        ensure!(
+            matches!(format_version, 7..=9),
+            "CPU affinity experiment supports only V7/V8/V9 PITR WAL"
+        );
+        Ok(())
+    }
+
     impl Capture {
         pub fn new(
             engine: &Arc<KvEngine>,
@@ -4677,10 +4691,7 @@ mod bench_cpu_affinity {
                 matches!(mode.as_str(), "none" | "wal" | "wal_writers"),
                 "{MODE_ENV} must be none, wal, or wal_writers"
             );
-            ensure!(
-                matches!(format_version, 7 | 8),
-                "CPU affinity experiment supports only V7/V8 PITR WAL"
-            );
+            validate_format_version(format_version)?;
             let report_path = std::env::var_os(REPORT_ENV)
                 .map(PathBuf::from)
                 .with_context(|| format!("{REPORT_ENV} is required for CPU affinity capture"))?;
@@ -14666,6 +14677,113 @@ mod tests {
         );
 
         assert!(Args::try_parse_from(["write-perf", "--pitr-format", "v6"]).is_err());
+    }
+
+    fn wal_run_info_for(format_version: u16, io_mode: &'static str) -> WalRunInfo {
+        WalRunInfo {
+            format_version,
+            io_mode,
+            v8_data_backend: None,
+            v8_max_inflight_tickets: None,
+            v8_header_flags: None,
+            v8_native_prep_permits: None,
+            v8_native_direct_tokio_point: None,
+            v8_native_batch_sequencer: None,
+            v8_native_batch_sequencer_max: None,
+            pitr_max_segment_bytes: None,
+            pitr_max_unarchived_bytes: None,
+            pitr_wal_lane_count: None,
+        }
+    }
+
+    #[test]
+    fn v9_wal_run_info_supports_runtime_counters_and_v8_diagnostics() {
+        for version in [4, 7, 8, 9] {
+            assert_eq!(
+                wal_run_info_for(version, "parallel").runtime_counters_available(),
+                cfg!(feature = "bench"),
+                "unexpected runtime_counters_available for WAL v{version}"
+            );
+        }
+        for version in [3, 10] {
+            assert!(!wal_run_info_for(version, "parallel").runtime_counters_available());
+        }
+
+        assert!(wal_run_info_for(8, "parallel").supports_v8_diagnostics());
+        assert!(wal_run_info_for(9, "parallel").supports_v8_diagnostics());
+        for version in [4, 7, 10] {
+            assert!(!wal_run_info_for(version, "parallel").supports_v8_diagnostics());
+        }
+
+        let v9_parallel = wal_run_info_for(9, "parallel");
+        assert_eq!(
+            effective_wal_v8_durability_sample_every(None, Some(128), v9_parallel, true),
+            None
+        );
+        assert_eq!(
+            effective_wal_v8_durability_sample_every(None, Some(128), v9_parallel, false),
+            Some(128)
+        );
+        assert_eq!(
+            effective_wal_v8_durability_sample_every(Some(64), Some(128), v9_parallel, true),
+            Some(64)
+        );
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn v9_wal_diagnostics_records_emit_v8_compatible_fields() {
+        let tmp = tempfile::tempdir().expect("create temporary directory");
+        let options = legacy_cfg().build_options(true, false);
+        let engine = KvEngine::open_with_wal_io_mode(tmp.path(), options, WalIoMode::Leader)
+            .expect("open benchmark engine");
+
+        let v9_parallel = wal_run_info_for(9, "parallel");
+        assert!(wal_v8_digest_record(&engine, v9_parallel).is_some());
+        let v9_pipeline =
+            wal_pipeline_record(&engine, false, true, true, false, v9_parallel, None, None)
+                .expect("build V9 pipeline record")
+                .expect("V9 pipeline record should be emitted");
+        assert!(v9_pipeline.v8_completion_timeline.is_some());
+        assert!(v9_pipeline.v8_data_submit_order.is_some());
+        assert!(v9_pipeline.v8_point_direct_frame_enabled.is_some());
+        assert_eq!(v9_pipeline.v8_hol_diagnostics_enabled, Some(true));
+
+        let v7_parallel = wal_run_info_for(7, "parallel");
+        assert!(wal_v8_digest_record(&engine, v7_parallel).is_none());
+        let v7_pipeline =
+            wal_pipeline_record(&engine, false, true, true, false, v7_parallel, None, None)
+                .expect("build V7 pipeline record")
+                .expect("V7 pipeline record should be emitted");
+        assert!(v7_pipeline.v8_completion_timeline.is_none());
+        assert!(v7_pipeline.v8_data_submit_order.is_none());
+        assert!(v7_pipeline.v8_point_direct_frame_enabled.is_none());
+        assert!(v7_pipeline.v8_hol_diagnostics_enabled.is_none());
+
+        let v10_parallel = wal_run_info_for(10, "parallel");
+        assert!(wal_v8_digest_record(&engine, v10_parallel).is_none());
+        assert!(
+            wal_pipeline_record(&engine, false, true, true, false, v10_parallel, None, None)
+                .expect("build V10 pipeline record")
+                .is_none()
+        );
+    }
+
+    #[cfg(all(feature = "bench", target_os = "linux"))]
+    #[test]
+    fn v9_wal_is_accepted_by_cpu_affinity_format_guard() {
+        for version in [7, 8, 9] {
+            bench_cpu_affinity::validate_format_version(version)
+                .expect("V7/V8/V9 should be accepted by CPU affinity experiment");
+        }
+        for version in [6, 10] {
+            let err = bench_cpu_affinity::validate_format_version(version)
+                .expect_err("unsupported format version must be rejected");
+            assert!(
+                err.to_string().contains("V7/V8/V9"),
+                "unexpected error message: {err}"
+            );
+        }
     }
 
     #[test]
