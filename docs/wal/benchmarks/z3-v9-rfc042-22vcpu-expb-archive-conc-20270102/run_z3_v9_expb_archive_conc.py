@@ -1255,7 +1255,7 @@ def write_csv(path: Path, rows: list[dict]) -> None:
         writer.writerows(rows)
 
 
-def acquire_ssd_shared_lock(
+def acquire_ssd_exclusive_lock(
     lock_dir: Path = SSD_LOCK_DIR,
     lock_path: Path = SSD_LOCK_PATH,
     *,
@@ -1287,11 +1287,11 @@ def acquire_ssd_shared_lock(
         if require_root_owner and st.st_uid != 0:
             raise RuntimeError(f"SSD lock path {lock_path} must be owned by root (uid=0), got uid={st.st_uid}")
         try:
-            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
             if exc.errno in (errno.EWOULDBLOCK, errno.EAGAIN):
                 raise RuntimeError(
-                    f"Cannot acquire shared lock on {lock_path}; split_ssds_3.sh currently holds the exclusive SSD lock."
+                    f"Cannot acquire exclusive lock on {lock_path}; another benchmark runner or split_ssds_3.sh currently holds the SSD lock."
                 ) from exc
             raise
     except BaseException:
@@ -1336,7 +1336,7 @@ def main() -> int:
         raise RuntimeError(f"CPU AFFINITY GATE FAILED: {sorted(aff)} != {sorted(EXPECTED_CPUS)}")
 
     cores, vcpu_map = discover_core_pairs()
-    ssd_lock_fd = acquire_ssd_shared_lock()
+    ssd_lock_fd = acquire_ssd_exclusive_lock()
     try:
         return _run_with_ssd_lock(args, machine_type, zone, aff, cores, vcpu_map)
     finally:

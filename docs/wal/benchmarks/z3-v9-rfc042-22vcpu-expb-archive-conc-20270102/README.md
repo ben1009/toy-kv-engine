@@ -20,6 +20,20 @@ Same-host, uninstrumented Release (`--no-default-features`) Experiment B follow-
 | **`C3`** | **3** | `300,253` | 2.93 | `8.46` | `67.36` | `202.54` | 43.16 | `5.51` | **`93.69`** | 44.55% | **`−9.30 / −10.65 / −0.40`** | **`−8.64 / −9.57 / +0.38`** |
 | `C4` | 4 | `299,000` | **`2.90`** | `8.59` | `68.42` | `393.74` | **`43.14`** | `5.61` | 93.52 | **`43.99%`** | `−2.02 / −2.08 / −0.41` | `−0.53 / −0.09 / +5.88` |
 
+### Steady-Window Archive Headroom (`t ∈ [30, 180] s`, 151 samples/run)
+
+Full-window negative OLS slopes alone do **not** establish which concurrency has the largest headroom. Measuring the fraction of steady-window samples with zero pending generations (`pending_generations == 0`) and mean `sealed_unarchived_wal_bytes` separates the three settings clearly:
+
+| Arm | `C` | Zero-Pending Share R1 / R2 (`30–180 s`) | Mean `sealed_unarchived_wal_bytes` R1 / R2 (`MiB`) | Mean (`MiB`) |
+|---|---:|---:|---:|---:|
+| `C2` | 2 | `0.00%` / `0.00%` | `5,158.7` / `5,144.7` | `5,151.7` |
+| `C3` | 3 | `3.97%` / `2.65%` | `3,770.1` / `3,974.8` | `3,872.4` |
+| **`C4`** | **4** | **`42.38%` / `42.38%`** | **`2,043.2` / `2,068.6`** | **`2,055.9`** |
+
+- **`C2`** runs essentially saturated (`0%` zero-pending samples), consistent with PR #1004 falling behind near the `308k TPS` tipping point.
+- **`C4`** clearly has the **largest** archive headroom (`42.38%` zero-pending, `2,055.9 MiB` mean frozen unarchived WAL), though Round 2 hit an unattributed `629.3 ms` max latency spike.
+- **`C3`** improves headroom over `C2` with `<1%` foreground throughput loss (`−0.84%`) and no `C4`-style latency spike.
+
 ### Key Takeaways & Choice for Experiment A
 
 1. **Higher concurrency tightens queue depth at modest CPU/tail cost:**
@@ -29,7 +43,7 @@ Same-host, uninstrumented Release (`--no-default-features`) Experiment B follow-
    - In PR #1004, `sustained_180s_F22_4L2W_T10` (`C=2`) ran slightly faster (`307,889 TPS`) while archiving less (`90.04 GiB`, `~512 MiB/s`, `agg_read = 517.2 MiB/s`), leaving a positive `lag` OLS slope (`+29.00 MiB/s`) and `64.55%` spool peak.
    - In Experiment B on a fresh `z3-highmem-22-highlssd` host (post-PR #1005 `compaction_lock` fix), `C2` ran at `302,782 TPS` and sustained `93.39 GiB / 180 s` (`~531 MiB/s`, `agg_read = 541.3 MiB/s`) with negative `0–180 s` and `60–180 s` slopes — showing PR #1004 was operating near the `C2` tipping point.
 3. **Recommended baseline for Experiment A (foreground CPU attribution):**
-   - **`C=3`** provides the best balance between throughput (`300.3k TPS`, within `0.84%` of `C2`), tail latency (`P99 = 8.46 ms`, avoiding `C4`'s `629 ms` max spike), and backlog margin (strongest negative `0–180 s` OLS slope `−9.30 MiB/s`, lower peak lag and generation age than `C2`) — avoiding hitting `C2`'s tipping point during Experiment A's `T = 10 / 16 / 20` attribution runs.
+   - **`C=3`** is selected as the Experiment A baseline because it improves steady-window headroom over `C2` (`3.97%/2.65%` zero-pending vs `0%`; `3,872 MiB` vs `5,152 MiB` mean frozen unarchived WAL) with `<1%` throughput loss (`−0.84%`, `300.3k` vs `302.8k TPS`), `P99 = 8.46 ms`, and without `C4`'s unattributed `629.3 ms` Round 2 max spike. Note that `C3` does **not** have the largest archive headroom (`C4` does), and full-window negative OLS slopes alone cannot prove maximum headroom; if future foreground optimizations reach `400k TPS`, archive capacity must be re-verified.
 
 *Caveat:* All observations are scoped to this single 22-vCPU, 3-SSD host and 180 s window durations; `180 s` steady runs do not guarantee multi-hour saturation margins, and `agg_read`/`agg_write`/`Device WA` are interior-window estimates (`179.00–179.05 s`, `99.44–99.47%` of `180 s`). Also note `C3`/`C4` observed `worker_threads_max = 12` (vs `8` for `C2`).
 
@@ -47,6 +61,7 @@ Same-host, uninstrumented Release (`--no-default-features`) Experiment B follow-
 ## Environment & Provenance
 
 - **Base commit:** `04a7a95b46e7a127514be984962f425e93cea1d9` (`main`, post-PR #1003, #1004, #1005)
+- **Runner post-run updates:** Archived copy of `run_z3_v9_expb_archive_conc.py` includes a minor local variable rename (to satisfy `typos`) and post-review exclusive SSD lock hardening (`LOCK_SH -> LOCK_EX` in `acquire_ssd_exclusive_lock()`, preventing concurrent benchmark runners from overlapping on `~/bench-work/repo-main`, CPUs, or SSDs). All historical result artifacts in `z3-v9-expb-archive-conc.tgz` remain unaltered.
 - **Benchmark patch:** [`v9-22vcpu-cli.patch`](v9-22vcpu-cli.patch) (SHA-256 `a89a83c23660b9b79b54010be6709e64e88a6fafc174b3b89294a7b8a503fbb9`)
 - **Verified raw archive:** [`z3-v9-expb-archive-conc.tgz`](z3-v9-expb-archive-conc.tgz) ([`z3-v9-expb-archive-conc.tgz.sha256`](z3-v9-expb-archive-conc.tgz.sha256): `aecbe02a41c15b33647482cea9f0acbc22e3caef7cd56d035f7f9465b8a0334f`)
 - **Machine:** `z3-highmem-22-highlssd` (`us-east1-b`), `Intel(R) Xeon(R) Platinum 8481C CPU @ 2.70GHz`, 22 vCPUs (11 physical cores with SMT), kernel `7.0.0-1022-gcp`, build compiler `rustc 1.102.0-nightly (75a3786af 2026-11-30)` from [`builds.json`](builds.json) (host default outside checkout: `rustc 1.101.0 (4fe83d837 2026-12-22)`)
