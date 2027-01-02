@@ -1,0 +1,11 @@
+
+ Performance counter stats for process id '36610':
+
+         304012.93 msec task-clock                                                            
+         300542.08 msec cpu-clock                                                             
+           8912345      context-switches                                                      
+           1116489      cpu-migrations                                                        
+            650710      page-faults                                                           
+
+      20.009767937 seconds time elapsed
+

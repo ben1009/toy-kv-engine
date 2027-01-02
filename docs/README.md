@@ -60,6 +60,7 @@ Native Async durability-pipeline optimization and default-promotion plan.
 
 ## Benchmark reports
 
+- [PR #1011 Z3 22-vCPU 3-SSD MVCC Async Publication A/B Benchmark (`3aee5a9c` vs `503928bb`, `T=10/20`, 4L2W, `C=3`, 32 runs, 2027-01-02)](wal/benchmarks/z3-v9-pr1011-mvcc-pub-ab-20270102/README.md)
 - [PR #1009 Z3 22-vCPU 3-SSD MVCC Async Publication A/B Benchmark (`7fb74e3b` vs `606f36c7`, `T=10/20`, 4L2W, `C=3`, 32 runs, 2027-01-02)](wal/benchmarks/z3-v9-pr1009-mvcc-pub-ab-20270102/README.md)
 - [RFC 042 Z3 22-vCPU 3-SSD V9 CPU Affinity & Core Separation Experiment (Arms A–F, `T=10/16/20`, 4L2W, `C=3`, 36 runs, 2027-01-02)](wal/benchmarks/z3-v9-rfc042-22vcpu-cpu-affinity-20270102/README.md)
 - [RFC 042 Z3 22-vCPU 3-SSD V9 Experiment A Foreground CPU Attribution (`T=10/16/20`, 4L2W, `C=3`, 24 runs, 2027-01-02)](wal/benchmarks/z3-v9-rfc042-22vcpu-expa-cpu-attr-20270102/README.md)
