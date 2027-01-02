@@ -2245,6 +2245,11 @@ pub(crate) struct LsmStorageInner {
     pub(crate) pitr_next_segment_id: AtomicU64,
     pub(crate) manifest: Option<Manifest>,
     pub(crate) mvcc: Option<Arc<LsmMvccInner>>,
+    /// Serializes `force_full_compaction` against background `trigger_compaction`
+    /// so concurrent compactions cannot overwrite L1 SSTs or level-1 range-only
+    /// SSTs. Lock ordering: strictly outside `state_lock` (`compaction_lock` ->
+    /// `state_lock`); never acquire `compaction_lock` while holding `state_lock`.
+    pub(crate) compaction_lock: Mutex<()>,
     reserved_ssts: Mutex<HashSet<usize>>,
     compaction_filters: Mutex<CompactionFilterRegistry>,
     pub(crate) checkpoint_lock: Mutex<()>,
@@ -25453,6 +25458,7 @@ impl LsmStorageInner {
                 plan.max_commit_ts,
                 plan.v8_native_prep_permits,
             ))),
+            compaction_lock: Mutex::new(()),
             reserved_ssts: Mutex::new(HashSet::new()),
             compaction_filters: Mutex::new(CompactionFilterRegistry {
                 active_filters: plan.recovered_compaction_filters,
@@ -73757,6 +73763,44 @@ mod tests {
             Ok(map)
         }
 
+        fn assert_kv_map_eq(
+            actual: &std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
+            expected: &std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
+            context: &str,
+        ) {
+            if actual == expected {
+                return;
+            }
+            const MAX_SAMPLES: usize = 10;
+            let missing: Vec<String> = expected
+                .keys()
+                .filter(|k| !actual.contains_key(*k))
+                .take(MAX_SAMPLES)
+                .map(|k| String::from_utf8_lossy(k).into_owned())
+                .collect();
+            let extra: Vec<String> = actual
+                .keys()
+                .filter(|k| !expected.contains_key(*k))
+                .take(MAX_SAMPLES)
+                .map(|k| String::from_utf8_lossy(k).into_owned())
+                .collect();
+            let mismatched: Vec<(String, usize, usize)> = expected
+                .iter()
+                .filter_map(|(k, ev)| {
+                    actual
+                        .get(k)
+                        .filter(|av| *av != ev)
+                        .map(|av| (String::from_utf8_lossy(k).into_owned(), av.len(), ev.len()))
+                })
+                .take(MAX_SAMPLES)
+                .collect();
+            panic!(
+                "{context}: actual_len={} expected_len={} missing_sample={missing:?} extra_sample={extra:?} mismatched_sample={mismatched:?}",
+                actual.len(),
+                expected.len(),
+            );
+        }
+
         fn list_pitr_wal_files(dirs: &[std::path::PathBuf]) -> anyhow::Result<Vec<String>> {
             let mut files = Vec::new();
             for dir in dirs {
@@ -73989,10 +74033,12 @@ mod tests {
             wait_settled(&engine).await?;
             assert_worker_count(&engine, lane_count, worker_count);
             let expected_mid = expected.clone();
-            assert_eq!(
-                dump_all(&engine)?,
-                expected_mid,
-                "live Phase 1 state diverged from independent model for {lane_count}L{worker_count}W"
+            assert_kv_map_eq(
+                &dump_all(&engine)?,
+                &expected_mid,
+                &format!(
+                    "live Phase 1 state diverged from independent model for {lane_count}L{worker_count}W"
+                ),
             );
             std::thread::sleep(std::time::Duration::from_millis(20));
             let mid_wall = std::time::SystemTime::now();
@@ -74124,10 +74170,12 @@ mod tests {
                 !expected_final.contains_key(b"p1-r00-t1-k02".as_slice()),
                 "Phase 2 DelRange must have removed p1-r00-t1-k02 from expected_final"
             );
-            assert_eq!(
-                dump_all(&engine)?,
-                expected_final,
-                "live Phase 2 state diverged from independent model for {lane_count}L{worker_count}W"
+            assert_kv_map_eq(
+                &dump_all(&engine)?,
+                &expected_final,
+                &format!(
+                    "live Phase 2 state diverged from independent model for {lane_count}L{worker_count}W"
+                ),
             );
             engine.close()?;
 
@@ -74144,10 +74192,12 @@ mod tests {
                     KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel)
                 })?;
             assert_worker_count(&reopened, lane_count, worker_count);
-            assert_eq!(
-                dump_all(&reopened)?,
-                expected_final,
-                "reopened DB diverged from independent model for {lane_count}L{worker_count}W"
+            assert_kv_map_eq(
+                &dump_all(&reopened)?,
+                &expected_final,
+                &format!(
+                    "reopened DB diverged from independent model for {lane_count}L{worker_count}W"
+                ),
             );
             reopened.close()?;
 
@@ -74186,10 +74236,12 @@ mod tests {
                     "restore {name} failed for {lane_count}L{worker_count}W: {outcome:?}"
                 );
                 let restored = KvEngine::open(&dest, LsmStorageOptions::default_for_test())?;
-                assert_eq!(
+                assert_kv_map_eq(
                     &dump_all(&restored)?,
                     expected_model,
-                    "restore {name} diverged from independent model for {lane_count}L{worker_count}W"
+                    &format!(
+                        "restore {name} diverged from independent model for {lane_count}L{worker_count}W"
+                    ),
                 );
                 restored.close()?;
             }
