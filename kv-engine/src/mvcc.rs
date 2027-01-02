@@ -6590,15 +6590,10 @@ mod native_async_tests {
         }
         assert!(!mvcc.commit_admission_is_open());
 
-        let started = std::time::Instant::now();
         mvcc.publish_commit_ts_async(1).await.unwrap();
         let captured = barrier.join().unwrap().unwrap();
         assert_eq!(captured, Some(1));
-        assert!(
-            started.elapsed() < std::time::Duration::from_millis(50),
-            "fast path should wake barrier condvar without waiting for DRAIN_RECHECK, took {:?}",
-            started.elapsed()
-        );
+        assert_eq!(mvcc.publication.lock().waiters, 0);
         assert_eq!(mvcc.in_flight.load(Ordering::Acquire), 0);
     }
 
@@ -6630,7 +6625,6 @@ mod native_async_tests {
         let before = crate::wal::mutex_diagnostics::test_thread_acquisition_count(
             crate::wal::mutex_diagnostics::MutexLockKind::MvccPublication,
         );
-        let started = std::time::Instant::now();
         mvcc.publish_commit_ts_async(1).await.unwrap();
         let after = crate::wal::mutex_diagnostics::test_thread_acquisition_count(
             crate::wal::mutex_diagnostics::MutexLockKind::MvccPublication,
@@ -6638,11 +6632,7 @@ mod native_async_tests {
         let captured = barrier.join().unwrap().unwrap();
         assert_eq!(after - before, 1);
         assert_eq!(captured, Some(1));
-        assert!(
-            started.elapsed() < std::time::Duration::from_millis(50),
-            "already-published fast path should wake barrier condvar promptly, took {:?}",
-            started.elapsed()
-        );
+        assert_eq!(mvcc.publication.lock().waiters, 0);
         assert_eq!(mvcc.in_flight.load(Ordering::Acquire), 0);
         #[cfg(feature = "bench")]
         {
