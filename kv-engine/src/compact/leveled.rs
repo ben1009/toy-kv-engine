@@ -58,6 +58,16 @@ impl LeveledCompactionController {
         size
     }
 
+    fn level_is_empty(snapshot: &LsmStorageState, level_idx: usize) -> bool {
+        let level_num = snapshot.levels[level_idx].0;
+        let has_range_only = snapshot
+            .range_only_ssts
+            .iter()
+            .any(|(lvl, ids)| *lvl == level_num && !ids.is_empty());
+
+        snapshot.levels[level_idx].1.is_empty() && !has_range_only
+    }
+
     fn find_overlapping_ssts(
         &self,
         snapshot: &LsmStorageState,
@@ -135,12 +145,15 @@ impl LeveledCompactionController {
         }
         // l0 first
         if snapshot.l0_sstables.len() >= self.options.level0_file_num_compaction_trigger {
-            let mut lower_level = 0;
-            for (i, item) in target_sizes.iter().enumerate() {
-                if *item > 0 {
-                    lower_level = i;
-                    break;
-                }
+            let mut lower_level = target_sizes.iter().position(|&size| size > 0).unwrap_or(0);
+            // Never compact L0 beneath a non-empty upper level (including
+            // levels holding only range-only SSTs): skipping it can move newer
+            // puts or tombstones below older versions and allow premature
+            // bottom-level GC.
+            if let Some(first_non_empty) =
+                (0..snapshot.levels.len()).find(|&i| !Self::level_is_empty(snapshot, i))
+            {
+                lower_level = lower_level.min(first_non_empty);
             }
 
             let lower_level_sst_ids =

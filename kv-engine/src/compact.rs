@@ -3829,4 +3829,207 @@ mod tests {
         assert_eq!(storage.get(b"a").unwrap(), Some(Bytes::from_static(b"1")));
         assert_eq!(storage.get(b"b").unwrap(), Some(Bytes::from_static(b"2")));
     }
+
+    #[test]
+    fn leveled_l0_compaction_never_skips_nonempty_upper_levels() {
+        let dir = tempdir().unwrap();
+        let leveled_opts = LeveledCompactionOptions {
+            level_size_multiplier: 2,
+            level0_file_num_compaction_trigger: 2,
+            max_levels: 4,
+            base_level_size_mb: 1,
+        };
+        let options = LsmStorageOptions {
+            compaction_options: CompactionOptions::Leveled(leveled_opts.clone()),
+            ..LsmStorageOptions::default_for_test()
+        };
+        let storage = LsmStorageInner::open(&dir, options).unwrap();
+        let controller = LeveledCompactionController::new(leveled_opts);
+
+        let make_point_sst = |key: &[u8]| {
+            let id = storage.next_sst_id();
+            let mut builder = SsTableBuilder::new(storage.options.block_size);
+            builder
+                .add(
+                    KeySlice::for_testing_from_slice_with_ts(key, 1).as_key_slice(),
+                    b"v",
+                )
+                .unwrap();
+            let sst = Arc::new(builder.build(id, None, storage.path_of_sst(id)).unwrap());
+            (id, sst)
+        };
+        let make_range_only_sst = |start: &[u8], end: &[u8]| {
+            let id = storage.next_sst_id();
+            let mut builder = SsTableBuilder::new(storage.options.block_size);
+            builder.add_range_tombstones(vec![crate::range_tombstone::RangeTombstoneFragment {
+                start: Bytes::copy_from_slice(start),
+                end: Bytes::copy_from_slice(end),
+                covering_ts: vec![1],
+            }]);
+            let sst = Arc::new(builder.build(id, None, storage.path_of_sst(id)).unwrap());
+            (id, sst)
+        };
+
+        let (l0_a, l0_a_sst) = make_point_sst(b"a");
+        let (l0_b, l0_b_sst) = make_point_sst(b"b");
+        let (l1_id, l1_sst) = make_point_sst(b"c");
+        let (l2_id, l2_sst) = make_point_sst(b"d");
+        let (l2_ro_id, l2_ro_sst) = make_range_only_sst(b"a", b"z");
+        let (l4_id, l4_sst) = make_point_sst(b"e");
+
+        let mut base = storage.state.load().as_ref().clone();
+        base.l0_sstables = vec![l0_a, l0_b];
+        base.levels[3].1 = vec![l4_id];
+        for (id, sst) in [
+            (l0_a, l0_a_sst),
+            (l0_b, l0_b_sst),
+            (l1_id, l1_sst),
+            (l2_id, l2_sst),
+            (l2_ro_id, l2_ro_sst),
+            (l4_id, l4_sst),
+        ] {
+            base.sstables.insert(id, sst);
+        }
+
+        // Case 1: L1 non-empty (point SST) with L4 < base_level_size_mb.
+        let mut s1 = base.clone();
+        s1.levels[0].1 = vec![l1_id];
+        let t1 = controller
+            .generate_compaction_task(&s1)
+            .expect("expected L0 compaction task for case 1");
+        assert_eq!(t1.lower_level, 1);
+        assert!(!t1.is_lower_level_bottom_level);
+
+        // Case 2: L1 empty, L2 non-empty (point SST).
+        let mut s2 = base.clone();
+        s2.levels[1].1 = vec![l2_id];
+        let t2 = controller
+            .generate_compaction_task(&s2)
+            .expect("expected L0 compaction task for case 2");
+        assert_eq!(t2.lower_level, 2);
+        assert!(!t2.is_lower_level_bottom_level);
+
+        // Case 3: L1 empty, L2 holds only a range-only SST.
+        let mut s3 = base.clone();
+        s3.range_only_ssts = vec![(2, vec![l2_ro_id])];
+        let t3 = controller
+            .generate_compaction_task(&s3)
+            .expect("expected L0 compaction task for case 3");
+        assert_eq!(t3.lower_level, 2);
+        assert!(!t3.is_lower_level_bottom_level);
+
+        // Case 4: L1..L3 empty, only L4 non-empty.
+        let t4 = controller
+            .generate_compaction_task(&base)
+            .expect("expected L0 compaction task for case 4");
+        assert_eq!(t4.lower_level, 4);
+        assert!(t4.is_lower_level_bottom_level);
+    }
+
+    #[test]
+    fn leveled_l0_compaction_preserves_tombstone_and_overwrite_above_l1_when_bottom_level_populated()
+     {
+        use crate::iterators::StorageIterator;
+
+        let dir = tempdir().unwrap();
+        let options = LsmStorageOptions {
+            compaction_options: CompactionOptions::Leveled(LeveledCompactionOptions {
+                level_size_multiplier: 2,
+                level0_file_num_compaction_trigger: 2,
+                max_levels: 4,
+                base_level_size_mb: 1,
+            }),
+            target_sst_size: 4096,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let storage = LsmStorageInner::open(&dir, options).unwrap();
+
+        // Populate older SSTs via normal puts/flushes so MVCC timestamps stay
+        // strictly ordered, then place them at L1 and L4 (< 1 MiB bottom).
+        storage.put(b"k_del", b"v1").unwrap();
+        storage.put(b"k_upd", b"old").unwrap();
+        flush_memtable_for_test(&storage);
+        storage.put(b"k_bot", b"bot").unwrap();
+        flush_memtable_for_test(&storage);
+
+        {
+            let mut snapshot = storage.state.load().as_ref().clone();
+            assert_eq!(snapshot.l0_sstables.len(), 2);
+            let bot_sst_id = snapshot.l0_sstables.remove(0); // newest: k_bot
+            let l1_sst_id = snapshot.l0_sstables.remove(0); // oldest: k_del, k_upd
+            snapshot.levels[0].1 = vec![l1_sst_id];
+            snapshot.levels[3].1 = vec![bot_sst_id];
+            storage.state.store(Arc::new(snapshot));
+        }
+
+        // Flush two newer L0 SSTs: a tombstone for k_del and an overwrite for k_upd.
+        storage.delete(b"k_del").unwrap();
+        flush_memtable_for_test(&storage);
+        storage.put(b"k_upd", b"new").unwrap();
+        flush_memtable_for_test(&storage);
+
+        let task = storage
+            .compaction_controller
+            .generate_compaction_task(storage.state.load().as_ref())
+            .expect("expected leveled L0 compaction task");
+        match &task {
+            CompactionTask::Leveled(t) => {
+                assert_eq!(t.upper_level, None);
+                assert_eq!(t.lower_level, 1);
+                assert!(!t.is_lower_level_bottom_level);
+            }
+            other => panic!("expected Leveled compaction task, got {other:?}"),
+        }
+
+        let dump_all = || {
+            let mut items = Vec::new();
+            let mut iter = storage
+                .scan(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded)
+                .unwrap();
+            while iter.is_valid() {
+                items.push((iter.key().to_vec(), iter.value().to_vec()));
+                iter.next().unwrap();
+            }
+            items
+        };
+        let expected = vec![
+            (b"k_bot".to_vec(), b"bot".to_vec()),
+            (b"k_upd".to_vec(), b"new".to_vec()),
+        ];
+
+        assert!(matches!(
+            storage.trigger_compaction().unwrap(),
+            CompactionTriggerOutcome::Submitted
+        ));
+        assert_eq!(storage.get(b"k_del").unwrap(), None);
+        assert_eq!(
+            storage.get(b"k_upd").unwrap(),
+            Some(Bytes::from_static(b"new"))
+        );
+        assert_eq!(
+            storage.get(b"k_bot").unwrap(),
+            Some(Bytes::from_static(b"bot"))
+        );
+        assert_eq!(dump_all(), expected);
+
+        for _ in 0..16 {
+            if !matches!(
+                storage.trigger_compaction().unwrap(),
+                CompactionTriggerOutcome::Submitted
+            ) {
+                break;
+            }
+        }
+        storage.force_full_compaction().unwrap();
+        assert_eq!(storage.get(b"k_del").unwrap(), None);
+        assert_eq!(
+            storage.get(b"k_upd").unwrap(),
+            Some(Bytes::from_static(b"new"))
+        );
+        assert_eq!(
+            storage.get(b"k_bot").unwrap(),
+            Some(Bytes::from_static(b"bot"))
+        );
+        assert_eq!(dump_all(), expected);
+    }
 }
