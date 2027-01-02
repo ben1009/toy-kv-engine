@@ -1,0 +1,1430 @@
+{
+  "perf_hotpath_10s_r1_T10": {
+    "run_id": "perf_hotpath_10s_r1_T10",
+    "stat_s": 2,
+    "rec_s": 4,
+    "samples": "23K",
+    "stat": {
+      "task-clock": 21302.7,
+      "cpu-clock": 21177.46,
+      "context-switches": 369818.0,
+      "cpu-migrations": 1826.0,
+      "page-faults": 232478.0,
+      "seconds": 2.003130017
+    },
+    "tokio_buckets_pct": {
+      "other": 32.39,
+      "tokio_runtime": 5.64,
+      "locks_parking_lot": 4.68,
+      "blake3": 4.23,
+      "allocator": 4.07,
+      "memtable_skiplist": 3.91,
+      "mvcc_sequencer": 1.72,
+      "ledger_admission": 1.59,
+      "io_syscall": 0.94
+    },
+    "top_tokio_symbols": [
+      {
+        "pct": 3.81,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "blake3",
+        "symbol": "_blake3_compress_in_place_avx512                                                                                                                                                    "
+      },
+      {
+        "pct": 3.26,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "memtable_skiplist",
+        "symbol": "<crossbeam_skiplist::base::SkipList<bytes::bytes::Bytes, bytes::bytes::Bytes>>::search_position::<bytes::bytes::Bytes>                                                              "
+      },
+      {
+        "pct": 2.94,
+        "comm": "tokio-rt-worker",
+        "dso": "[kernel.kallsyms]",
+        "bucket": "other",
+        "symbol": "_raw_spin_unlock_irqrestore                                                                                                                                                         "
+      },
+      {
+        "pct": 2.75,
+        "comm": "tokio-rt-worker",
+        "dso": "[kernel.kallsyms]",
+        "bucket": "other",
+        "symbol": "finish_task_switch.isra.0                                                                                                                                                           "
+      },
+      {
+        "pct": 2.56,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "<kv_engine::lsm_storage::LsmStorageInner>::write_point_put_native_owned::{closure#0}                                                                                                "
+      },
+      {
+        "pct": 2.13,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "bucket": "other",
+        "symbol": "0x000000000019838d                                                                                                                                                                  "
+      },
+      {
+        "pct": 1.92,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "locks_parking_lot",
+        "symbol": "<parking_lot::raw_mutex::RawMutex>::lock_slow                                                                                                                                       "
+      },
+      {
+        "pct": 1.73,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "<kv_engine::lsm_storage::KvEngine>::put_async::{closure#0}                                                                                                                          "
+      },
+      {
+        "pct": 1.67,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "tokio_runtime",
+        "symbol": "<tokio::sync::notify::NotifiedProject>::poll_notified                                                                                                                               "
+      },
+      {
+        "pct": 1.64,
+        "comm": "tokio-rt-worker",
+        "dso": "[kernel.kallsyms]",
+        "bucket": "other",
+        "symbol": "__schedule                                                                                                                                                                          "
+      },
+      {
+        "pct": 1.46,
+        "comm": "tokio-rt-worker",
+        "dso": "[vdso]",
+        "bucket": "other",
+        "symbol": "0x000000000000099a                                                                                                                                                                  "
+      },
+      {
+        "pct": 1.33,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "bucket": "allocator",
+        "symbol": "malloc                                                                                                                                                                              "
+      },
+      {
+        "pct": 1.06,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "mvcc_sequencer",
+        "symbol": "<kv_engine::mvcc::LsmMvccInner>::publish_commit_ts_async::{closure#0}                                                                                                               "
+      },
+      {
+        "pct": 1.05,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "<kv_engine::future_ext::InlineOrDetach<<kv_engine::lsm_storage::KvEngine>::put_async::{closure#0}::{closure#0}> as core::future::future::Future>::poll                              "
+      },
+      {
+        "pct": 1.05,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "allocator",
+        "symbol": "<std::thread::local::LocalKey<core::cell::RefCell<alloc::vec::Vec<u8>>>>::with::<<kv_engine::mem_table::MemTable>::publish_raw_batch_owned<[(bytes::bytes::Bytes, bytes::bytes::Byte"
+      },
+      {
+        "pct": 1.01,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "<kv_engine::wal::v8::parallel::WalV8AsyncDurabilityWaiter as core::future::future::Future>::poll                                                                                    "
+      },
+      {
+        "pct": 0.94,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "locks_parking_lot",
+        "symbol": "<std::sys::sync::mutex::futex::Mutex>::lock_contended                                                                                                                               "
+      },
+      {
+        "pct": 0.81,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "<kv_engine::wal::v8::leader::WalV8FrameJob>::finish_with_point_direct_frame_and_phases                                                                                              "
+      },
+      {
+        "pct": 0.8,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "crc32fast::baseline::update_fast_16                                                                                                                                                 "
+      },
+      {
+        "pct": 0.76,
+        "comm": "tokio-rt-worker",
+        "dso": "[kernel.kallsyms]",
+        "bucket": "io_syscall",
+        "symbol": "do_syscall_64                                                                                                                                                                       "
+      },
+      {
+        "pct": 0.64,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "<kv_engine::wal::v8::multi_lane::MultiLaneV8Wal>::select_lane_from                                                                                                                  "
+      },
+      {
+        "pct": 0.62,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "tokio_runtime",
+        "symbol": "<tokio::sync::batch_semaphore::Acquire as core::future::future::Future>::poll                                                                                                       "
+      },
+      {
+        "pct": 0.57,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "<kv_engine::lsm_storage::write_gate::ActiveMemtableGate>::read_async::{closure#0}                                                                                                   "
+      },
+      {
+        "pct": 0.56,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "bucket": "other",
+        "symbol": "0x00000000001a1313                                                                                                                                                                  "
+      },
+      {
+        "pct": 0.55,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "<kv_engine::wal::v8::parallel::WalV8ParallelCoordinator>::admit_single_validated_inner::<fn(kv_engine::wal::v8::prepare::WalV8BatchAssignment) -> core::result::Result<(), anyhow::E"
+      },
+      {
+        "pct": 0.53,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "write_perf::run_wal_async_point::{closure#3}::{closure#0}                                                                                                                           "
+      },
+      {
+        "pct": 0.53,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "tokio_runtime",
+        "symbol": "<tokio::sync::batch_semaphore::Semaphore>::add_permits_locked                                                                                                                       "
+      },
+      {
+        "pct": 0.52,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "tokio_runtime",
+        "symbol": "<tokio::sync::notify::NotifiedProject>::drop_notified                                                                                                                               "
+      },
+      {
+        "pct": 0.47,
+        "comm": "tokio-rt-worker",
+        "dso": "[kernel.kallsyms]",
+        "bucket": "other",
+        "symbol": "do_user_addr_fault                                                                                                                                                                  "
+      },
+      {
+        "pct": 0.47,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "bucket": "allocator",
+        "symbol": "realloc                                                                                                                                                                             "
+      }
+    ],
+    "record_stderr": "[ perf record: Woken up 18 times to write data ]\n[ perf record: Captured and wrote 5.115 MB /home/tester/bench-results/z3-v9-expa-cpu-attr/perf_perf_hotpath_10s_r1_T10.data (23421 samples) ]"
+  },
+  "perf_hotpath_10s_r1_T16": {
+    "run_id": "perf_hotpath_10s_r1_T16",
+    "stat_s": 2,
+    "rec_s": 4,
+    "samples": "27K",
+    "stat": {
+      "task-clock": 28034.82,
+      "cpu-clock": 27771.44,
+      "context-switches": 711897.0,
+      "cpu-migrations": 15110.0,
+      "page-faults": 229606.0,
+      "seconds": 2.0036098
+    },
+    "tokio_buckets_pct": {
+      "other": 37.35,
+      "locks_parking_lot": 8.59,
+      "tokio_runtime": 6.55,
+      "allocator": 4.25,
+      "blake3": 3.82,
+      "memtable_skiplist": 3.64,
+      "mvcc_sequencer": 1.89,
+      "io_syscall": 1.58,
+      "ledger_admission": 1.31
+    },
+    "top_tokio_symbols": [
+      {
+        "pct": 4.94,
+        "comm": "tokio-rt-worker",
+        "dso": "[kernel.kallsyms]",
+        "bucket": "other",
+        "symbol": "_raw_spin_unlock_irqrestore                                                                                                                                                         "
+      },
+      {
+        "pct": 4.84,
+        "comm": "tokio-rt-worker",
+        "dso": "[kernel.kallsyms]",
+        "bucket": "other",
+        "symbol": "finish_task_switch.isra.0                                                                                                                                                           "
+      },
+      {
+        "pct": 3.5,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "blake3",
+        "symbol": "_blake3_compress_in_place_avx512                                                                                                                                                    "
+      },
+      {
+        "pct": 2.97,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "memtable_skiplist",
+        "symbol": "<crossbeam_skiplist::base::SkipList<bytes::bytes::Bytes, bytes::bytes::Bytes>>::search_position::<bytes::bytes::Bytes>                                                              "
+      },
+      {
+        "pct": 2.96,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "locks_parking_lot",
+        "symbol": "<parking_lot::raw_mutex::RawMutex>::lock_slow                                                                                                                                       "
+      },
+      {
+        "pct": 2.63,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "<kv_engine::lsm_storage::LsmStorageInner>::write_point_put_native_owned::{closure#0}                                                                                                "
+      },
+      {
+        "pct": 2.33,
+        "comm": "tokio-rt-worker",
+        "dso": "[kernel.kallsyms]",
+        "bucket": "other",
+        "symbol": "__schedule                                                                                                                                                                          "
+      },
+      {
+        "pct": 2.28,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "tokio_runtime",
+        "symbol": "<tokio::sync::notify::NotifiedProject>::poll_notified                                                                                                                               "
+      },
+      {
+        "pct": 2.22,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "locks_parking_lot",
+        "symbol": "<std::sys::sync::mutex::futex::Mutex>::lock_contended                                                                                                                               "
+      },
+      {
+        "pct": 1.99,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "bucket": "other",
+        "symbol": "0x000000000019838d                                                                                                                                                                  "
+      },
+      {
+        "pct": 1.59,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "<kv_engine::lsm_storage::KvEngine>::put_async::{closure#0}                                                                                                                          "
+      },
+      {
+        "pct": 1.54,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "bucket": "allocator",
+        "symbol": "malloc                                                                                                                                                                              "
+      },
+      {
+        "pct": 1.51,
+        "comm": "tokio-rt-worker",
+        "dso": "[kernel.kallsyms]",
+        "bucket": "other",
+        "symbol": "__pv_queued_spin_lock_slowpath                                                                                                                                                      "
+      },
+      {
+        "pct": 1.27,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "mvcc_sequencer",
+        "symbol": "<kv_engine::mvcc::LsmMvccInner>::publish_commit_ts_async::{closure#0}                                                                                                               "
+      },
+      {
+        "pct": 1.26,
+        "comm": "tokio-rt-worker",
+        "dso": "[vdso]",
+        "bucket": "other",
+        "symbol": "0x000000000000099a                                                                                                                                                                  "
+      },
+      {
+        "pct": 1.14,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "allocator",
+        "symbol": "<std::thread::local::LocalKey<core::cell::RefCell<alloc::vec::Vec<u8>>>>::with::<<kv_engine::mem_table::MemTable>::publish_raw_batch_owned<[(bytes::bytes::Bytes, bytes::bytes::Byte"
+      },
+      {
+        "pct": 1.08,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "<kv_engine::future_ext::InlineOrDetach<<kv_engine::lsm_storage::KvEngine>::put_async::{closure#0}::{closure#0}> as core::future::future::Future>::poll                              "
+      },
+      {
+        "pct": 1.02,
+        "comm": "tokio-rt-worker",
+        "dso": "[kernel.kallsyms]",
+        "bucket": "io_syscall",
+        "symbol": "do_syscall_64                                                                                                                                                                       "
+      },
+      {
+        "pct": 0.85,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "<kv_engine::wal::v8::parallel::WalV8AsyncDurabilityWaiter as core::future::future::Future>::poll                                                                                    "
+      },
+      {
+        "pct": 0.77,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "locks_parking_lot",
+        "symbol": "<parking_lot_core::word_lock::WordLock>::lock_slow                                                                                                                                  "
+      },
+      {
+        "pct": 0.76,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "tokio_runtime",
+        "symbol": "<tokio::sync::notify::NotifiedProject>::drop_notified                                                                                                                               "
+      },
+      {
+        "pct": 0.74,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "write_perf::run_wal_async_point::{closure#3}::{closure#0}                                                                                                                           "
+      },
+      {
+        "pct": 0.67,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "crc32fast::baseline::update_fast_16                                                                                                                                                 "
+      },
+      {
+        "pct": 0.62,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "<kv_engine::wal::v8::leader::WalV8FrameJob>::finish_with_point_direct_frame_and_phases                                                                                              "
+      },
+      {
+        "pct": 0.56,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "bucket": "io_syscall",
+        "symbol": "syscall                                                                                                                                                                             "
+      },
+      {
+        "pct": 0.55,
+        "comm": "tokio-rt-worker",
+        "dso": "[kernel.kallsyms]",
+        "bucket": "locks_parking_lot",
+        "symbol": "futex_wake                                                                                                                                                                          "
+      },
+      {
+        "pct": 0.54,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "<kv_engine::wal::v8::parallel::WalV8ParallelCoordinator>::admit_single_validated_inner::<fn(kv_engine::wal::v8::prepare::WalV8BatchAssignment) -> core::result::Result<(), anyhow::E"
+      },
+      {
+        "pct": 0.51,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "tokio_runtime",
+        "symbol": "<tokio::sync::batch_semaphore::Acquire as core::future::future::Future>::poll                                                                                                       "
+      },
+      {
+        "pct": 0.49,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "tokio_runtime",
+        "symbol": "<tokio::sync::batch_semaphore::Semaphore>::add_permits_locked                                                                                                                       "
+      },
+      {
+        "pct": 0.49,
+        "comm": "tokio-rt-worker",
+        "dso": "[kernel.kallsyms]",
+        "bucket": "other",
+        "symbol": "do_user_addr_fault                                                                                                                                                                  "
+      }
+    ],
+    "record_stderr": "[ perf record: Woken up 43 times to write data ]\n[ perf record: Captured and wrote 6.344 MB /home/tester/bench-results/z3-v9-expa-cpu-attr/perf_perf_hotpath_10s_r1_T16.data (27537 samples) ]"
+  },
+  "perf_hotpath_10s_r1_T20": {
+    "run_id": "perf_hotpath_10s_r1_T20",
+    "stat_s": 2,
+    "rec_s": 4,
+    "samples": "27K",
+    "stat": {
+      "task-clock": 28213.19,
+      "cpu-clock": 27796.97,
+      "context-switches": 1048605.0,
+      "cpu-migrations": 104520.0,
+      "page-faults": 183847.0,
+      "seconds": 2.003832329
+    },
+    "tokio_buckets_pct": {
+      "other": 41.19,
+      "locks_parking_lot": 10.78,
+      "tokio_runtime": 6.23,
+      "allocator": 3.38,
+      "memtable_skiplist": 3.29,
+      "blake3": 3.11,
+      "mvcc_sequencer": 2.15,
+      "io_syscall": 2.14,
+      "ledger_admission": 0.89
+    },
+    "top_tokio_symbols": [
+      {
+        "pct": 7.6,
+        "comm": "tokio-rt-worker",
+        "dso": "[kernel.kallsyms]",
+        "bucket": "other",
+        "symbol": "finish_task_switch.isra.0                                                                                                                                                           "
+      },
+      {
+        "pct": 7.38,
+        "comm": "tokio-rt-worker",
+        "dso": "[kernel.kallsyms]",
+        "bucket": "other",
+        "symbol": "_raw_spin_unlock_irqrestore                                                                                                                                                         "
+      },
+      {
+        "pct": 3.92,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "locks_parking_lot",
+        "symbol": "<parking_lot::raw_mutex::RawMutex>::lock_slow                                                                                                                                       "
+      },
+      {
+        "pct": 2.82,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "blake3",
+        "symbol": "_blake3_compress_in_place_avx512                                                                                                                                                    "
+      },
+      {
+        "pct": 2.78,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "memtable_skiplist",
+        "symbol": "<crossbeam_skiplist::base::SkipList<bytes::bytes::Bytes, bytes::bytes::Bytes>>::search_position::<bytes::bytes::Bytes>                                                              "
+      },
+      {
+        "pct": 2.5,
+        "comm": "tokio-rt-worker",
+        "dso": "[kernel.kallsyms]",
+        "bucket": "other",
+        "symbol": "__schedule                                                                                                                                                                          "
+      },
+      {
+        "pct": 2.45,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "<kv_engine::lsm_storage::LsmStorageInner>::write_point_put_native_owned::{closure#0}                                                                                                "
+      },
+      {
+        "pct": 2.0,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "tokio_runtime",
+        "symbol": "<tokio::sync::notify::NotifiedProject>::poll_notified                                                                                                                               "
+      },
+      {
+        "pct": 1.93,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "locks_parking_lot",
+        "symbol": "<std::sys::sync::mutex::futex::Mutex>::lock_contended                                                                                                                               "
+      },
+      {
+        "pct": 1.83,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "bucket": "other",
+        "symbol": "0x000000000019838d                                                                                                                                                                  "
+      },
+      {
+        "pct": 1.68,
+        "comm": "tokio-rt-worker",
+        "dso": "[kernel.kallsyms]",
+        "bucket": "other",
+        "symbol": "__pv_queued_spin_lock_slowpath                                                                                                                                                      "
+      },
+      {
+        "pct": 1.6,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "mvcc_sequencer",
+        "symbol": "<kv_engine::mvcc::LsmMvccInner>::publish_commit_ts_async::{closure#0}                                                                                                               "
+      },
+      {
+        "pct": 1.54,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "<kv_engine::lsm_storage::KvEngine>::put_async::{closure#0}                                                                                                                          "
+      },
+      {
+        "pct": 1.34,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "locks_parking_lot",
+        "symbol": "<parking_lot_core::word_lock::WordLock>::lock_slow                                                                                                                                  "
+      },
+      {
+        "pct": 1.26,
+        "comm": "tokio-rt-worker",
+        "dso": "[kernel.kallsyms]",
+        "bucket": "io_syscall",
+        "symbol": "do_syscall_64                                                                                                                                                                       "
+      },
+      {
+        "pct": 1.2,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "bucket": "allocator",
+        "symbol": "malloc                                                                                                                                                                              "
+      },
+      {
+        "pct": 1.18,
+        "comm": "tokio-rt-worker",
+        "dso": "[vdso]",
+        "bucket": "other",
+        "symbol": "0x000000000000099a                                                                                                                                                                  "
+      },
+      {
+        "pct": 1.06,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "<kv_engine::future_ext::InlineOrDetach<<kv_engine::lsm_storage::KvEngine>::put_async::{closure#0}::{closure#0}> as core::future::future::Future>::poll                              "
+      },
+      {
+        "pct": 0.89,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "allocator",
+        "symbol": "<std::thread::local::LocalKey<core::cell::RefCell<alloc::vec::Vec<u8>>>>::with::<<kv_engine::mem_table::MemTable>::publish_raw_batch_owned<[(bytes::bytes::Bytes, bytes::bytes::Byte"
+      },
+      {
+        "pct": 0.88,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "bucket": "io_syscall",
+        "symbol": "syscall                                                                                                                                                                             "
+      },
+      {
+        "pct": 0.83,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "<kv_engine::wal::v8::parallel::WalV8AsyncDurabilityWaiter as core::future::future::Future>::poll                                                                                    "
+      },
+      {
+        "pct": 0.74,
+        "comm": "tokio-rt-worker",
+        "dso": "[kernel.kallsyms]",
+        "bucket": "locks_parking_lot",
+        "symbol": "futex_wake                                                                                                                                                                          "
+      },
+      {
+        "pct": 0.73,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "crc32fast::baseline::update_fast_16                                                                                                                                                 "
+      },
+      {
+        "pct": 0.69,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "bucket": "other",
+        "symbol": "__sched_yield                                                                                                                                                                       "
+      },
+      {
+        "pct": 0.68,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "<kv_engine::wal::v8::leader::WalV8FrameJob>::finish_with_point_direct_frame_and_phases                                                                                              "
+      },
+      {
+        "pct": 0.68,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "locks_parking_lot",
+        "symbol": "<parking_lot::raw_mutex::RawMutex>::unlock_slow                                                                                                                                     "
+      },
+      {
+        "pct": 0.64,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "tokio_runtime",
+        "symbol": "<tokio::sync::notify::NotifiedProject>::drop_notified                                                                                                                               "
+      },
+      {
+        "pct": 0.56,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "write_perf::run_wal_async_point::{closure#3}::{closure#0}                                                                                                                           "
+      },
+      {
+        "pct": 0.53,
+        "comm": "tokio-rt-worker",
+        "dso": "[kernel.kallsyms]",
+        "bucket": "other",
+        "symbol": "do_sched_yield                                                                                                                                                                      "
+      },
+      {
+        "pct": 0.48,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "<kv_engine::wal::v8::multi_lane::MultiLaneV8Wal>::select_lane_from                                                                                                                  "
+      }
+    ],
+    "record_stderr": "[ perf record: Woken up 40 times to write data ]\n[ perf record: Captured and wrote 6.562 MB /home/tester/bench-results/z3-v9-expa-cpu-attr/perf_perf_hotpath_10s_r1_T20.data (27555 samples) ]"
+  },
+  "perf_full_30s_r1_T10": {
+    "run_id": "perf_full_30s_r1_T10",
+    "stat_s": 4,
+    "rec_s": 10,
+    "samples": "60K",
+    "stat": {
+      "task-clock": 52916.64,
+      "cpu-clock": 52656.17,
+      "context-switches": 722391.0,
+      "cpu-migrations": 10779.0,
+      "page-faults": 523280.0,
+      "seconds": 4.00824216
+    },
+    "tokio_buckets_pct": {
+      "other": 36.13,
+      "tokio_runtime": 5.39,
+      "memtable_skiplist": 4.57,
+      "blake3": 4.02,
+      "locks_parking_lot": 4.02,
+      "allocator": 3.28,
+      "mvcc_sequencer": 1.71,
+      "ledger_admission": 1.41,
+      "io_syscall": 0.85
+    },
+    "top_tokio_symbols": [
+      {
+        "pct": 3.6,
+        "comm": "tokio-rt-worker",
+        "dso": "[kernel.kallsyms]",
+        "bucket": "other",
+        "symbol": "_raw_spin_unlock_irqrestore                                                                                                                                                         "
+      },
+      {
+        "pct": 3.52,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "blake3",
+        "symbol": "_blake3_compress_in_place_avx512                                                                                                                                                    "
+      },
+      {
+        "pct": 3.25,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "memtable_skiplist",
+        "symbol": "<crossbeam_skiplist::base::SkipList<bytes::bytes::Bytes, bytes::bytes::Bytes>>::search_position::<bytes::bytes::Bytes>                                                              "
+      },
+      {
+        "pct": 2.94,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "bucket": "other",
+        "symbol": "0x000000000019838d                                                                                                                                                                  "
+      },
+      {
+        "pct": 2.26,
+        "comm": "tokio-rt-worker",
+        "dso": "[kernel.kallsyms]",
+        "bucket": "other",
+        "symbol": "finish_task_switch.isra.0                                                                                                                                                           "
+      },
+      {
+        "pct": 1.91,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "sha2::sha256::x86::digest_blocks                                                                                                                                                    "
+      },
+      {
+        "pct": 1.87,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "<kv_engine::lsm_storage::LsmStorageInner>::write_point_put_native_owned::{closure#0}                                                                                                "
+      },
+      {
+        "pct": 1.8,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "<kv_engine::lsm_storage::KvEngine>::put_async::{closure#0}                                                                                                                          "
+      },
+      {
+        "pct": 1.75,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "locks_parking_lot",
+        "symbol": "<parking_lot::raw_mutex::RawMutex>::lock_slow                                                                                                                                       "
+      },
+      {
+        "pct": 1.57,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "tokio_runtime",
+        "symbol": "<tokio::sync::notify::NotifiedProject>::poll_notified                                                                                                                               "
+      },
+      {
+        "pct": 1.37,
+        "comm": "tokio-rt-worker",
+        "dso": "[vdso]",
+        "bucket": "other",
+        "symbol": "0x000000000000099a                                                                                                                                                                  "
+      },
+      {
+        "pct": 1.28,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "bucket": "allocator",
+        "symbol": "malloc                                                                                                                                                                              "
+      },
+      {
+        "pct": 1.27,
+        "comm": "tokio-rt-worker",
+        "dso": "[kernel.kallsyms]",
+        "bucket": "other",
+        "symbol": "__schedule                                                                                                                                                                          "
+      },
+      {
+        "pct": 1.02,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "allocator",
+        "symbol": "<std::thread::local::LocalKey<core::cell::RefCell<alloc::vec::Vec<u8>>>>::with::<<kv_engine::mem_table::MemTable>::publish_raw_batch_owned<[(bytes::bytes::Bytes, bytes::bytes::Byte"
+      },
+      {
+        "pct": 1.02,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "<kv_engine::future_ext::InlineOrDetach<<kv_engine::lsm_storage::KvEngine>::put_async::{closure#0}::{closure#0}> as core::future::future::Future>::poll                              "
+      },
+      {
+        "pct": 1.0,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "locks_parking_lot",
+        "symbol": "<std::sys::sync::mutex::futex::Mutex>::lock_contended                                                                                                                               "
+      },
+      {
+        "pct": 0.9,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "mvcc_sequencer",
+        "symbol": "<kv_engine::mvcc::LsmMvccInner>::publish_commit_ts_async::{closure#0}                                                                                                               "
+      },
+      {
+        "pct": 0.87,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "<kv_engine::wal::v8::parallel::WalV8AsyncDurabilityWaiter as core::future::future::Future>::poll                                                                                    "
+      },
+      {
+        "pct": 0.8,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "<kv_engine::wal::v8::leader::WalV8FrameJob>::finish_with_point_direct_frame_and_phases                                                                                              "
+      },
+      {
+        "pct": 0.76,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "crc32fast::baseline::update_fast_16                                                                                                                                                 "
+      },
+      {
+        "pct": 0.72,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "bucket": "other",
+        "symbol": "0x00000000000a9a61                                                                                                                                                                  "
+      },
+      {
+        "pct": 0.68,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "tokio_runtime",
+        "symbol": "<tokio::sync::batch_semaphore::Semaphore>::add_permits_locked                                                                                                                       "
+      },
+      {
+        "pct": 0.67,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "tokio_runtime",
+        "symbol": "<tokio::sync::batch_semaphore::Acquire as core::future::future::Future>::poll                                                                                                       "
+      },
+      {
+        "pct": 0.66,
+        "comm": "tokio-rt-worker",
+        "dso": "[kernel.kallsyms]",
+        "bucket": "io_syscall",
+        "symbol": "do_syscall_64                                                                                                                                                                       "
+      },
+      {
+        "pct": 0.63,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "bucket": "other",
+        "symbol": "0x00000000001a1313                                                                                                                                                                  "
+      },
+      {
+        "pct": 0.58,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "bucket": "other",
+        "symbol": "0x00000000000a9a06                                                                                                                                                                  "
+      },
+      {
+        "pct": 0.57,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "memtable_skiplist",
+        "symbol": "<crossbeam_skiplist::base::RefEntry<bytes::bytes::Bytes, bytes::bytes::Bytes>>::next                                                                                                "
+      },
+      {
+        "pct": 0.54,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "bucket": "other",
+        "symbol": "0x00000000000abe98                                                                                                                                                                  "
+      },
+      {
+        "pct": 0.54,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "<kv_engine::wal::v8::parallel::WalV8ParallelCoordinator>::admit_single_validated_inner::<fn(kv_engine::wal::v8::prepare::WalV8BatchAssignment) -> core::result::Result<(), anyhow::E"
+      },
+      {
+        "pct": 0.53,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "bucket": "other",
+        "symbol": "0x00000000000a99dd                                                                                                                                                                  "
+      }
+    ],
+    "record_stderr": "Ignored open failure for pid 32769\nWARNING: Ignored open failure for pid 32772\nWARNING: Ignored open failure for pid 32775\nWARNING: Ignored open failure for pid 32777\nWARNING: Ignored open failure for pid 32782\n[ perf record: Woken up 169 times to write data ]\n[ perf record: Captured and wrote 13.265 MB /home/tester/bench-results/z3-v9-expa-cpu-attr/perf_perf_full_30s_r1_T10.data (60705 samples) ]"
+  },
+  "perf_full_30s_r1_T16": {
+    "run_id": "perf_full_30s_r1_T16",
+    "stat_s": 4,
+    "rec_s": 10,
+    "samples": "72K",
+    "stat": {
+      "task-clock": 59741.3,
+      "cpu-clock": 59210.03,
+      "context-switches": 1395753.0,
+      "cpu-migrations": 67294.0,
+      "page-faults": 469829.0,
+      "seconds": 4.007510727
+    },
+    "tokio_buckets_pct": {
+      "other": 36.11,
+      "locks_parking_lot": 6.67,
+      "tokio_runtime": 5.68,
+      "memtable_skiplist": 3.58,
+      "blake3": 3.03,
+      "allocator": 2.92,
+      "mvcc_sequencer": 1.65,
+      "io_syscall": 1.32,
+      "ledger_admission": 0.89
+    },
+    "top_tokio_symbols": [
+      {
+        "pct": 4.89,
+        "comm": "tokio-rt-worker",
+        "dso": "[kernel.kallsyms]",
+        "bucket": "other",
+        "symbol": "_raw_spin_unlock_irqrestore                                                                                                                                                         "
+      },
+      {
+        "pct": 4.29,
+        "comm": "tokio-rt-worker",
+        "dso": "[kernel.kallsyms]",
+        "bucket": "other",
+        "symbol": "finish_task_switch.isra.0                                                                                                                                                           "
+      },
+      {
+        "pct": 2.69,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "blake3",
+        "symbol": "_blake3_compress_in_place_avx512                                                                                                                                                    "
+      },
+      {
+        "pct": 2.65,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "memtable_skiplist",
+        "symbol": "<crossbeam_skiplist::base::SkipList<bytes::bytes::Bytes, bytes::bytes::Bytes>>::search_position::<bytes::bytes::Bytes>                                                              "
+      },
+      {
+        "pct": 2.47,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "locks_parking_lot",
+        "symbol": "<parking_lot::raw_mutex::RawMutex>::lock_slow                                                                                                                                       "
+      },
+      {
+        "pct": 2.16,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "bucket": "other",
+        "symbol": "0x000000000019838d                                                                                                                                                                  "
+      },
+      {
+        "pct": 2.0,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "<kv_engine::lsm_storage::LsmStorageInner>::write_point_put_native_owned::{closure#0}                                                                                                "
+      },
+      {
+        "pct": 1.88,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "tokio_runtime",
+        "symbol": "<tokio::sync::notify::NotifiedProject>::poll_notified                                                                                                                               "
+      },
+      {
+        "pct": 1.75,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "locks_parking_lot",
+        "symbol": "<std::sys::sync::mutex::futex::Mutex>::lock_contended                                                                                                                               "
+      },
+      {
+        "pct": 1.74,
+        "comm": "tokio-rt-worker",
+        "dso": "[kernel.kallsyms]",
+        "bucket": "other",
+        "symbol": "__schedule                                                                                                                                                                          "
+      },
+      {
+        "pct": 1.52,
+        "comm": "tokio-rt-worker",
+        "dso": "[kernel.kallsyms]",
+        "bucket": "other",
+        "symbol": "__pv_queued_spin_lock_slowpath                                                                                                                                                      "
+      },
+      {
+        "pct": 1.5,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "sha2::sha256::x86::digest_blocks                                                                                                                                                    "
+      },
+      {
+        "pct": 1.49,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "<kv_engine::lsm_storage::KvEngine>::put_async::{closure#0}                                                                                                                          "
+      },
+      {
+        "pct": 1.2,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "mvcc_sequencer",
+        "symbol": "<kv_engine::mvcc::LsmMvccInner>::publish_commit_ts_async::{closure#0}                                                                                                               "
+      },
+      {
+        "pct": 1.14,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "bucket": "allocator",
+        "symbol": "malloc                                                                                                                                                                              "
+      },
+      {
+        "pct": 0.96,
+        "comm": "tokio-rt-worker",
+        "dso": "[vdso]",
+        "bucket": "other",
+        "symbol": "0x000000000000099a                                                                                                                                                                  "
+      },
+      {
+        "pct": 0.9,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "<kv_engine::future_ext::InlineOrDetach<<kv_engine::lsm_storage::KvEngine>::put_async::{closure#0}::{closure#0}> as core::future::future::Future>::poll                              "
+      },
+      {
+        "pct": 0.83,
+        "comm": "tokio-rt-worker",
+        "dso": "[kernel.kallsyms]",
+        "bucket": "io_syscall",
+        "symbol": "do_syscall_64                                                                                                                                                                       "
+      },
+      {
+        "pct": 0.82,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "allocator",
+        "symbol": "<std::thread::local::LocalKey<core::cell::RefCell<alloc::vec::Vec<u8>>>>::with::<<kv_engine::mem_table::MemTable>::publish_raw_batch_owned<[(bytes::bytes::Bytes, bytes::bytes::Byte"
+      },
+      {
+        "pct": 0.75,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "<kv_engine::wal::v8::parallel::WalV8AsyncDurabilityWaiter as core::future::future::Future>::poll                                                                                    "
+      },
+      {
+        "pct": 0.62,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "crc32fast::baseline::update_fast_16                                                                                                                                                 "
+      },
+      {
+        "pct": 0.61,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "<kv_engine::wal::v8::leader::WalV8FrameJob>::finish_with_point_direct_frame_and_phases                                                                                              "
+      },
+      {
+        "pct": 0.59,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "tokio_runtime",
+        "symbol": "<tokio::sync::batch_semaphore::Acquire as core::future::future::Future>::poll                                                                                                       "
+      },
+      {
+        "pct": 0.57,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "tokio_runtime",
+        "symbol": "<tokio::sync::notify::NotifiedProject>::drop_notified                                                                                                                               "
+      },
+      {
+        "pct": 0.5,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "bucket": "other",
+        "symbol": "0x00000000000a9a61                                                                                                                                                                  "
+      },
+      {
+        "pct": 0.5,
+        "comm": "tokio-rt-worker",
+        "dso": "[kernel.kallsyms]",
+        "bucket": "locks_parking_lot",
+        "symbol": "futex_wake                                                                                                                                                                          "
+      },
+      {
+        "pct": 0.49,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "bucket": "io_syscall",
+        "symbol": "syscall                                                                                                                                                                             "
+      },
+      {
+        "pct": 0.49,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "tokio_runtime",
+        "symbol": "<tokio::sync::batch_semaphore::Semaphore>::add_permits_locked                                                                                                                       "
+      },
+      {
+        "pct": 0.46,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "<kv_engine::wal::v8::multi_lane::MultiLaneV8Wal>::select_lane_from                                                                                                                  "
+      },
+      {
+        "pct": 0.45,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "bucket": "other",
+        "symbol": "0x00000000000abe98                                                                                                                                                                  "
+      }
+    ],
+    "record_stderr": "[ perf record: Woken up 164 times to write data ]\n[ perf record: Captured and wrote 16.047 MB /home/tester/bench-results/z3-v9-expa-cpu-attr/perf_perf_full_30s_r1_T16.data (72541 samples) ]"
+  },
+  "perf_full_30s_r1_T20": {
+    "run_id": "perf_full_30s_r1_T20",
+    "stat_s": 4,
+    "rec_s": 10,
+    "samples": "63K",
+    "stat": {
+      "task-clock": 61809.34,
+      "cpu-clock": 61130.05,
+      "context-switches": 1692503.0,
+      "cpu-migrations": 203697.0,
+      "page-faults": 451559.0,
+      "seconds": 4.006953207
+    },
+    "tokio_buckets_pct": {
+      "other": 45.11,
+      "locks_parking_lot": 7.81,
+      "tokio_runtime": 7.23,
+      "memtable_skiplist": 4.03,
+      "allocator": 3.65,
+      "blake3": 3.41,
+      "io_syscall": 1.58,
+      "mvcc_sequencer": 1.49,
+      "ledger_admission": 0.99
+    },
+    "top_tokio_symbols": [
+      {
+        "pct": 6.19,
+        "comm": "tokio-rt-worker",
+        "dso": "[kernel.kallsyms]",
+        "bucket": "other",
+        "symbol": "_raw_spin_unlock_irqrestore                                                                                                                                                         "
+      },
+      {
+        "pct": 6.15,
+        "comm": "tokio-rt-worker",
+        "dso": "[kernel.kallsyms]",
+        "bucket": "other",
+        "symbol": "finish_task_switch.isra.0                                                                                                                                                           "
+      },
+      {
+        "pct": 3.0,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "blake3",
+        "symbol": "_blake3_compress_in_place_avx512                                                                                                                                                    "
+      },
+      {
+        "pct": 2.91,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "memtable_skiplist",
+        "symbol": "<crossbeam_skiplist::base::SkipList<bytes::bytes::Bytes, bytes::bytes::Bytes>>::search_position::<bytes::bytes::Bytes>                                                              "
+      },
+      {
+        "pct": 2.55,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "locks_parking_lot",
+        "symbol": "<std::sys::sync::mutex::futex::Mutex>::lock_contended                                                                                                                               "
+      },
+      {
+        "pct": 2.53,
+        "comm": "tokio-rt-worker",
+        "dso": "[kernel.kallsyms]",
+        "bucket": "other",
+        "symbol": "__pv_queued_spin_lock_slowpath                                                                                                                                                      "
+      },
+      {
+        "pct": 2.49,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "bucket": "other",
+        "symbol": "0x000000000019838d                                                                                                                                                                  "
+      },
+      {
+        "pct": 2.36,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "<kv_engine::lsm_storage::LsmStorageInner>::write_point_put_native_owned::{closure#0}                                                                                                "
+      },
+      {
+        "pct": 2.27,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "locks_parking_lot",
+        "symbol": "<parking_lot::raw_mutex::RawMutex>::lock_slow                                                                                                                                       "
+      },
+      {
+        "pct": 2.24,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "tokio_runtime",
+        "symbol": "<tokio::sync::notify::NotifiedProject>::poll_notified                                                                                                                               "
+      },
+      {
+        "pct": 1.84,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "sha2::sha256::x86::digest_blocks                                                                                                                                                    "
+      },
+      {
+        "pct": 1.76,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "<kv_engine::lsm_storage::KvEngine>::put_async::{closure#0}                                                                                                                          "
+      },
+      {
+        "pct": 1.5,
+        "comm": "tokio-rt-worker",
+        "dso": "[kernel.kallsyms]",
+        "bucket": "other",
+        "symbol": "__schedule                                                                                                                                                                          "
+      },
+      {
+        "pct": 1.44,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "bucket": "allocator",
+        "symbol": "malloc                                                                                                                                                                              "
+      },
+      {
+        "pct": 1.25,
+        "comm": "tokio-rt-worker",
+        "dso": "[vdso]",
+        "bucket": "other",
+        "symbol": "0x000000000000099a                                                                                                                                                                  "
+      },
+      {
+        "pct": 1.08,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "mvcc_sequencer",
+        "symbol": "<kv_engine::mvcc::LsmMvccInner>::publish_commit_ts_async::{closure#0}                                                                                                               "
+      },
+      {
+        "pct": 1.08,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "<kv_engine::future_ext::InlineOrDetach<<kv_engine::lsm_storage::KvEngine>::put_async::{closure#0}::{closure#0}> as core::future::future::Future>::poll                              "
+      },
+      {
+        "pct": 1.0,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "allocator",
+        "symbol": "<std::thread::local::LocalKey<core::cell::RefCell<alloc::vec::Vec<u8>>>>::with::<<kv_engine::mem_table::MemTable>::publish_raw_batch_owned<[(bytes::bytes::Bytes, bytes::bytes::Byte"
+      },
+      {
+        "pct": 0.88,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "<kv_engine::wal::v8::parallel::WalV8AsyncDurabilityWaiter as core::future::future::Future>::poll                                                                                    "
+      },
+      {
+        "pct": 0.85,
+        "comm": "tokio-rt-worker",
+        "dso": "[kernel.kallsyms]",
+        "bucket": "io_syscall",
+        "symbol": "do_syscall_64                                                                                                                                                                       "
+      },
+      {
+        "pct": 0.74,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "tokio_runtime",
+        "symbol": "<tokio::sync::notify::NotifiedProject>::drop_notified                                                                                                                               "
+      },
+      {
+        "pct": 0.73,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "bucket": "io_syscall",
+        "symbol": "syscall                                                                                                                                                                             "
+      },
+      {
+        "pct": 0.73,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "<kv_engine::wal::v8::leader::WalV8FrameJob>::finish_with_point_direct_frame_and_phases                                                                                              "
+      },
+      {
+        "pct": 0.7,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "crc32fast::baseline::update_fast_16                                                                                                                                                 "
+      },
+      {
+        "pct": 0.68,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "tokio_runtime",
+        "symbol": "<tokio::runtime::scheduler::multi_thread::worker::Context>::run                                                                                                                     "
+      },
+      {
+        "pct": 0.64,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "bucket": "other",
+        "symbol": "0x00000000000abe98                                                                                                                                                                  "
+      },
+      {
+        "pct": 0.63,
+        "comm": "tokio-rt-worker",
+        "dso": "[kernel.kallsyms]",
+        "bucket": "locks_parking_lot",
+        "symbol": "futex_wake                                                                                                                                                                          "
+      },
+      {
+        "pct": 0.57,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "tokio_runtime",
+        "symbol": "<tokio::sync::batch_semaphore::Acquire as core::future::future::Future>::poll                                                                                                       "
+      },
+      {
+        "pct": 0.57,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "other",
+        "symbol": "<kv_engine::wal::v8::multi_lane::MultiLaneV8Wal>::select_lane_from                                                                                                                  "
+      },
+      {
+        "pct": 0.55,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-bench-04a7a95b",
+        "bucket": "tokio_runtime",
+        "symbol": "<tokio::sync::batch_semaphore::Semaphore>::add_permits_locked                                                                                                                       "
+      }
+    ],
+    "record_stderr": "Ignored open failure for pid 34533\nWARNING: Ignored open failure for pid 34534\nWARNING: Ignored open failure for pid 34535\nWARNING: Ignored open failure for pid 34536\nWARNING: Ignored open failure for pid 34728\n[ perf record: Woken up 144 times to write data ]\n[ perf record: Captured and wrote 14.674 MB /home/tester/bench-results/z3-v9-expa-cpu-attr/perf_perf_full_30s_r1_T20.data (63036 samples) ]"
+  }
+}
