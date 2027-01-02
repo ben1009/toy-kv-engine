@@ -1050,7 +1050,11 @@ def execute_run(
         }
         (out_dir / "run-metadata.json").write_text(json.dumps(meta, indent=2) + "\n")
 
-        backlog_stats = compute_backlog_stats(backlog_csv_path) if backlog_csv_path is not None else {}
+        backlog_stats = (
+            compute_backlog_stats(backlog_csv_path, expected_measure_secs=measure_s)
+            if backlog_csv_path is not None
+            else {}
+        )
         out_row = {
             "run_id": run_id,
             "status": "ok",
@@ -1155,13 +1159,33 @@ def execute_run(
             print(f"WARN: post-run sync failed: {exc!r}", flush=True)
 
 
-def compute_backlog_stats(csv_path: Path) -> dict:
+def compute_backlog_stats(
+    csv_path: Path,
+    *,
+    expected_measure_secs: int | None = None,
+    max_end_gap_s: float = 1.0,
+) -> dict:
     if not csv_path.exists():
+        if expected_measure_secs is not None:
+            raise RuntimeError(
+                f"missing backlog timeline {csv_path} for measure_secs={expected_measure_secs}"
+            )
         return {"backlog_samples": 0}
     with csv_path.open("r", newline="") as f:
         rows = list(csv.DictReader(f))
     if not rows:
+        if expected_measure_secs is not None:
+            raise RuntimeError(
+                f"empty backlog timeline {csv_path} for measure_secs={expected_measure_secs}"
+            )
         return {"backlog_samples": 0}
+
+    last_elapsed_s = float(rows[-1]["elapsed_ms"]) / 1000.0
+    if expected_measure_secs is not None and last_elapsed_s < float(expected_measure_secs) - max_end_gap_s:
+        raise RuntimeError(
+            f"incomplete backlog timeline {csv_path}: last_elapsed_s={last_elapsed_s:.3f} "
+            f"< {float(expected_measure_secs) - max_end_gap_s:.3f} (measure_secs={expected_measure_secs})"
+        )
 
     def ols_mib_s(col: str, tmin_s: float) -> float | None:
         pts = [
@@ -1185,6 +1209,7 @@ def compute_backlog_stats(csv_path: Path) -> dict:
     spool_limit_mib = SPOOL_BYTES / MIB
     return {
         "backlog_samples": len(rows),
+        "backlog_last_elapsed_s": round(last_elapsed_s, 3),
         "lag_min_mib": round(min(lags), 2),
         "lag_max_mib": round(max(lags), 2),
         "lag_end_mib": round(lags[-1], 2),
