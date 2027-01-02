@@ -6,7 +6,7 @@ PR #1014 replaced `tokio::sync::Notify::notify_waiters()` with an ordered per-`c
 
 ## Executive Summary
 
-1. **Algorithmic counter targets hit 100%, but unprofiled Release TPS regressed on 3/4 cells (1/12 wins total)**:
+1. **Algorithmic counter targets hit 100%, but unprofiled Release mean TPS was lower on 4/4 cells (1/12 round wins total; `rel_full_45s T=10` was essentially flat at `−0.28%`)**:
    - **`spurious_wakeups`** dropped to **exact `0` (`0.000000`)** across all 4 Arm B `bench` runs (eliminating **6,136,140** wasted wakeups at `T=10` 45 s and **6,464,384** at `T=20` 45 s).
    - **`locks / call`** matched the theoretical projection:
      - `bench_hotpath_2s`: `T=10` `2.1600 -> 1.8991` (**−12.1%**), `T=20` `2.2654 -> 1.9290` (**−14.8%**).
@@ -16,24 +16,22 @@ PR #1014 replaced `tokio::sync::Notify::notify_waiters()` with an ordered per-`c
      - `rel_hotpath_2s T=20`: **`−8.83%`** (`390,886 -> 356,371 TPS`, 0/3 wins, P99 `+23.45%`, P99.9 `+23.09%`, Max `+13.82%`, Proc CPU `+4.81%`, Tokio CPU `+3.92%`, Tokio `vol_cs/op` `+21.1%`).
      - `rel_full_45s T=10`: **`−0.28%`** (`348,878 -> 347,913 TPS`, 1/3 wins, P99 `−6.15%`, P99.9 `+1.69%` [`51.750 -> 52.623 ms`], Max `+9.42%`, Proc CPU `−0.97%`, Tokio CPU `−1.34%`).
      - `rel_full_45s T=20`: **`−3.83%`** (`311,963 -> 300,008 TPS`, 0/3 wins, P99 `−1.98%`, P99.9 `−2.42%`, Max `+16.02%`, Proc CPU `+1.93%`, Tokio CPU `+1.23%`, Tokio `vol_cs/op` `+15.7%`).
-2. **Root-cause signal: `mvcc_publication` per-acquisition hold time rose +17.8% to +33.5%, wiping out the −17% to −20% lock-count savings**:
-   - Even with both `Waker::wake()` and `Waker::drop()` executed strictly outside `self.publication`, approximate **per-acquisition** hold time (`est_hold_ns_per_op / acq_per_op`) increased across all 4 diagnostic pairs:
-     - `bench_hotpath_2s`: `T=10` `549.7 -> 647.5 ns` (**+17.8%**), `T=20` `1,849.7 -> 2,468.6 ns` (**+33.5%**).
-     - `bench_full_45s`: `T=10` `587.9 -> 754.6 ns` (**+28.4%**), `T=20` `1,617.2 -> 2,057.3 ns` (**+27.2%**).
-   - As a result, **aggregate `mvcc_publication` hold time per op rose across all 4 pairs** (`+3.5%`, `+13.7%`, `+6.7%`, `+2.4%`) and contention percentage rose across all 4 pairs (`31.50% -> 34.91%`, `57.65% -> 60.34%`, `30.56% -> 35.32%`, `51.99% -> 52.06%`).
-   - `fast_path_in_order` also fell (`12.77% -> 10.04%` at 2 s `T=10`, `11.88% -> 9.73%` at 45 s `T=10`), consistent with longer critical sections increasing arrival skew.
-   - Candidate contributors inside `self.publication` include `BTreeMap<u64, Waker>` node allocation, traversal, and `pop_first()` rebalancing (versus `tokio::sync::Notify`'s stack-pinned intrusive waiter node), `cx.waker().clone()` under lock, and `SmallVec<[Waker; 16]>` collection/spill. Because no CPU flamegraph was captured in this run, exact sub-component shares are not attributed here.
+2. **Aggregate `mvcc_publication` hold time, contention, and stage-probe latency rose across all 4 diagnostic pairs**:
+   - Even with both `Waker::wake()` and `Waker::drop()` executed strictly outside `self.publication`, **aggregate `mvcc_publication` hold time per op rose across all 4 pairs** (`+3.5%` [`1,190.7 -> 1,232.8 ns`], `+13.7%` [`4,202.6 -> 4,776.7 ns`], `+6.7%` [`1,457.5 -> 1,554.5 ns`], `+2.4%` [`4,214.3 -> 4,314.2 ns`]), and contention percentage rose across all 4 pairs (`31.50% -> 34.91%`, `57.65% -> 60.34%`, `30.56% -> 35.32%`, `51.99% -> 52.06%`).
+   - **`mvcc_publish_commit_ts` mean stage-probe latency increased across all 4 pairs**: `2 s T=10` `0.685 -> 0.810 ms` (**+18.2%**), `2 s T=20` `0.579 -> 0.807 ms` (**+39.4%**), `45 s T=10` `0.905 -> 0.963 ms` (**+6.4%**), and `45 s T=20` `0.804 -> 0.896 ms` (**+11.4%**).
+   - Approximate **per-acquisition** hold time (`est_hold_ns_per_op / acq_per_op`) also rose (`549.7 -> 647.5 ns` 2 s `T=10`, `1,849.7 -> 2,468.6 ns` 2 s `T=20`, `587.9 -> 754.6 ns` 45 s `T=10`, `1,617.2 -> 2,057.3 ns` 45 s `T=20`), **but this ratio is affected by the smaller acquisition denominator/mix**: removing short spurious re-locks raises the average even if the remaining critical sections were unchanged (for example, at `45 s T=20`, dividing Arm A's `4,214.3 ns/op` by Arm B's `2.097 acq/op` already yields ~`2,010 ns`).
+   - `fast_path_in_order` also fell (`12.77% -> 10.04%` at 2 s `T=10`, `11.88% -> 9.73%` at 45 s `T=10`). Mutex overhead alone does not explain the full regression (notably at `45 s T=20`, where aggregate `wait/op` edged down `20,818.8 -> 20,624.4 ns` while Release TPS still dropped `−3.83%`). Candidate contributors include `BTreeMap<u64, Waker>` node allocation, traversal, and `pop_first()` rebalancing (versus `tokio::sync::Notify`'s stack-pinned intrusive waiter node), `cx.waker().clone()` under lock, `SmallVec<[Waker; 16]>` collection/spill, and altered Tokio scheduling/arrival order; exact sub-component shares are not separated without a flamegraph.
    - At `T=20`, Tokio voluntary context switches also jumped (`1.0708 -> 1.2970/op`, `+21.1%` on 2 s; `0.9470 -> 1.0956/op`, `+15.7%` on 45 s), while `perf stat` `cs/op` rose `1.251 -> 1.3665` (2 s) and `1.3321 -> 1.3534` (45 s) and `mig/op` rose `0.14186 -> 0.16719` (2 s) and `0.18656 -> 0.20781` (45 s).
-3. **Next-step options (no PR 3 or revert started yet)**:
-   - Because PR #1014 regressed Release TPS on 3/4 cells (`−1.47%` at `T=10` 2 s, `−8.83%` at `T=20` 2 s, `−3.83%` at `T=20` 45 s) and increased `mvcc_publication` aggregate hold time across all 4 diagnostic pairs, retaining the `BTreeMap<u64, Waker>` implementation as-is is not justified on performance alone.
-   - Evaluate either: (a) reverting PR #1014 back to `tokio::sync::Notify` (`bb515427`) before testing **PR 3 (Atomic Frontier completion fast path)**, or (b) keeping targeted wakeup semantics only after replacing `BTreeMap` with a zero-allocation O(1) indexed waiter structure (and testing whether `hold/acq` drops below Arm A).
+3. **Decision & next steps (no PR 3 started yet)**:
+   - Because PR #1014 posted lower mean Release TPS on 4/4 cells (`−1.47%` at `T=10` 2 s, `−8.83%` at `T=20` 2 s, `−0.28%` at `T=10` 45 s, `−3.83%` at `T=20` 45 s; 1/12 round wins) and increased aggregate `mvcc_publication` hold time per op across all 4 diagnostic pairs, retaining the `BTreeMap<u64, Waker>` implementation is not justified.
+   - Revert PR #1014 back to PR #1011's `tokio::sync::Notify` (`bb515427`), defer any O(1) waiter ring, and proceed directly to **Atomic Frontier completion fast path** (evaluated on unprofiled Release TPS and aggregate `mvcc_publication` hold/wait per op).
 
 > **Diagnostic caveats**:
 > 1. `bench` runs enable `mutex_diagnostics`, stage probing, WAL CPU attribution, and `perf stat`; do not report `bench` TPS as unprofiled throughput scores.
 > 2. `mutex_lock_summary.csv` is cumulative across warmup, measurement window, and post-deadline drain, whereas `mvcc_async_pub_summary.csv` is exact `[measure_start, measure_end]` delta.
 > 3. `rel_full_45s` runs end with `3,545.6–7,184.8 MiB` unarchived WAL (`T=10`, 1–2 pending generations) and `4,049.4–4,081.5 MiB` (`T=20`, 1 pending generation); 45 s results do not certify 180 s steady-state archive equilibrium.
 > 4. All 32/32 runs completed on the initial pass with zero retries, zero resume, zero `<not supported>` `perf stat` fields, and `0` dropped WAL producer attribution samples.
-> 5. As noted in PR #1013, the shared `v9-22vcpu-cli*.patch:155` arms repository cleanup after `create_backup` without ownership verification; this runner avoids that race via unique run paths and `--no-cleanup`, and the historical patches are preserved unchanged for provenance.
+> 5. As noted in PR #1013, the shared `v9-22vcpu-cli*.patch:155` calls `claim_pitr_repository()` before `create_backup()` without ownership verification, so cleanup is already armed even if backup creation fails; this runner avoids that race via unique run paths and `--no-cleanup`, and the historical patches are preserved unchanged for provenance.
 
 ## Environment & Provenance
 
@@ -126,7 +124,7 @@ PR #1014 replaced `tokio::sync::Notify::notify_waiters()` with an ordered per-`c
 | `bench_full_45s` | `resource_ledger_admission` | 321.5 ns / 8.51% / 327.1 ns / 1.087 / 300.9 ns | 374.0 ns / 9.21% / 354.6 ns / 1.085 / 326.8 ns | 453.7 ns / 9.50% / 360.0 ns / 1.088 / 330.9 ns | 428.0 ns / 8.80% / 336.3 ns / 1.088 / 309.1 ns |
 | `bench_full_45s` | `v8_coordinator_state_admission` | 279.8 ns / 6.80% / 1,007.4 ns / 1.085 / 928.5 ns | 264.9 ns / 6.77% / 1,022.4 ns / 1.083 / 944.0 ns | 305.5 ns / 5.66% / 1,172.9 ns / 1.085 / 1,081.0 ns | 283.1 ns / 5.58% / 1,141.4 ns / 1.085 / 1,052.0 ns |
 
-Notice that `reservation_owner_admission`, `resource_ledger_admission`, and `v8_coordinator_state_admission` stayed essentially flat across Arms A and B, isolating the `+17.8%` to `+33.5%` per-acquisition hold-time increase specifically to `mvcc_publication`.
+Notice that `reservation_owner_admission`, `resource_ledger_admission`, and `v8_coordinator_state_admission` stayed essentially flat across Arms A and B, indicating that the observed aggregate `hold/op` increases (`+2.4%` to `+13.7%`) and acquisition-mix-affected `hold/acq` shifts occur in `mvcc_publication` rather than in the other tracked mutexes.
 
 ## Verified GCP Cleanup
 
