@@ -834,7 +834,41 @@ pub struct AsyncMvccPublicationCounters {
     pub lock_acquisitions: u64,
     pub repeat_lock_acquisitions: u64,
     pub notification_waits: u64,
+    /// Counts ineffective logical notifications observed upon re-checking under
+    /// `self.publication` (not OS thread wakeups).
     pub spurious_wakeups: u64,
+}
+
+#[cfg(feature = "bench")]
+impl AsyncMvccPublicationCounters {
+    /// Returns the element-wise saturating delta between two snapshots.
+    #[must_use]
+    pub fn saturating_sub(self, earlier: Self) -> Self {
+        Self {
+            calls: self.calls.saturating_sub(earlier.calls),
+            fast_path_already_published: self
+                .fast_path_already_published
+                .saturating_sub(earlier.fast_path_already_published),
+            fast_path_in_order: self
+                .fast_path_in_order
+                .saturating_sub(earlier.fast_path_in_order),
+            slow_path_entries: self
+                .slow_path_entries
+                .saturating_sub(earlier.slow_path_entries),
+            lock_acquisitions: self
+                .lock_acquisitions
+                .saturating_sub(earlier.lock_acquisitions),
+            repeat_lock_acquisitions: self
+                .repeat_lock_acquisitions
+                .saturating_sub(earlier.repeat_lock_acquisitions),
+            notification_waits: self
+                .notification_waits
+                .saturating_sub(earlier.notification_waits),
+            spurious_wakeups: self
+                .spurious_wakeups
+                .saturating_sub(earlier.spurious_wakeups),
+        }
+    }
 }
 
 #[cfg(feature = "bench")]
@@ -1218,9 +1252,14 @@ impl LsmMvccInner {
     }
 
     #[cfg(feature = "bench")]
+    pub(crate) fn benchmark_async_publication_counters(&self) -> AsyncMvccPublicationCounters {
+        self.publication.lock().async_counters
+    }
+
+    #[cfg(feature = "bench")]
     pub(crate) fn benchmark_publication_diagnostics(&self) -> MvccPublicationDiagnosticsSnapshot {
         let mut snapshot = self.publication_diagnostics.snapshot();
-        snapshot.async_counters = self.publication.lock().async_counters;
+        snapshot.async_counters = self.benchmark_async_publication_counters();
         snapshot
     }
 
@@ -6651,6 +6690,81 @@ mod native_async_tests {
                 }
             );
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn native_async_publication_fast_paths_deterministically_signal_publication_condvar() {
+        for already_published in [false, true] {
+            let mvcc = Arc::new(LsmMvccInner::new(0));
+            assert_eq!(mvcc.reserve_commit_ts().unwrap(), 1);
+            if already_published {
+                mvcc.current_ts.store(1, Ordering::Release);
+                mvcc.publication.lock().next_to_publish = 2;
+            }
+
+            let (armed_tx, armed_rx) = std::sync::mpsc::channel();
+            let mvcc_waiter = Arc::clone(&mvcc);
+            let waiter = std::thread::spawn(move || {
+                let mut publication = mvcc_waiter.publication.lock();
+                publication.admission_open = false;
+                publication.waiters += 1;
+                armed_tx.send(()).unwrap();
+                let result = mvcc_waiter
+                    .publication_condvar
+                    .wait_for(&mut publication, std::time::Duration::from_secs(5));
+                publication.waiters -= 1;
+                publication.admission_open = true;
+                result.timed_out()
+            });
+
+            armed_rx.recv().unwrap();
+            mvcc.publish_commit_ts_async(1).await.unwrap();
+            let timed_out = waiter.join().unwrap();
+            assert!(
+                !timed_out,
+                "expected direct publication_condvar notify for already_published={already_published}"
+            );
+            assert_eq!(mvcc.publication.lock().waiters, 0);
+            assert_eq!(mvcc.in_flight.load(Ordering::Acquire), 0);
+        }
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn async_mvcc_publication_counters_saturating_sub_computes_exact_delta() {
+        let earlier = AsyncMvccPublicationCounters {
+            calls: 10,
+            fast_path_already_published: 2,
+            fast_path_in_order: 6,
+            slow_path_entries: 2,
+            lock_acquisitions: 18,
+            repeat_lock_acquisitions: 8,
+            notification_waits: 5,
+            spurious_wakeups: 4,
+        };
+        let later = AsyncMvccPublicationCounters {
+            calls: 25,
+            fast_path_already_published: 3,
+            fast_path_in_order: 15,
+            slow_path_entries: 7,
+            lock_acquisitions: 40,
+            repeat_lock_acquisitions: 15,
+            notification_waits: 11,
+            spurious_wakeups: 3,
+        };
+        assert_eq!(
+            later.saturating_sub(earlier),
+            AsyncMvccPublicationCounters {
+                calls: 15,
+                fast_path_already_published: 1,
+                fast_path_in_order: 9,
+                slow_path_entries: 5,
+                lock_acquisitions: 22,
+                repeat_lock_acquisitions: 7,
+                notification_waits: 6,
+                spurious_wakeups: 0,
+            }
+        );
     }
 }
 
