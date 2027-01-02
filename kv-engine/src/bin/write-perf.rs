@@ -3011,6 +3011,36 @@ struct WalV8AckRecord {
     wal_return_to_put_return_ns: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+struct AsyncMvccPublicationCountersRecord {
+    calls: u64,
+    fast_path_already_published: u64,
+    fast_path_in_order: u64,
+    slow_path_entries: u64,
+    lock_acquisitions: u64,
+    repeat_lock_acquisitions: u64,
+    notification_waits: u64,
+    spurious_wakeups: u64,
+}
+
+#[cfg(feature = "bench")]
+impl From<kv_engine_wrapper::mvcc::AsyncMvccPublicationCounters>
+    for AsyncMvccPublicationCountersRecord
+{
+    fn from(counters: kv_engine_wrapper::mvcc::AsyncMvccPublicationCounters) -> Self {
+        Self {
+            calls: counters.calls,
+            fast_path_already_published: counters.fast_path_already_published,
+            fast_path_in_order: counters.fast_path_in_order,
+            slow_path_entries: counters.slow_path_entries,
+            lock_acquisitions: counters.lock_acquisitions,
+            repeat_lock_acquisitions: counters.repeat_lock_acquisitions,
+            notification_waits: counters.notification_waits,
+            spurious_wakeups: counters.spurious_wakeups,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 struct MvccPublicationDiagnosticsRunRecord {
     sample_every: u64,
@@ -3018,6 +3048,7 @@ struct MvccPublicationDiagnosticsRunRecord {
     dropped_samples: u64,
     thread_cpu_time_supported: bool,
     samples: Vec<MvccPublicationRecord>,
+    async_counters: AsyncMvccPublicationCountersRecord,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
@@ -4264,6 +4295,7 @@ fn wal_pipeline_record(
             dropped_samples: diagnostics.dropped_samples,
             thread_cpu_time_supported: cfg!(target_os = "linux"),
             samples: diagnostics.samples.into_iter().map(Into::into).collect(),
+            async_counters: diagnostics.async_counters.into(),
         });
     let commit_order_trace_snapshot = engine.commit_order_trace_snapshot();
     let commit_order_trace =
