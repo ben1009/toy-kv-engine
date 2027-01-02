@@ -6,8 +6,8 @@ It also re-runs `WalCpuAttributionObservation` with adaptive sampling (`--wal-cp
 
 ## Executive Summary
 
-1. **Pinning cut CPU migrations by `−77.8%` to `−88.8%` and lowered CPU/op in all 6/6 arm pairs (`−7.3%` to `−13.9%` total; `−2.89` to `−5.11 µs/op` Tokio)** — proving cross-core migration genuinely costs ~3–5 µs/op of foreground CPU.
-2. **Yet hard 1:1 pinning is *not* a net win on the full pipeline**, because it triggers involuntary context switches and **lock-holder preemption on `reservation_owner_*` / `resource_ledger_admission`**:
+1. **Pinning cut CPU migrations by `−77.8%` to `−88.8%` and reduced CPU/op in all 6/6 arm pairs (`−7.3%` to `−13.9%` total; `−2.89` to `−5.11 µs/op` Tokio)** — note that this is the **observed CPU/op reduction under the tested pinning layout**, not an isolated measurement of migration cost alone, because pinning simultaneously changes migration, SMT co-scheduling, slot sharing, and cache locality.
+2. **Yet hard 1:1 pinning is *not* a net win on the full pipeline**; `nonvol_cs/op` and `reservation_owner_*` / `resource_ledger_admission` wait times rose sharply together (making **lock-holder preemption a high-confidence hypothesis**, alongside **observed slot collisions from over-subscribed Tokio blocking and transient WAL worker threads** — direct lock-hold-interval to scheduler-switch correlation was not captured in this run):
    - **`rel_hotpath_2s`**: `F_T20_pin` vs `E_T20_def` jumped **`+17.38%`** (`320,683 -> 376,413 TPS`), `D_T16_sep` vs `C_T16_def` was flat (`+0.39%`), and `B_T10_sep` vs `A_T10_def` dropped **`−5.36%`** (`418,162 -> 395,755 TPS`).
    - **`rel_full_45s`**: `B_T10_sep` dropped **`−14.58%`** (`334,324 -> 285,569 TPS`, P99 `7.08 -> 11.80 ms`, `+66.7%`) and `F_T20_pin` dropped **`−16.09%`** (`299,089 -> 250,979 TPS`, P99 `8.18 -> 12.17 ms`, `+48.8%`), while `D_T16_sep` (which isolated `bg` on two dedicated cores `9..10`) held flat (`−0.65%`, CPU `−9.98%`).
 3. **Full-window (`100.0%` retained, `drop=0`) producer attribution settles Experiment A's early-window estimate**:
@@ -32,7 +32,30 @@ Discovered Z3-22 physical core pairs (`host-metadata.json`): `[[0,11], [1,12], [
 | `E_T20_def` | 20 | `default` | OS default (0–21) | OS default (0–21) | OS default (0–21) | n/a |
 | `F_T20_pin` | 20 | `pinned_nomig` | `0`, `11` (core 0) | `1,12,2,13,...,10,21` (cores 1–10) | `8,9,10,19,20,21` (cores 8–10) | **0** |
 
-> **Why `D_T16_sep` behaved differently from `B_T10_sep` and `F_T20_pin`**: Only `D_T16_sep` gave `v9_archive` / `bg_lsm` / `other` completely disjoint physical cores (`9..10`) from both WAL workers (`0`) and Tokio threads (`1..8`). In `B_T10_sep`, background/other threads shared physical cores `1..10` via SMT secondary siblings; in `F_T20_pin`, they shared cores `8..10` with 6 Tokio threads. In both cases, 1:1 pinning prevented the OS from migrating a preempted lock-holder or runnable Tokio thread to an idle CPU, amplifying `nonvol_cs/op` and convoy waits.
+> **Important P1 disclosure — slot collisions (not strict 1:1 CPU exclusivity)**:
+> Observed peak thread counts in `runs.csv` **exceeded** the configured slot counts in every pinned arm:
+>
+> | Phase | Arm | Tokio Slots | Observed Tokio Peak | WAL Slots | Observed WAL Peak |
+> | --- | --- | ---: | ---: | ---: | ---: |
+> | `rel_hotpath_2s` | `B_T10_sep` | 10 | 12 | 2 | 2 |
+> | `rel_hotpath_2s` | `D_T16_sep` | 16 | 18 | 2 | 2 |
+> | `rel_hotpath_2s` | `F_T20_pin` | 20 | 22 | 2 | 2 |
+> | `rel_full_45s` (R1/R2) | `B_T10_sep` | 10 | 15 | 2 | 8 / 8 |
+> | `rel_full_45s` (R1/R2) | `D_T16_sep` | 16 | 21 | 2 | 6 / 8 |
+> | `rel_full_45s` (R1/R2) | `F_T20_pin` | 20 | 25 | 2 | 6 / 6 |
+> | `bench_full_45s` | `B_T10_sep` | 10 | 15 | 2 | 6 |
+> | `bench_full_45s` | `D_T16_sep` | 16 | 21 | 2 | 6 |
+> | `bench_full_45s` | `F_T20_pin` | 20 | 25 | 2 | 6 |
+>
+> Two factors caused this overflow:
+> 1. **Tokio runtime workers and Tokio blocking-pool threads share the same `tokio-rt-worker*` `/proc/<tid>/comm` prefix** (`+2` threads in 2 s hotpath, `+5` in 45 s full).
+> 2. **During V9 rotation in `full_45s`**, retiring and successor `wal-io-worker` threads coexist transiently (`6–8` observed vs `2` slots).
+>
+> In the original run's `AffinityEnforcer._assign_slots()`, overflow threads fell back to `tid_map[tid] = tid % len(slots)`, pinning multiple active threads onto the **same** single-vCPU slot. Therefore, **`affinity_mismatches = 0` proves only that each thread's actual CPU mask matched its assigned slot — *not* strict 1:1 CPU exclusivity**. Those slot collisions are a concrete contributing factor to the `nonvol_cs/op` jump and `full_45s` regressions under pinning.
+
+> **Why `D_T16_sep` behaved differently from `B_T10_sep` and `F_T20_pin`**: Only `D_T16_sep` gave `v9_archive` / `bg_lsm` / `other` completely disjoint physical cores (`9..10`) from both WAL workers (`0`) and Tokio threads (`1..8`). In `B_T10_sep`, background/other threads shared physical cores `1..10` via SMT secondary siblings; in `F_T20_pin`, they shared cores `8..10` with 6 Tokio threads. Combined with the slot collisions above, preventing OS migration under contention correlates with elevated `nonvol_cs/op` and convoy waits (lock-holder preemption remains a **high-confidence hypothesis**, since lock-hold intervals were not correlated directly with scheduler-switch timestamps).
+
+> **Post-experiment runner updates**: After the archived `.tgz` was produced, `run_z3_v9_cpu_affinity.py` was updated to track slot-overflow events (`affinity_tokio_slot_overflows`, `affinity_worker_slot_overflows`), least-loaded overflow assignment, and `affinity_max_threads_per_cpu` (`peak_cpu_occupancy`). All historical `.tgz` / `.csv` / `.json` results remain unaltered.
 
 ## Environment & Provenance
 

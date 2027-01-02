@@ -567,7 +567,12 @@ def build_affinity_layout(arm_spec: dict, cores: list[list[int]]) -> dict[str, l
 
 
 class AffinityEnforcer:
-    """Pins worker/tokio threads 1:1 to deterministic CPU slots and bg threads to bg_cpus."""
+    """Pins worker/tokio threads to deterministic CPU slots and bg threads to bg_cpus.
+
+    Note: Linux `/proc/<tid>/comm` merges Tokio runtime workers and blocking-pool
+    threads under the `tokio-rt-worker*` prefix, so future strict 1:1 pinning runs
+    should distinguish them (e.g., via custom `thread_name_fn` in `write-perf`).
+    """
 
     def __init__(self, layout: dict) -> None:
         self.worker_slots: list[list[int]] | None = layout.get("worker_slots")
@@ -580,22 +585,33 @@ class AffinityEnforcer:
         self.mismatches = 0
         self.tokio_verified_ok = 0
         self.worker_verified_ok = 0
+        self.worker_slot_overflow_events = 0
+        self.tokio_slot_overflow_events = 0
+        self.max_threads_per_cpu = 0
+        self.peak_cpu_occupancy: dict[int, int] = {}
 
-    def _assign_slots(self, active_tids: list[int], tid_map: dict[int, int], slots: list[list[int]]) -> None:
+    def _assign_slots(self, active_tids: list[int], tid_map: dict[int, int], slots: list[list[int]]) -> int:
         active_set = set(active_tids)
         for old_tid in list(tid_map.keys()):
             if old_tid not in active_set:
                 del tid_map[old_tid]
-        used_slots = set(tid_map.values())
-        free_slots = [i for i in range(len(slots)) if i not in used_slots]
+        slot_counts = [0] * len(slots)
+        for s_idx in tid_map.values():
+            slot_counts[s_idx] += 1
+        overflow_events = 0
         for tid in sorted(active_tids):
             if tid in tid_map:
                 continue
+            free_slots = [i for i, c in enumerate(slot_counts) if c == 0]
             if free_slots:
-                tid_map[tid] = free_slots.pop(0)
+                chosen = free_slots[0]
             else:
-                # Overflow (e.g., transient extra thread during rotation): pin to slot 0 mod len(slots).
-                tid_map[tid] = tid % len(slots)
+                # Spread overflow threads across the least-loaded slot and record the collision.
+                chosen = min(range(len(slots)), key=lambda i: (slot_counts[i], i))
+                overflow_events += 1
+            tid_map[tid] = chosen
+            slot_counts[chosen] += 1
+        return overflow_events
 
     def apply(self, snap: dict[int, dict], *, verify: bool = False) -> None:
         if not self.enabled:
@@ -603,11 +619,14 @@ class AffinityEnforcer:
         assert self.worker_slots is not None and self.tokio_slots is not None
         worker_tids = [tid for tid, rec in snap.items() if rec["group"] == "worker"]
         tokio_tids = [tid for tid, rec in snap.items() if rec["group"] == "tokio"]
-        self._assign_slots(worker_tids, self.worker_tid_slot, self.worker_slots)
-        self._assign_slots(tokio_tids, self.tokio_tid_slot, self.tokio_slots)
+        self.worker_slot_overflow_events += self._assign_slots(worker_tids, self.worker_tid_slot, self.worker_slots)
+        self.tokio_slot_overflow_events += self._assign_slots(tokio_tids, self.tokio_tid_slot, self.tokio_slots)
 
+        cpu_counts: dict[int, int] = {}
         for tid in worker_tids:
             target = set(self.worker_slots[self.worker_tid_slot[tid]])
+            for c in target:
+                cpu_counts[c] = cpu_counts.get(c, 0) + 1
             try:
                 cur = os.sched_getaffinity(tid)
                 if cur != target:
@@ -624,6 +643,8 @@ class AffinityEnforcer:
 
         for tid in tokio_tids:
             target = set(self.tokio_slots[self.tokio_tid_slot[tid]])
+            for c in target:
+                cpu_counts[c] = cpu_counts.get(c, 0) + 1
             try:
                 cur = os.sched_getaffinity(tid)
                 if cur != target:
@@ -637,6 +658,12 @@ class AffinityEnforcer:
                         self.mismatches += 1
             except (ProcessLookupError, FileNotFoundError):
                 continue
+
+        for c, cnt in cpu_counts.items():
+            if cnt > self.peak_cpu_occupancy.get(c, 0):
+                self.peak_cpu_occupancy[c] = cnt
+            if cnt > self.max_threads_per_cpu:
+                self.max_threads_per_cpu = cnt
 
         if self.bg_cpus is not None:
             for tid, rec in snap.items():
@@ -656,6 +683,10 @@ class AffinityEnforcer:
             "mismatches": self.mismatches,
             "tokio_verified_ok": self.tokio_verified_ok,
             "worker_verified_ok": self.worker_verified_ok,
+            "tokio_slot_overflow_events": self.tokio_slot_overflow_events,
+            "worker_slot_overflow_events": self.worker_slot_overflow_events,
+            "max_threads_per_cpu": self.max_threads_per_cpu,
+            "peak_cpu_occupancy": {str(k): v for k, v in sorted(self.peak_cpu_occupancy.items())},
         }
 
 
@@ -1611,6 +1642,9 @@ def execute_run(
             "affinity_mismatches": aff_sum["mismatches"],
             "affinity_pinned_tokio_ok": aff_sum["tokio_verified_ok"],
             "affinity_pinned_worker_ok": aff_sum["worker_verified_ok"],
+            "affinity_tokio_slot_overflows": aff_sum["tokio_slot_overflow_events"],
+            "affinity_worker_slot_overflows": aff_sum["worker_slot_overflow_events"],
+            "affinity_max_threads_per_cpu": aff_sum["max_threads_per_cpu"],
             "vcpus": row["vcpus"],
             "lanes": lanes,
             "workers": row["workers"],
