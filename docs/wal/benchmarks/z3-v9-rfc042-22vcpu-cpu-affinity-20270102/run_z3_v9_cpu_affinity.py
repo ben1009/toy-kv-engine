@@ -1861,10 +1861,21 @@ def write_csv(path: Path, rows: list[dict]) -> None:
         for k in r:
             if k not in fieldnames:
                 fieldnames.append(k)
-    with path.open("w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames, lineterminator="\n")
-        writer.writeheader()
-        writer.writerows(rows)
+    tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    try:
+        with tmp_path.open("w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames, lineterminator="\n")
+            writer.writeheader()
+            writer.writerows(rows)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def acquire_ssd_exclusive_lock(
@@ -1968,6 +1979,54 @@ def validate_perf_summary(plan: list[dict], done_ids: set[str], perf_out: dict[s
         raise RuntimeError(f"Completed perf runs missing from perf_summary.json: {missing}")
 
 
+def validate_resume_provenance(
+    args: argparse.Namespace,
+    host_meta: dict,
+    builds: dict,
+) -> tuple[str, str, str]:
+    expected_bench_patch = args.bench_patch_sha256 or args.patch_sha256
+    if host_meta.get("main_sha") != args.main_sha:
+        raise RuntimeError(
+            f"Resume provenance mismatch for main_sha: saved={host_meta.get('main_sha')!r} != arg={args.main_sha!r}"
+        )
+    if host_meta.get("patch_sha256") != args.patch_sha256:
+        raise RuntimeError(
+            f"Resume provenance mismatch for patch_sha256: saved={host_meta.get('patch_sha256')!r} != arg={args.patch_sha256!r}"
+        )
+    if host_meta.get("bench_patch_sha256") != expected_bench_patch:
+        raise RuntimeError(
+            "Resume provenance mismatch for bench_patch_sha256: "
+            f"saved={host_meta.get('bench_patch_sha256')!r} != arg={expected_bench_patch!r}"
+        )
+    for build_key, expected_patch in (
+        ("release", args.patch_sha256),
+        ("bench", expected_bench_patch),
+    ):
+        build_entry = builds.get(build_key)
+        if not isinstance(build_entry, dict):
+            raise RuntimeError(f"Resume provenance mismatch: missing builds[{build_key!r}]")
+        if build_entry.get("sha") != args.main_sha:
+            raise RuntimeError(
+                f"Resume provenance mismatch for builds[{build_key!r}].sha: "
+                f"saved={build_entry.get('sha')!r} != arg={args.main_sha!r}"
+            )
+        patches = build_entry.get("patches")
+        if not isinstance(patches, list) or not patches or not isinstance(patches[0], dict):
+            raise RuntimeError(
+                f"Resume provenance mismatch: missing builds[{build_key!r}].patches[0]"
+            )
+        if patches[0].get("sha256") != expected_patch:
+            raise RuntimeError(
+                f"Resume provenance mismatch for builds[{build_key!r}].patches[0].sha256: "
+                f"saved={patches[0].get('sha256')!r} != arg={expected_patch!r}"
+            )
+    return (
+        str(host_meta["main_sha"]),
+        str(host_meta["patch_sha256"]),
+        str(host_meta["bench_patch_sha256"]),
+    )
+
+
 def _run_with_ssd_lock(
     args: argparse.Namespace,
     machine_type: str,
@@ -1995,6 +2054,10 @@ def _run_with_ssd_lock(
                 r["perf_rec_s"] = phase_rec_override[r["phase"]]
         (RESULTS_DIR / "plan.json").write_text(json.dumps(plan, indent=2) + "\n")
         builds = json.loads((RESULTS_DIR / "builds.json").read_text())
+        host_meta = json.loads((RESULTS_DIR / "host-metadata.json").read_text())
+        validated_main_sha, validated_patch_sha256, validated_bench_patch_sha256 = (
+            validate_resume_provenance(args, host_meta, builds)
+        )
         fio_data = json.loads((RESULTS_DIR / "fio_summary.json").read_text())
         fio_gate_passed = bool(fio_data["gate"]["passed"])
         if not fio_gate_passed:
@@ -2003,6 +2066,7 @@ def _run_with_ssd_lock(
         tel_partial_csv = RESULTS_DIR / "thread_telemetry.partial.csv"
         rows_out = list(csv.DictReader(partial_csv.open())) if partial_csv.is_file() else []
         telemetry_out = list(csv.DictReader(tel_partial_csv.open())) if tel_partial_csv.is_file() else []
+        telemetry_run_ids = {r.get("run_id") for r in telemetry_out if r.get("run_id")}
         done_ids: set[str] = set()
         for r in rows_out:
             rid = r["run_id"]
@@ -2015,6 +2079,10 @@ def _run_with_ssd_lock(
             meta_j = json.loads(mj.read_text())
             if meta_j.get("status") != "ok":
                 raise RuntimeError(f"Resume integrity check failed for {rid}: metadata status={meta_j.get('status')}")
+            if rid not in telemetry_run_ids:
+                raise RuntimeError(
+                    f"Resume integrity check failed for {rid}: missing thread telemetry checkpoint rows"
+                )
             done_ids.add(rid)
         planned_total = len(plan)
         started = len(done_ids)
@@ -2038,6 +2106,9 @@ def _run_with_ssd_lock(
         telemetry_out = []
         done_ids = set()
         scaling_summary = None
+        validated_main_sha = args.main_sha
+        validated_patch_sha256 = args.patch_sha256
+        validated_bench_patch_sha256 = args.bench_patch_sha256 or args.patch_sha256
 
     try:
         if not args.resume:
@@ -2148,8 +2219,10 @@ def _run_with_ssd_lock(
                 completed += 1
             else:
                 safe_print(f"RUN_NON_OK: {row['run_id']} status={out_row.get('status')}")
-            write_csv(RESULTS_DIR / "runs.partial.csv", rows_out)
+            # Commit telemetry before runs so resume never treats a run row as
+            # recoverably complete without its corresponding telemetry rows.
             write_csv(RESULTS_DIR / "thread_telemetry.partial.csv", telemetry_out)
+            write_csv(RESULTS_DIR / "runs.partial.csv", rows_out)
 
         validate_perf_summary(plan, done_ids, perf_out)
         scaling_summary = compute_scaling_summary(rows_out)
@@ -2184,9 +2257,9 @@ def _run_with_ssd_lock(
                         "completed_runs": completed,
                         "non_ok_runs": [r["run_id"] for r in rows_out if r.get("status") != "ok"],
                         "scaling_summary": scaling_summary,
-                        "main_sha": args.main_sha,
-                        "patch_sha256": args.patch_sha256,
-                        "bench_patch_sha256": args.bench_patch_sha256 or args.patch_sha256,
+                        "main_sha": validated_main_sha,
+                        "patch_sha256": validated_patch_sha256,
+                        "bench_patch_sha256": validated_bench_patch_sha256,
                         "error": error_text,
                     },
                     indent=2,
