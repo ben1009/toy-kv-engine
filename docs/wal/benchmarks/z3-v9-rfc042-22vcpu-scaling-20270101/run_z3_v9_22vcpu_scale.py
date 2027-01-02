@@ -1,27 +1,28 @@
 #!/usr/bin/env python3
-"""Same-host Z3 Dual-SSD V9 hardware scaling benchmark (30 uninstrumented Release runs).
+"""Same-host Z3 22-vCPU 3-SSD V9 hardware scaling benchmark (49 uninstrumented Release runs).
 
-Builds 1 binary from one pinned main SHA + SHA-256-verified v9-conc-sweep-cli.patch:
-- release: uninstrumented Release (--no-default-features) -> 30 scored runs
+Builds 1 binary from one pinned main SHA + SHA-256-verified v9-22vcpu-cli.patch:
+- release: uninstrumented Release (--no-default-features) -> 49 runs on z3-highmem-22-highlssd
 
-Fixed parameters across all 30 runs (matching PR #1000):
-  V9, TOYKV_PITR_V9_ARCHIVE_MAX_CONCURRENCY=2, H4 off, T=10, P=4, C=1024,
+Fixed parameters across all runs (matching PR #1002):
+  V9, TOYKV_PITR_V9_ARCHIVE_MAX_CONCURRENCY=2, H4 off, P=4, C=1024,
   1 KiB values, 1 GiB/lane segment, 2 GiB target SST, memtable_limit=8, 20 GiB spool.
 
-Arms (5):
-- Exp A (CPU scaling, fixed 4L2W, T=10):
-    A_4vcpu_4L2W   (4 vCPUs = 2 physical cores, 4L2W, W/lane=256)
-    B_8vcpu_4L2W   (8 vCPUs = 4 physical cores, 4L2W, W/lane=256)
-    C_16vcpu_4L2W  (16 vCPUs = 8 physical cores, 4L2W, W/lane=256)  [shared baseline]
-- Exp B (WAL parallelism scaling, fixed 16 vCPUs, T=10):
-    D_16vcpu_2L2W  (16 vCPUs, 2L2W, W/lane=512, W_total=1024)
-    C_16vcpu_4L2W  [shared baseline]
-    E_16vcpu_4L4W  (16 vCPUs, 4L4W, W/lane=256, W_total=1024)
+Arms (8):
+- Same-host 16-vCPU controls (4L2W, T=10):
+    C16_4L2W_T10_ssd1  (16 vCPUs = 8 physical cores, archive=ssd1)
+    C16_4L2W_T10_ssd2  (16 vCPUs = 8 physical cores, archive=ssd2)
+- 22-vCPU full-host sweep (archive=ssd2):
+    F22_4L2W_T10, F22_4L2W_T16, F22_4L2W_T20
+    F22_4L4W_T10, F22_4L4W_T16, F22_4L4W_T20
 
-Workloads (2) x 3 cyclic-balanced rounds = 30 runs:
-- Phase 1 (hotpath_2s, 15 runs): 0s warmup + 2s measure, compaction=none, archive=ssd0, sample=10
-- Phase 2 (full_45s, 15 runs):   3s warmup + 45s measure, compaction=leveled, archive=ssd1, sample=16
-Round orders: (A,B,C,D,E), (C,D,E,A,B), (E,A,B,C,D).
+Phases (49 total runs):
+- Phase 1 (hotpath_2s, 24 runs): 8 arms x 3 cyclic-balanced rounds, 0s warmup + 2s measure,
+  compaction=none, sample=10 (short-window no-compaction write-path diagnostic)
+- Phase 2 (full_45s, 24 runs): 8 arms x 3 cyclic-balanced rounds, 3s warmup + 45s measure,
+  compaction=leveled, sample=16
+- Phase 3 (sustained_180s, 1 run): best 22-vCPU full_45s arm, 3s warmup + 180s measure,
+  compaction=leveled, sample=32, 1 Hz backlog CSV
 """
 
 from __future__ import annotations
@@ -29,6 +30,7 @@ from __future__ import annotations
 import argparse
 import csv
 import errno
+import fcntl
 import hashlib
 import json
 import math
@@ -37,6 +39,7 @@ import platform
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import tarfile
 import time
@@ -56,6 +59,8 @@ FIO_MAX_BW_DIFF_RATIO = 0.15
 SSD0_MOUNT = Path("/mnt/ssd0")
 SSD1_MOUNT = Path("/mnt/ssd1")
 SSD2_MOUNT = Path("/mnt/ssd2")
+SSD_LOCK_DIR = Path("/run/toykv-bench")
+SSD_LOCK_PATH = SSD_LOCK_DIR / "ssd.lock"
 
 BOOT_WORK_DIR = Path.home() / "bench-work"
 BIN_DIR = BOOT_WORK_DIR / "bins"
@@ -1229,6 +1234,51 @@ def write_csv(path: Path, rows: list[dict]) -> None:
         writer.writerows(rows)
 
 
+def acquire_ssd_shared_lock(
+    lock_dir: Path = SSD_LOCK_DIR,
+    lock_path: Path = SSD_LOCK_PATH,
+    *,
+    require_root_owner: bool = True,
+) -> int:
+    try:
+        dir_st = os.lstat(lock_dir)
+    except FileNotFoundError as exc:
+        raise RuntimeError(
+            f"Missing SSD lock directory {lock_dir}; run split_ssds_3.sh first to initialize disks and lock."
+        ) from exc
+    if not stat.S_ISDIR(dir_st.st_mode):
+        raise RuntimeError(f"SSD lock directory {lock_dir} is not a real directory")
+    if dir_st.st_mode & 0o002:
+        raise RuntimeError(f"SSD lock directory {lock_dir} must not be world-writable")
+    if require_root_owner and dir_st.st_uid != 0:
+        raise RuntimeError(f"SSD lock directory {lock_dir} must be owned by root (uid=0), got uid={dir_st.st_uid}")
+
+    try:
+        fd = os.open(str(lock_path), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError as exc:
+        raise RuntimeError(
+            f"Missing SSD lock file {lock_path}; run split_ssds_3.sh first to initialize disks and lock."
+        ) from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise RuntimeError(f"SSD lock path {lock_path} is not a regular file")
+        if require_root_owner and st.st_uid != 0:
+            raise RuntimeError(f"SSD lock path {lock_path} must be owned by root (uid=0), got uid={st.st_uid}")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EWOULDBLOCK, errno.EAGAIN):
+                raise RuntimeError(
+                    f"Cannot acquire shared lock on {lock_path}; split_ssds_3.sh currently holds the exclusive SSD lock."
+                ) from exc
+            raise
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 def create_archive() -> str:
     if ARCHIVE_PATH.exists():
         ARCHIVE_PATH.unlink()
@@ -1265,6 +1315,21 @@ def main() -> int:
         raise RuntimeError(f"CPU AFFINITY GATE FAILED: {sorted(aff)} != {sorted(EXPECTED_CPUS)}")
 
     cores, vcpu_map = discover_core_pairs()
+    ssd_lock_fd = acquire_ssd_shared_lock()
+    try:
+        return _run_with_ssd_lock(args, machine_type, zone, aff, cores, vcpu_map)
+    finally:
+        os.close(ssd_lock_fd)
+
+
+def _run_with_ssd_lock(
+    args: argparse.Namespace,
+    machine_type: str,
+    zone: str,
+    aff: set[int],
+    cores: list[list[int]],
+    vcpu_map: dict[int, list[int]],
+) -> int:
     ssd0_src, ssd0_dev, ssd0_st_dev = verify_mount(SSD0_MOUNT)
     ssd1_src, ssd1_dev, ssd1_st_dev = verify_mount(SSD1_MOUNT)
     ssd2_src, ssd2_dev, ssd2_st_dev = verify_mount(SSD2_MOUNT)
