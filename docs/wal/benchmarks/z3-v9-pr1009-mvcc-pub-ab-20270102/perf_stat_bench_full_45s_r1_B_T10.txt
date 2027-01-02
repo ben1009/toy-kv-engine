@@ -1,0 +1,11 @@
+
+ Performance counter stats for process id '33341':
+
+         267866.61 msec task-clock                                                            
+         266327.48 msec cpu-clock                                                             
+           4272377      context-switches                                                      
+             47358      cpu-migrations                                                        
+            509920      page-faults                                                           
+
+      20.008644560 seconds time elapsed
+
