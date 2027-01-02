@@ -1533,6 +1533,7 @@ def execute_run(
                 stat_text = (ps_out or "") + (ps_err or "")
                 perf_stat_path.write_text(stat_text)
                 parsed = parse_perf_stat(stat_text)
+                perf_stat_rc = perf_stat_proc.returncode
                 perf_stat_proc = None
                 perf_stat_row = {
                     "run_id": run_id,
@@ -1540,6 +1541,7 @@ def execute_run(
                     "arm": row["arm"],
                     "affinity_mode": row["affinity_mode"],
                     "tokio_threads": row["tokio_threads"],
+                    "stat_rc": perf_stat_rc,
                     "stat_s": parsed.get("seconds"),
                     "task_clock_ms": parsed.get("task-clock"),
                     "cpu_clock_ms": parsed.get("cpu-clock"),
@@ -1821,14 +1823,33 @@ def execute_run(
             **backlog_stats,
         }
         if row.get("perf_stat"):
-            if perf_stat_row is None or not perf_stat_row.get("context_switches"):
-                raise RuntimeError(f"{run_id}: perf_stat=True but context_switches missing: {perf_stat_row}")
-            secs = float(perf_stat_row["stat_s"] or 0.0)
-            if secs > 0 and tps > 0:
-                perf_stat_row["cs_per_s"] = round(float(perf_stat_row["context_switches"]) / secs, 1)
-                perf_stat_row["cs_per_op"] = round(float(perf_stat_row["context_switches"]) / secs / tps, 4)
-                perf_stat_row["mig_per_s"] = round(float(perf_stat_row["cpu_migrations"]) / secs, 1)
-                perf_stat_row["mig_per_op"] = round(float(perf_stat_row["cpu_migrations"]) / secs / tps, 5)
+            if perf_stat_row is None:
+                raise RuntimeError(f"{run_id}: perf_stat=True but perf_stat_row is missing")
+            if perf_stat_row.get("stat_rc") != 0:
+                raise RuntimeError(f"{run_id}: perf stat exited with rc={perf_stat_row.get('stat_rc')}: {perf_stat_row}")
+            required_perf_fields = (
+                "task_clock_ms",
+                "cpu_clock_ms",
+                "context_switches",
+                "cpu_migrations",
+                "page_faults",
+            )
+            missing_perf_fields = [k for k in required_perf_fields if perf_stat_row.get(k) is None]
+            if missing_perf_fields:
+                raise RuntimeError(
+                    f"{run_id}: perf_stat=True but required fields missing {missing_perf_fields}: {perf_stat_row}"
+                )
+            stat_s = perf_stat_row.get("stat_s")
+            if stat_s is None or float(stat_s) <= 0.0:
+                raise RuntimeError(f"{run_id}: perf_stat=True but stat_s invalid: {perf_stat_row}")
+            if tps <= 0.0:
+                raise RuntimeError(f"{run_id}: perf_stat=True but tps <= 0: {tps}")
+            secs = float(stat_s)
+            perf_stat_row["cs_per_s"] = round(float(perf_stat_row["context_switches"]) / secs, 1)
+            perf_stat_row["cs_per_op"] = round(float(perf_stat_row["context_switches"]) / secs / tps, 4)
+            perf_stat_row["mig_per_s"] = round(float(perf_stat_row["cpu_migrations"]) / secs, 1)
+            perf_stat_row["mig_per_op"] = round(float(perf_stat_row["cpu_migrations"]) / secs / tps, 5)
+            perf_stat_row.pop("stat_rc", None)
             (out_dir / "perf-stat.json").write_text(json.dumps(perf_stat_row, indent=2) + "\n")
             perf_result = perf_stat_row
         if row.get("perf"):

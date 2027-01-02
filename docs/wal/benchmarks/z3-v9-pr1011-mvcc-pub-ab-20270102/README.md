@@ -11,14 +11,14 @@ It measures both unprofiled Release throughput/latency across 3 interleaved roun
      - `T=10`: **`+3.73%`** (`428,555 -> 444,529 TPS`, 3/3 wins, P99 `−6.33%`, Max `−16.26%`, Proc CPU `−4.13%`, Tokio CPU `−4.67%`).
      - `T=20`: **`+20.76%`** (`314,478 -> 379,771 TPS`, 3/3 wins, P99 `−23.11%`, Max `−17.64%`, Proc CPU `−16.73%`, Tokio CPU `−17.05%`).
    - **`rel_full_45s`**:
-     - `T=10`: **`+2.06%`** (`340,928 -> 347,947 TPS`, 3/3 wins, P99 `−0.20%`, Max `−11.94%`, Proc CPU `−1.67%`, Tokio CPU `−2.29%`).
+     - `T=10`: **`+2.06%`** (`340,928 -> 347,947 TPS`, 3/3 wins, P99 `−0.20%`, P99.9 `+4.36%` [`46.645 -> 48.679 ms`, higher in 2/3 rounds — to watch], Max `−11.94%`, Proc CPU `−1.67%`, Tokio CPU `−2.29%`; note 45 s T10 runs end with ~7.4 GiB unarchived WAL, so steady-state throughput still needs a 180 s check).
      - `T=20`: **`+5.54%`** (`292,799 -> 309,007 TPS`, 3/3 wins, P99 `−3.62%`, Max `−15.27%`, Proc CPU `−7.85%`, Tokio CPU `−9.23%`).
 2. **Slow-path single-lock registration (`notified()` captured under `self.publication`, no `enable()` nesting) beat fixed-distribution estimates across all 4 diagnostic pairs**:
    - **`locks / call`**:
      - `bench_hotpath_2s`: `T=10` `3.0535 -> 2.1729` (**−28.8%**), `T=20` `3.2383 -> 2.2060` (**−31.9%**).
      - `bench_full_45s`: `T=10` `3.1749 -> 2.2701` (**−28.5%** vs 2.29 estimate), `T=20` `3.3413 -> 2.3788` (**−28.8%** vs 2.41 estimate).
-   - **`spurious_wakeups / calls`** dropped across all 4 pairs (`−5.1%` to `−28.6%`), confirming that deferring `notified()` inside `self.publication` eliminates spurious wakeups from broadcasts fired while waiting for the lock.
-   - **`mvcc_publication` hold time per op decreased** across all 4 pairs (`bench_full_45s`: `T=10` `1,809.8 -> 1,578.0 ns/op`, **−12.8%**; `T=20` `5,282.9 -> 4,667.5 ns/op`, **−11.6%**), confirming no critical-section bloat.
+   - **`spurious_wakeups / calls`** dropped across all 4 pairs (`−5.1%` to `−28.6%`), consistent with deferring `notified()` into `self.publication`; however, broadcasts occurring during lock wait were not separately instrumented, so the full reduction cannot be attributed solely to that mechanism.
+   - **Aggregate `mvcc_publication` hold time per op decreased** across all 4 pairs (`bench_full_45s`: `T=10` `1,809.8 -> 1,578.0 ns/op`, **−12.8%**; `T=20` `5,282.9 -> 4,667.5 ns/op`, **−11.6%**), driven by `~29%` fewer lock acquisitions. Approximate **per-acquisition** hold time (`est_hold_ns_per_op / acq_per_op`) increased (`bench_hotpath_2s`: `466 -> 534 ns` T10, `2,092 -> 2,164 ns` T20; `bench_full_45s`: `528 -> 644 ns` T10, `1,472 -> 1,821 ns` T20), which may reflect both added work per acquisition and the changed mix of lock operations.
 3. **`mvcc_publication` remains the #1 mutex hotspot**:
    - Under `bench_full_45s B_T20`, `mvcc_publication` reports **`23,102.9 ns/op` wait (`54.30%` contended, `hold=4,667.5 ns/op`)** — **28.0×** higher wait and **7.8×** higher contention than #2 `reservation_owner_admission` (`826.0 ns/op`, `6.98%`).
 4. **Next step**: Proceed to **PR 2 of 3 — per-`commit_ts` targeted async wakeup** in `LsmMvccInner` to eliminate global `async_publication_changed.notify_waiters()` thundering herds, ahead of atomic frontier checks (PR 3) or `WalV8AsyncDurabilityWaiter`.
@@ -44,6 +44,8 @@ It measures both unprofiled Release throughput/latency across 3 interleaved roun
 | Archive tarball SHA-256 | `2bff17aaf8e23889592a8b792f7381eac201df7ae3a94c20888256e7ebb81295` (`z3-v9-pr1011-ab.tgz`, `complete: true`, `failed: false`, 32/32 ok) |
 
 Note: Both arms share identical CLI patches (`v9-22vcpu-cli.patch` / `v9-22vcpu-cli-bench.patch`, matching the PR #1009 Arm B patches from `docs/wal/benchmarks/z3-v9-pr1009-mvcc-pub-ab-20270102/`), and both arms emit exact window-scoped `async_counters` on `bench` runs.
+
+Note: Post-experiment, `run_z3_v9_pr1011_ab.py` was hardened to validate `perf stat` exit code, positive elapsed duration, and non-null values for every requested counter (distinguishing `None` from valid `0`). The historical benchmark archive is unaltered. Additionally, `v9-22vcpu-cli*.patch:155` arms repository cleanup after `create_backup` without ownership verification; this archived runner avoids that race via unique run paths and `--no-cleanup`, and the historical patches are preserved unchanged for provenance (fix with ownership-aware bootstrap when carrying the patches forward).
 
 ## Unprofiled Release Controls (`rel_hotpath_2s`, `rel_full_45s`)
 
