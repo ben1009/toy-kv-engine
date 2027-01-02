@@ -1,0 +1,12 @@
+WARNING: Ignored open failure for pid 37925
+
+ Performance counter stats for process id '37708':
+
+         297673.62 msec task-clock                                                            
+         294350.93 msec cpu-clock                                                             
+           8322216      context-switches                                                      
+           1147710      cpu-migrations                                                        
+            651432      page-faults                                                           
+
+      20.007518311 seconds time elapsed
+
