@@ -1,0 +1,11 @@
+
+ Performance counter stats for process id '31162':
+
+         199897.99 msec task-clock                                                            
+         198421.56 msec cpu-clock                                                             
+           4702094      context-switches                                                      
+              8922      cpu-migrations                                                        
+            644347      page-faults                                                           
+
+      20.004132267 seconds time elapsed
+

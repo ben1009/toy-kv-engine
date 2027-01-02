@@ -1,0 +1,3452 @@
+[
+  {
+    "run_id": "rel_hotpath_2s_r1_A_T10_def",
+    "phase": "rel_hotpath_2s",
+    "build": "release",
+    "diag": false,
+    "perf": false,
+    "perf_stat": false,
+    "perf_delay_s": null,
+    "perf_stat_s": null,
+    "perf_rec_s": null,
+    "round": 1,
+    "arm": "A_T10_def",
+    "arm_short": "A",
+    "affinity_mode": "default",
+    "affinity_layout": {
+      "worker_slots": null,
+      "tokio_slots": null,
+      "bg_cpus": null
+    },
+    "vcpus": 22,
+    "pinned_cpus": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21
+    ],
+    "pinned_cpus_csv": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21",
+    "lanes": 4,
+    "workers": 2,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "tokio_threads": 10,
+    "p_global": 4,
+    "clients": 1024,
+    "segment_bytes": 1073741824,
+    "target_sst_size": 2147483648,
+    "memtable_limit": 8,
+    "spool_bytes": 21474836480,
+    "compaction": "none",
+    "archive_disk": "ssd2",
+    "warmup_secs": 0,
+    "measure_secs": 2,
+    "latency_sample_every": 16,
+    "wal_cpu_attr_sample_every": null,
+    "archive_max_concurrency": 3,
+    "quiet_s": 0.75
+  },
+  {
+    "run_id": "rel_hotpath_2s_r1_B_T10_sep",
+    "phase": "rel_hotpath_2s",
+    "build": "release",
+    "diag": false,
+    "perf": false,
+    "perf_stat": false,
+    "perf_delay_s": null,
+    "perf_stat_s": null,
+    "perf_rec_s": null,
+    "round": 1,
+    "arm": "B_T10_sep",
+    "arm_short": "B",
+    "affinity_mode": "separated",
+    "affinity_layout": {
+      "worker_slots": [
+        [
+          0
+        ],
+        [
+          11
+        ]
+      ],
+      "tokio_slots": [
+        [
+          1
+        ],
+        [
+          2
+        ],
+        [
+          3
+        ],
+        [
+          4
+        ],
+        [
+          5
+        ],
+        [
+          6
+        ],
+        [
+          7
+        ],
+        [
+          8
+        ],
+        [
+          9
+        ],
+        [
+          10
+        ]
+      ],
+      "bg_cpus": [
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21
+      ]
+    },
+    "vcpus": 22,
+    "pinned_cpus": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21
+    ],
+    "pinned_cpus_csv": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21",
+    "lanes": 4,
+    "workers": 2,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "tokio_threads": 10,
+    "p_global": 4,
+    "clients": 1024,
+    "segment_bytes": 1073741824,
+    "target_sst_size": 2147483648,
+    "memtable_limit": 8,
+    "spool_bytes": 21474836480,
+    "compaction": "none",
+    "archive_disk": "ssd2",
+    "warmup_secs": 0,
+    "measure_secs": 2,
+    "latency_sample_every": 16,
+    "wal_cpu_attr_sample_every": null,
+    "archive_max_concurrency": 3,
+    "quiet_s": 0.75
+  },
+  {
+    "run_id": "rel_hotpath_2s_r1_C_T16_def",
+    "phase": "rel_hotpath_2s",
+    "build": "release",
+    "diag": false,
+    "perf": false,
+    "perf_stat": false,
+    "perf_delay_s": null,
+    "perf_stat_s": null,
+    "perf_rec_s": null,
+    "round": 1,
+    "arm": "C_T16_def",
+    "arm_short": "C",
+    "affinity_mode": "default",
+    "affinity_layout": {
+      "worker_slots": null,
+      "tokio_slots": null,
+      "bg_cpus": null
+    },
+    "vcpus": 22,
+    "pinned_cpus": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21
+    ],
+    "pinned_cpus_csv": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21",
+    "lanes": 4,
+    "workers": 2,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "tokio_threads": 16,
+    "p_global": 4,
+    "clients": 1024,
+    "segment_bytes": 1073741824,
+    "target_sst_size": 2147483648,
+    "memtable_limit": 8,
+    "spool_bytes": 21474836480,
+    "compaction": "none",
+    "archive_disk": "ssd2",
+    "warmup_secs": 0,
+    "measure_secs": 2,
+    "latency_sample_every": 16,
+    "wal_cpu_attr_sample_every": null,
+    "archive_max_concurrency": 3,
+    "quiet_s": 0.75
+  },
+  {
+    "run_id": "rel_hotpath_2s_r1_D_T16_sep",
+    "phase": "rel_hotpath_2s",
+    "build": "release",
+    "diag": false,
+    "perf": false,
+    "perf_stat": false,
+    "perf_delay_s": null,
+    "perf_stat_s": null,
+    "perf_rec_s": null,
+    "round": 1,
+    "arm": "D_T16_sep",
+    "arm_short": "D",
+    "affinity_mode": "separated",
+    "affinity_layout": {
+      "worker_slots": [
+        [
+          0
+        ],
+        [
+          11
+        ]
+      ],
+      "tokio_slots": [
+        [
+          1
+        ],
+        [
+          12
+        ],
+        [
+          2
+        ],
+        [
+          13
+        ],
+        [
+          3
+        ],
+        [
+          14
+        ],
+        [
+          4
+        ],
+        [
+          15
+        ],
+        [
+          5
+        ],
+        [
+          16
+        ],
+        [
+          6
+        ],
+        [
+          17
+        ],
+        [
+          7
+        ],
+        [
+          18
+        ],
+        [
+          8
+        ],
+        [
+          19
+        ]
+      ],
+      "bg_cpus": [
+        9,
+        10,
+        20,
+        21
+      ]
+    },
+    "vcpus": 22,
+    "pinned_cpus": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21
+    ],
+    "pinned_cpus_csv": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21",
+    "lanes": 4,
+    "workers": 2,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "tokio_threads": 16,
+    "p_global": 4,
+    "clients": 1024,
+    "segment_bytes": 1073741824,
+    "target_sst_size": 2147483648,
+    "memtable_limit": 8,
+    "spool_bytes": 21474836480,
+    "compaction": "none",
+    "archive_disk": "ssd2",
+    "warmup_secs": 0,
+    "measure_secs": 2,
+    "latency_sample_every": 16,
+    "wal_cpu_attr_sample_every": null,
+    "archive_max_concurrency": 3,
+    "quiet_s": 0.75
+  },
+  {
+    "run_id": "rel_hotpath_2s_r1_E_T20_def",
+    "phase": "rel_hotpath_2s",
+    "build": "release",
+    "diag": false,
+    "perf": false,
+    "perf_stat": false,
+    "perf_delay_s": null,
+    "perf_stat_s": null,
+    "perf_rec_s": null,
+    "round": 1,
+    "arm": "E_T20_def",
+    "arm_short": "E",
+    "affinity_mode": "default",
+    "affinity_layout": {
+      "worker_slots": null,
+      "tokio_slots": null,
+      "bg_cpus": null
+    },
+    "vcpus": 22,
+    "pinned_cpus": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21
+    ],
+    "pinned_cpus_csv": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21",
+    "lanes": 4,
+    "workers": 2,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "tokio_threads": 20,
+    "p_global": 4,
+    "clients": 1024,
+    "segment_bytes": 1073741824,
+    "target_sst_size": 2147483648,
+    "memtable_limit": 8,
+    "spool_bytes": 21474836480,
+    "compaction": "none",
+    "archive_disk": "ssd2",
+    "warmup_secs": 0,
+    "measure_secs": 2,
+    "latency_sample_every": 16,
+    "wal_cpu_attr_sample_every": null,
+    "archive_max_concurrency": 3,
+    "quiet_s": 0.75
+  },
+  {
+    "run_id": "rel_hotpath_2s_r1_F_T20_pin",
+    "phase": "rel_hotpath_2s",
+    "build": "release",
+    "diag": false,
+    "perf": false,
+    "perf_stat": false,
+    "perf_delay_s": null,
+    "perf_stat_s": null,
+    "perf_rec_s": null,
+    "round": 1,
+    "arm": "F_T20_pin",
+    "arm_short": "F",
+    "affinity_mode": "pinned_nomig",
+    "affinity_layout": {
+      "worker_slots": [
+        [
+          0
+        ],
+        [
+          11
+        ]
+      ],
+      "tokio_slots": [
+        [
+          1
+        ],
+        [
+          12
+        ],
+        [
+          2
+        ],
+        [
+          13
+        ],
+        [
+          3
+        ],
+        [
+          14
+        ],
+        [
+          4
+        ],
+        [
+          15
+        ],
+        [
+          5
+        ],
+        [
+          16
+        ],
+        [
+          6
+        ],
+        [
+          17
+        ],
+        [
+          7
+        ],
+        [
+          18
+        ],
+        [
+          8
+        ],
+        [
+          19
+        ],
+        [
+          9
+        ],
+        [
+          20
+        ],
+        [
+          10
+        ],
+        [
+          21
+        ]
+      ],
+      "bg_cpus": [
+        8,
+        9,
+        10,
+        19,
+        20,
+        21
+      ]
+    },
+    "vcpus": 22,
+    "pinned_cpus": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21
+    ],
+    "pinned_cpus_csv": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21",
+    "lanes": 4,
+    "workers": 2,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "tokio_threads": 20,
+    "p_global": 4,
+    "clients": 1024,
+    "segment_bytes": 1073741824,
+    "target_sst_size": 2147483648,
+    "memtable_limit": 8,
+    "spool_bytes": 21474836480,
+    "compaction": "none",
+    "archive_disk": "ssd2",
+    "warmup_secs": 0,
+    "measure_secs": 2,
+    "latency_sample_every": 16,
+    "wal_cpu_attr_sample_every": null,
+    "archive_max_concurrency": 3,
+    "quiet_s": 0.75
+  },
+  {
+    "run_id": "rel_hotpath_2s_r2_F_T20_pin",
+    "phase": "rel_hotpath_2s",
+    "build": "release",
+    "diag": false,
+    "perf": false,
+    "perf_stat": false,
+    "perf_delay_s": null,
+    "perf_stat_s": null,
+    "perf_rec_s": null,
+    "round": 2,
+    "arm": "F_T20_pin",
+    "arm_short": "F",
+    "affinity_mode": "pinned_nomig",
+    "affinity_layout": {
+      "worker_slots": [
+        [
+          0
+        ],
+        [
+          11
+        ]
+      ],
+      "tokio_slots": [
+        [
+          1
+        ],
+        [
+          12
+        ],
+        [
+          2
+        ],
+        [
+          13
+        ],
+        [
+          3
+        ],
+        [
+          14
+        ],
+        [
+          4
+        ],
+        [
+          15
+        ],
+        [
+          5
+        ],
+        [
+          16
+        ],
+        [
+          6
+        ],
+        [
+          17
+        ],
+        [
+          7
+        ],
+        [
+          18
+        ],
+        [
+          8
+        ],
+        [
+          19
+        ],
+        [
+          9
+        ],
+        [
+          20
+        ],
+        [
+          10
+        ],
+        [
+          21
+        ]
+      ],
+      "bg_cpus": [
+        8,
+        9,
+        10,
+        19,
+        20,
+        21
+      ]
+    },
+    "vcpus": 22,
+    "pinned_cpus": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21
+    ],
+    "pinned_cpus_csv": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21",
+    "lanes": 4,
+    "workers": 2,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "tokio_threads": 20,
+    "p_global": 4,
+    "clients": 1024,
+    "segment_bytes": 1073741824,
+    "target_sst_size": 2147483648,
+    "memtable_limit": 8,
+    "spool_bytes": 21474836480,
+    "compaction": "none",
+    "archive_disk": "ssd2",
+    "warmup_secs": 0,
+    "measure_secs": 2,
+    "latency_sample_every": 16,
+    "wal_cpu_attr_sample_every": null,
+    "archive_max_concurrency": 3,
+    "quiet_s": 0.75
+  },
+  {
+    "run_id": "rel_hotpath_2s_r2_E_T20_def",
+    "phase": "rel_hotpath_2s",
+    "build": "release",
+    "diag": false,
+    "perf": false,
+    "perf_stat": false,
+    "perf_delay_s": null,
+    "perf_stat_s": null,
+    "perf_rec_s": null,
+    "round": 2,
+    "arm": "E_T20_def",
+    "arm_short": "E",
+    "affinity_mode": "default",
+    "affinity_layout": {
+      "worker_slots": null,
+      "tokio_slots": null,
+      "bg_cpus": null
+    },
+    "vcpus": 22,
+    "pinned_cpus": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21
+    ],
+    "pinned_cpus_csv": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21",
+    "lanes": 4,
+    "workers": 2,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "tokio_threads": 20,
+    "p_global": 4,
+    "clients": 1024,
+    "segment_bytes": 1073741824,
+    "target_sst_size": 2147483648,
+    "memtable_limit": 8,
+    "spool_bytes": 21474836480,
+    "compaction": "none",
+    "archive_disk": "ssd2",
+    "warmup_secs": 0,
+    "measure_secs": 2,
+    "latency_sample_every": 16,
+    "wal_cpu_attr_sample_every": null,
+    "archive_max_concurrency": 3,
+    "quiet_s": 0.75
+  },
+  {
+    "run_id": "rel_hotpath_2s_r2_D_T16_sep",
+    "phase": "rel_hotpath_2s",
+    "build": "release",
+    "diag": false,
+    "perf": false,
+    "perf_stat": false,
+    "perf_delay_s": null,
+    "perf_stat_s": null,
+    "perf_rec_s": null,
+    "round": 2,
+    "arm": "D_T16_sep",
+    "arm_short": "D",
+    "affinity_mode": "separated",
+    "affinity_layout": {
+      "worker_slots": [
+        [
+          0
+        ],
+        [
+          11
+        ]
+      ],
+      "tokio_slots": [
+        [
+          1
+        ],
+        [
+          12
+        ],
+        [
+          2
+        ],
+        [
+          13
+        ],
+        [
+          3
+        ],
+        [
+          14
+        ],
+        [
+          4
+        ],
+        [
+          15
+        ],
+        [
+          5
+        ],
+        [
+          16
+        ],
+        [
+          6
+        ],
+        [
+          17
+        ],
+        [
+          7
+        ],
+        [
+          18
+        ],
+        [
+          8
+        ],
+        [
+          19
+        ]
+      ],
+      "bg_cpus": [
+        9,
+        10,
+        20,
+        21
+      ]
+    },
+    "vcpus": 22,
+    "pinned_cpus": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21
+    ],
+    "pinned_cpus_csv": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21",
+    "lanes": 4,
+    "workers": 2,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "tokio_threads": 16,
+    "p_global": 4,
+    "clients": 1024,
+    "segment_bytes": 1073741824,
+    "target_sst_size": 2147483648,
+    "memtable_limit": 8,
+    "spool_bytes": 21474836480,
+    "compaction": "none",
+    "archive_disk": "ssd2",
+    "warmup_secs": 0,
+    "measure_secs": 2,
+    "latency_sample_every": 16,
+    "wal_cpu_attr_sample_every": null,
+    "archive_max_concurrency": 3,
+    "quiet_s": 0.75
+  },
+  {
+    "run_id": "rel_hotpath_2s_r2_C_T16_def",
+    "phase": "rel_hotpath_2s",
+    "build": "release",
+    "diag": false,
+    "perf": false,
+    "perf_stat": false,
+    "perf_delay_s": null,
+    "perf_stat_s": null,
+    "perf_rec_s": null,
+    "round": 2,
+    "arm": "C_T16_def",
+    "arm_short": "C",
+    "affinity_mode": "default",
+    "affinity_layout": {
+      "worker_slots": null,
+      "tokio_slots": null,
+      "bg_cpus": null
+    },
+    "vcpus": 22,
+    "pinned_cpus": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21
+    ],
+    "pinned_cpus_csv": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21",
+    "lanes": 4,
+    "workers": 2,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "tokio_threads": 16,
+    "p_global": 4,
+    "clients": 1024,
+    "segment_bytes": 1073741824,
+    "target_sst_size": 2147483648,
+    "memtable_limit": 8,
+    "spool_bytes": 21474836480,
+    "compaction": "none",
+    "archive_disk": "ssd2",
+    "warmup_secs": 0,
+    "measure_secs": 2,
+    "latency_sample_every": 16,
+    "wal_cpu_attr_sample_every": null,
+    "archive_max_concurrency": 3,
+    "quiet_s": 0.75
+  },
+  {
+    "run_id": "rel_hotpath_2s_r2_B_T10_sep",
+    "phase": "rel_hotpath_2s",
+    "build": "release",
+    "diag": false,
+    "perf": false,
+    "perf_stat": false,
+    "perf_delay_s": null,
+    "perf_stat_s": null,
+    "perf_rec_s": null,
+    "round": 2,
+    "arm": "B_T10_sep",
+    "arm_short": "B",
+    "affinity_mode": "separated",
+    "affinity_layout": {
+      "worker_slots": [
+        [
+          0
+        ],
+        [
+          11
+        ]
+      ],
+      "tokio_slots": [
+        [
+          1
+        ],
+        [
+          2
+        ],
+        [
+          3
+        ],
+        [
+          4
+        ],
+        [
+          5
+        ],
+        [
+          6
+        ],
+        [
+          7
+        ],
+        [
+          8
+        ],
+        [
+          9
+        ],
+        [
+          10
+        ]
+      ],
+      "bg_cpus": [
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21
+      ]
+    },
+    "vcpus": 22,
+    "pinned_cpus": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21
+    ],
+    "pinned_cpus_csv": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21",
+    "lanes": 4,
+    "workers": 2,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "tokio_threads": 10,
+    "p_global": 4,
+    "clients": 1024,
+    "segment_bytes": 1073741824,
+    "target_sst_size": 2147483648,
+    "memtable_limit": 8,
+    "spool_bytes": 21474836480,
+    "compaction": "none",
+    "archive_disk": "ssd2",
+    "warmup_secs": 0,
+    "measure_secs": 2,
+    "latency_sample_every": 16,
+    "wal_cpu_attr_sample_every": null,
+    "archive_max_concurrency": 3,
+    "quiet_s": 0.75
+  },
+  {
+    "run_id": "rel_hotpath_2s_r2_A_T10_def",
+    "phase": "rel_hotpath_2s",
+    "build": "release",
+    "diag": false,
+    "perf": false,
+    "perf_stat": false,
+    "perf_delay_s": null,
+    "perf_stat_s": null,
+    "perf_rec_s": null,
+    "round": 2,
+    "arm": "A_T10_def",
+    "arm_short": "A",
+    "affinity_mode": "default",
+    "affinity_layout": {
+      "worker_slots": null,
+      "tokio_slots": null,
+      "bg_cpus": null
+    },
+    "vcpus": 22,
+    "pinned_cpus": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21
+    ],
+    "pinned_cpus_csv": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21",
+    "lanes": 4,
+    "workers": 2,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "tokio_threads": 10,
+    "p_global": 4,
+    "clients": 1024,
+    "segment_bytes": 1073741824,
+    "target_sst_size": 2147483648,
+    "memtable_limit": 8,
+    "spool_bytes": 21474836480,
+    "compaction": "none",
+    "archive_disk": "ssd2",
+    "warmup_secs": 0,
+    "measure_secs": 2,
+    "latency_sample_every": 16,
+    "wal_cpu_attr_sample_every": null,
+    "archive_max_concurrency": 3,
+    "quiet_s": 0.75
+  },
+  {
+    "run_id": "rel_full_45s_r1_A_T10_def",
+    "phase": "rel_full_45s",
+    "build": "release",
+    "diag": false,
+    "perf": false,
+    "perf_stat": false,
+    "perf_delay_s": null,
+    "perf_stat_s": null,
+    "perf_rec_s": null,
+    "round": 1,
+    "arm": "A_T10_def",
+    "arm_short": "A",
+    "affinity_mode": "default",
+    "affinity_layout": {
+      "worker_slots": null,
+      "tokio_slots": null,
+      "bg_cpus": null
+    },
+    "vcpus": 22,
+    "pinned_cpus": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21
+    ],
+    "pinned_cpus_csv": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21",
+    "lanes": 4,
+    "workers": 2,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "tokio_threads": 10,
+    "p_global": 4,
+    "clients": 1024,
+    "segment_bytes": 1073741824,
+    "target_sst_size": 2147483648,
+    "memtable_limit": 8,
+    "spool_bytes": 21474836480,
+    "compaction": "leveled",
+    "archive_disk": "ssd2",
+    "warmup_secs": 3,
+    "measure_secs": 45,
+    "latency_sample_every": 16,
+    "wal_cpu_attr_sample_every": null,
+    "archive_max_concurrency": 3,
+    "quiet_s": 1.5
+  },
+  {
+    "run_id": "rel_full_45s_r1_B_T10_sep",
+    "phase": "rel_full_45s",
+    "build": "release",
+    "diag": false,
+    "perf": false,
+    "perf_stat": false,
+    "perf_delay_s": null,
+    "perf_stat_s": null,
+    "perf_rec_s": null,
+    "round": 1,
+    "arm": "B_T10_sep",
+    "arm_short": "B",
+    "affinity_mode": "separated",
+    "affinity_layout": {
+      "worker_slots": [
+        [
+          0
+        ],
+        [
+          11
+        ]
+      ],
+      "tokio_slots": [
+        [
+          1
+        ],
+        [
+          2
+        ],
+        [
+          3
+        ],
+        [
+          4
+        ],
+        [
+          5
+        ],
+        [
+          6
+        ],
+        [
+          7
+        ],
+        [
+          8
+        ],
+        [
+          9
+        ],
+        [
+          10
+        ]
+      ],
+      "bg_cpus": [
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21
+      ]
+    },
+    "vcpus": 22,
+    "pinned_cpus": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21
+    ],
+    "pinned_cpus_csv": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21",
+    "lanes": 4,
+    "workers": 2,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "tokio_threads": 10,
+    "p_global": 4,
+    "clients": 1024,
+    "segment_bytes": 1073741824,
+    "target_sst_size": 2147483648,
+    "memtable_limit": 8,
+    "spool_bytes": 21474836480,
+    "compaction": "leveled",
+    "archive_disk": "ssd2",
+    "warmup_secs": 3,
+    "measure_secs": 45,
+    "latency_sample_every": 16,
+    "wal_cpu_attr_sample_every": null,
+    "archive_max_concurrency": 3,
+    "quiet_s": 1.5
+  },
+  {
+    "run_id": "rel_full_45s_r1_C_T16_def",
+    "phase": "rel_full_45s",
+    "build": "release",
+    "diag": false,
+    "perf": false,
+    "perf_stat": false,
+    "perf_delay_s": null,
+    "perf_stat_s": null,
+    "perf_rec_s": null,
+    "round": 1,
+    "arm": "C_T16_def",
+    "arm_short": "C",
+    "affinity_mode": "default",
+    "affinity_layout": {
+      "worker_slots": null,
+      "tokio_slots": null,
+      "bg_cpus": null
+    },
+    "vcpus": 22,
+    "pinned_cpus": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21
+    ],
+    "pinned_cpus_csv": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21",
+    "lanes": 4,
+    "workers": 2,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "tokio_threads": 16,
+    "p_global": 4,
+    "clients": 1024,
+    "segment_bytes": 1073741824,
+    "target_sst_size": 2147483648,
+    "memtable_limit": 8,
+    "spool_bytes": 21474836480,
+    "compaction": "leveled",
+    "archive_disk": "ssd2",
+    "warmup_secs": 3,
+    "measure_secs": 45,
+    "latency_sample_every": 16,
+    "wal_cpu_attr_sample_every": null,
+    "archive_max_concurrency": 3,
+    "quiet_s": 1.5
+  },
+  {
+    "run_id": "rel_full_45s_r1_D_T16_sep",
+    "phase": "rel_full_45s",
+    "build": "release",
+    "diag": false,
+    "perf": false,
+    "perf_stat": false,
+    "perf_delay_s": null,
+    "perf_stat_s": null,
+    "perf_rec_s": null,
+    "round": 1,
+    "arm": "D_T16_sep",
+    "arm_short": "D",
+    "affinity_mode": "separated",
+    "affinity_layout": {
+      "worker_slots": [
+        [
+          0
+        ],
+        [
+          11
+        ]
+      ],
+      "tokio_slots": [
+        [
+          1
+        ],
+        [
+          12
+        ],
+        [
+          2
+        ],
+        [
+          13
+        ],
+        [
+          3
+        ],
+        [
+          14
+        ],
+        [
+          4
+        ],
+        [
+          15
+        ],
+        [
+          5
+        ],
+        [
+          16
+        ],
+        [
+          6
+        ],
+        [
+          17
+        ],
+        [
+          7
+        ],
+        [
+          18
+        ],
+        [
+          8
+        ],
+        [
+          19
+        ]
+      ],
+      "bg_cpus": [
+        9,
+        10,
+        20,
+        21
+      ]
+    },
+    "vcpus": 22,
+    "pinned_cpus": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21
+    ],
+    "pinned_cpus_csv": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21",
+    "lanes": 4,
+    "workers": 2,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "tokio_threads": 16,
+    "p_global": 4,
+    "clients": 1024,
+    "segment_bytes": 1073741824,
+    "target_sst_size": 2147483648,
+    "memtable_limit": 8,
+    "spool_bytes": 21474836480,
+    "compaction": "leveled",
+    "archive_disk": "ssd2",
+    "warmup_secs": 3,
+    "measure_secs": 45,
+    "latency_sample_every": 16,
+    "wal_cpu_attr_sample_every": null,
+    "archive_max_concurrency": 3,
+    "quiet_s": 1.5
+  },
+  {
+    "run_id": "rel_full_45s_r1_E_T20_def",
+    "phase": "rel_full_45s",
+    "build": "release",
+    "diag": false,
+    "perf": false,
+    "perf_stat": false,
+    "perf_delay_s": null,
+    "perf_stat_s": null,
+    "perf_rec_s": null,
+    "round": 1,
+    "arm": "E_T20_def",
+    "arm_short": "E",
+    "affinity_mode": "default",
+    "affinity_layout": {
+      "worker_slots": null,
+      "tokio_slots": null,
+      "bg_cpus": null
+    },
+    "vcpus": 22,
+    "pinned_cpus": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21
+    ],
+    "pinned_cpus_csv": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21",
+    "lanes": 4,
+    "workers": 2,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "tokio_threads": 20,
+    "p_global": 4,
+    "clients": 1024,
+    "segment_bytes": 1073741824,
+    "target_sst_size": 2147483648,
+    "memtable_limit": 8,
+    "spool_bytes": 21474836480,
+    "compaction": "leveled",
+    "archive_disk": "ssd2",
+    "warmup_secs": 3,
+    "measure_secs": 45,
+    "latency_sample_every": 16,
+    "wal_cpu_attr_sample_every": null,
+    "archive_max_concurrency": 3,
+    "quiet_s": 1.5
+  },
+  {
+    "run_id": "rel_full_45s_r1_F_T20_pin",
+    "phase": "rel_full_45s",
+    "build": "release",
+    "diag": false,
+    "perf": false,
+    "perf_stat": false,
+    "perf_delay_s": null,
+    "perf_stat_s": null,
+    "perf_rec_s": null,
+    "round": 1,
+    "arm": "F_T20_pin",
+    "arm_short": "F",
+    "affinity_mode": "pinned_nomig",
+    "affinity_layout": {
+      "worker_slots": [
+        [
+          0
+        ],
+        [
+          11
+        ]
+      ],
+      "tokio_slots": [
+        [
+          1
+        ],
+        [
+          12
+        ],
+        [
+          2
+        ],
+        [
+          13
+        ],
+        [
+          3
+        ],
+        [
+          14
+        ],
+        [
+          4
+        ],
+        [
+          15
+        ],
+        [
+          5
+        ],
+        [
+          16
+        ],
+        [
+          6
+        ],
+        [
+          17
+        ],
+        [
+          7
+        ],
+        [
+          18
+        ],
+        [
+          8
+        ],
+        [
+          19
+        ],
+        [
+          9
+        ],
+        [
+          20
+        ],
+        [
+          10
+        ],
+        [
+          21
+        ]
+      ],
+      "bg_cpus": [
+        8,
+        9,
+        10,
+        19,
+        20,
+        21
+      ]
+    },
+    "vcpus": 22,
+    "pinned_cpus": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21
+    ],
+    "pinned_cpus_csv": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21",
+    "lanes": 4,
+    "workers": 2,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "tokio_threads": 20,
+    "p_global": 4,
+    "clients": 1024,
+    "segment_bytes": 1073741824,
+    "target_sst_size": 2147483648,
+    "memtable_limit": 8,
+    "spool_bytes": 21474836480,
+    "compaction": "leveled",
+    "archive_disk": "ssd2",
+    "warmup_secs": 3,
+    "measure_secs": 45,
+    "latency_sample_every": 16,
+    "wal_cpu_attr_sample_every": null,
+    "archive_max_concurrency": 3,
+    "quiet_s": 1.5
+  },
+  {
+    "run_id": "rel_full_45s_r2_F_T20_pin",
+    "phase": "rel_full_45s",
+    "build": "release",
+    "diag": false,
+    "perf": false,
+    "perf_stat": false,
+    "perf_delay_s": null,
+    "perf_stat_s": null,
+    "perf_rec_s": null,
+    "round": 2,
+    "arm": "F_T20_pin",
+    "arm_short": "F",
+    "affinity_mode": "pinned_nomig",
+    "affinity_layout": {
+      "worker_slots": [
+        [
+          0
+        ],
+        [
+          11
+        ]
+      ],
+      "tokio_slots": [
+        [
+          1
+        ],
+        [
+          12
+        ],
+        [
+          2
+        ],
+        [
+          13
+        ],
+        [
+          3
+        ],
+        [
+          14
+        ],
+        [
+          4
+        ],
+        [
+          15
+        ],
+        [
+          5
+        ],
+        [
+          16
+        ],
+        [
+          6
+        ],
+        [
+          17
+        ],
+        [
+          7
+        ],
+        [
+          18
+        ],
+        [
+          8
+        ],
+        [
+          19
+        ],
+        [
+          9
+        ],
+        [
+          20
+        ],
+        [
+          10
+        ],
+        [
+          21
+        ]
+      ],
+      "bg_cpus": [
+        8,
+        9,
+        10,
+        19,
+        20,
+        21
+      ]
+    },
+    "vcpus": 22,
+    "pinned_cpus": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21
+    ],
+    "pinned_cpus_csv": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21",
+    "lanes": 4,
+    "workers": 2,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "tokio_threads": 20,
+    "p_global": 4,
+    "clients": 1024,
+    "segment_bytes": 1073741824,
+    "target_sst_size": 2147483648,
+    "memtable_limit": 8,
+    "spool_bytes": 21474836480,
+    "compaction": "leveled",
+    "archive_disk": "ssd2",
+    "warmup_secs": 3,
+    "measure_secs": 45,
+    "latency_sample_every": 16,
+    "wal_cpu_attr_sample_every": null,
+    "archive_max_concurrency": 3,
+    "quiet_s": 1.5
+  },
+  {
+    "run_id": "rel_full_45s_r2_E_T20_def",
+    "phase": "rel_full_45s",
+    "build": "release",
+    "diag": false,
+    "perf": false,
+    "perf_stat": false,
+    "perf_delay_s": null,
+    "perf_stat_s": null,
+    "perf_rec_s": null,
+    "round": 2,
+    "arm": "E_T20_def",
+    "arm_short": "E",
+    "affinity_mode": "default",
+    "affinity_layout": {
+      "worker_slots": null,
+      "tokio_slots": null,
+      "bg_cpus": null
+    },
+    "vcpus": 22,
+    "pinned_cpus": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21
+    ],
+    "pinned_cpus_csv": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21",
+    "lanes": 4,
+    "workers": 2,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "tokio_threads": 20,
+    "p_global": 4,
+    "clients": 1024,
+    "segment_bytes": 1073741824,
+    "target_sst_size": 2147483648,
+    "memtable_limit": 8,
+    "spool_bytes": 21474836480,
+    "compaction": "leveled",
+    "archive_disk": "ssd2",
+    "warmup_secs": 3,
+    "measure_secs": 45,
+    "latency_sample_every": 16,
+    "wal_cpu_attr_sample_every": null,
+    "archive_max_concurrency": 3,
+    "quiet_s": 1.5
+  },
+  {
+    "run_id": "rel_full_45s_r2_D_T16_sep",
+    "phase": "rel_full_45s",
+    "build": "release",
+    "diag": false,
+    "perf": false,
+    "perf_stat": false,
+    "perf_delay_s": null,
+    "perf_stat_s": null,
+    "perf_rec_s": null,
+    "round": 2,
+    "arm": "D_T16_sep",
+    "arm_short": "D",
+    "affinity_mode": "separated",
+    "affinity_layout": {
+      "worker_slots": [
+        [
+          0
+        ],
+        [
+          11
+        ]
+      ],
+      "tokio_slots": [
+        [
+          1
+        ],
+        [
+          12
+        ],
+        [
+          2
+        ],
+        [
+          13
+        ],
+        [
+          3
+        ],
+        [
+          14
+        ],
+        [
+          4
+        ],
+        [
+          15
+        ],
+        [
+          5
+        ],
+        [
+          16
+        ],
+        [
+          6
+        ],
+        [
+          17
+        ],
+        [
+          7
+        ],
+        [
+          18
+        ],
+        [
+          8
+        ],
+        [
+          19
+        ]
+      ],
+      "bg_cpus": [
+        9,
+        10,
+        20,
+        21
+      ]
+    },
+    "vcpus": 22,
+    "pinned_cpus": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21
+    ],
+    "pinned_cpus_csv": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21",
+    "lanes": 4,
+    "workers": 2,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "tokio_threads": 16,
+    "p_global": 4,
+    "clients": 1024,
+    "segment_bytes": 1073741824,
+    "target_sst_size": 2147483648,
+    "memtable_limit": 8,
+    "spool_bytes": 21474836480,
+    "compaction": "leveled",
+    "archive_disk": "ssd2",
+    "warmup_secs": 3,
+    "measure_secs": 45,
+    "latency_sample_every": 16,
+    "wal_cpu_attr_sample_every": null,
+    "archive_max_concurrency": 3,
+    "quiet_s": 1.5
+  },
+  {
+    "run_id": "rel_full_45s_r2_C_T16_def",
+    "phase": "rel_full_45s",
+    "build": "release",
+    "diag": false,
+    "perf": false,
+    "perf_stat": false,
+    "perf_delay_s": null,
+    "perf_stat_s": null,
+    "perf_rec_s": null,
+    "round": 2,
+    "arm": "C_T16_def",
+    "arm_short": "C",
+    "affinity_mode": "default",
+    "affinity_layout": {
+      "worker_slots": null,
+      "tokio_slots": null,
+      "bg_cpus": null
+    },
+    "vcpus": 22,
+    "pinned_cpus": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21
+    ],
+    "pinned_cpus_csv": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21",
+    "lanes": 4,
+    "workers": 2,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "tokio_threads": 16,
+    "p_global": 4,
+    "clients": 1024,
+    "segment_bytes": 1073741824,
+    "target_sst_size": 2147483648,
+    "memtable_limit": 8,
+    "spool_bytes": 21474836480,
+    "compaction": "leveled",
+    "archive_disk": "ssd2",
+    "warmup_secs": 3,
+    "measure_secs": 45,
+    "latency_sample_every": 16,
+    "wal_cpu_attr_sample_every": null,
+    "archive_max_concurrency": 3,
+    "quiet_s": 1.5
+  },
+  {
+    "run_id": "rel_full_45s_r2_B_T10_sep",
+    "phase": "rel_full_45s",
+    "build": "release",
+    "diag": false,
+    "perf": false,
+    "perf_stat": false,
+    "perf_delay_s": null,
+    "perf_stat_s": null,
+    "perf_rec_s": null,
+    "round": 2,
+    "arm": "B_T10_sep",
+    "arm_short": "B",
+    "affinity_mode": "separated",
+    "affinity_layout": {
+      "worker_slots": [
+        [
+          0
+        ],
+        [
+          11
+        ]
+      ],
+      "tokio_slots": [
+        [
+          1
+        ],
+        [
+          2
+        ],
+        [
+          3
+        ],
+        [
+          4
+        ],
+        [
+          5
+        ],
+        [
+          6
+        ],
+        [
+          7
+        ],
+        [
+          8
+        ],
+        [
+          9
+        ],
+        [
+          10
+        ]
+      ],
+      "bg_cpus": [
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21
+      ]
+    },
+    "vcpus": 22,
+    "pinned_cpus": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21
+    ],
+    "pinned_cpus_csv": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21",
+    "lanes": 4,
+    "workers": 2,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "tokio_threads": 10,
+    "p_global": 4,
+    "clients": 1024,
+    "segment_bytes": 1073741824,
+    "target_sst_size": 2147483648,
+    "memtable_limit": 8,
+    "spool_bytes": 21474836480,
+    "compaction": "leveled",
+    "archive_disk": "ssd2",
+    "warmup_secs": 3,
+    "measure_secs": 45,
+    "latency_sample_every": 16,
+    "wal_cpu_attr_sample_every": null,
+    "archive_max_concurrency": 3,
+    "quiet_s": 1.5
+  },
+  {
+    "run_id": "rel_full_45s_r2_A_T10_def",
+    "phase": "rel_full_45s",
+    "build": "release",
+    "diag": false,
+    "perf": false,
+    "perf_stat": false,
+    "perf_delay_s": null,
+    "perf_stat_s": null,
+    "perf_rec_s": null,
+    "round": 2,
+    "arm": "A_T10_def",
+    "arm_short": "A",
+    "affinity_mode": "default",
+    "affinity_layout": {
+      "worker_slots": null,
+      "tokio_slots": null,
+      "bg_cpus": null
+    },
+    "vcpus": 22,
+    "pinned_cpus": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21
+    ],
+    "pinned_cpus_csv": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21",
+    "lanes": 4,
+    "workers": 2,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "tokio_threads": 10,
+    "p_global": 4,
+    "clients": 1024,
+    "segment_bytes": 1073741824,
+    "target_sst_size": 2147483648,
+    "memtable_limit": 8,
+    "spool_bytes": 21474836480,
+    "compaction": "leveled",
+    "archive_disk": "ssd2",
+    "warmup_secs": 3,
+    "measure_secs": 45,
+    "latency_sample_every": 16,
+    "wal_cpu_attr_sample_every": null,
+    "archive_max_concurrency": 3,
+    "quiet_s": 1.5
+  },
+  {
+    "run_id": "bench_hotpath_2s_r1_A_T10_def",
+    "phase": "bench_hotpath_2s",
+    "build": "bench",
+    "diag": true,
+    "perf": false,
+    "perf_stat": true,
+    "perf_delay_s": 0.3,
+    "perf_stat_s": 1.2,
+    "perf_rec_s": null,
+    "round": 1,
+    "arm": "A_T10_def",
+    "arm_short": "A",
+    "affinity_mode": "default",
+    "affinity_layout": {
+      "worker_slots": null,
+      "tokio_slots": null,
+      "bg_cpus": null
+    },
+    "vcpus": 22,
+    "pinned_cpus": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21
+    ],
+    "pinned_cpus_csv": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21",
+    "lanes": 4,
+    "workers": 2,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "tokio_threads": 10,
+    "p_global": 4,
+    "clients": 1024,
+    "segment_bytes": 1073741824,
+    "target_sst_size": 2147483648,
+    "memtable_limit": 8,
+    "spool_bytes": 21474836480,
+    "compaction": "none",
+    "archive_disk": "ssd2",
+    "warmup_secs": 0,
+    "measure_secs": 2,
+    "latency_sample_every": 16,
+    "wal_cpu_attr_sample_every": 256,
+    "archive_max_concurrency": 3,
+    "quiet_s": 0.75
+  },
+  {
+    "run_id": "bench_hotpath_2s_r1_B_T10_sep",
+    "phase": "bench_hotpath_2s",
+    "build": "bench",
+    "diag": true,
+    "perf": false,
+    "perf_stat": true,
+    "perf_delay_s": 0.3,
+    "perf_stat_s": 1.2,
+    "perf_rec_s": null,
+    "round": 1,
+    "arm": "B_T10_sep",
+    "arm_short": "B",
+    "affinity_mode": "separated",
+    "affinity_layout": {
+      "worker_slots": [
+        [
+          0
+        ],
+        [
+          11
+        ]
+      ],
+      "tokio_slots": [
+        [
+          1
+        ],
+        [
+          2
+        ],
+        [
+          3
+        ],
+        [
+          4
+        ],
+        [
+          5
+        ],
+        [
+          6
+        ],
+        [
+          7
+        ],
+        [
+          8
+        ],
+        [
+          9
+        ],
+        [
+          10
+        ]
+      ],
+      "bg_cpus": [
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21
+      ]
+    },
+    "vcpus": 22,
+    "pinned_cpus": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21
+    ],
+    "pinned_cpus_csv": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21",
+    "lanes": 4,
+    "workers": 2,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "tokio_threads": 10,
+    "p_global": 4,
+    "clients": 1024,
+    "segment_bytes": 1073741824,
+    "target_sst_size": 2147483648,
+    "memtable_limit": 8,
+    "spool_bytes": 21474836480,
+    "compaction": "none",
+    "archive_disk": "ssd2",
+    "warmup_secs": 0,
+    "measure_secs": 2,
+    "latency_sample_every": 16,
+    "wal_cpu_attr_sample_every": 256,
+    "archive_max_concurrency": 3,
+    "quiet_s": 0.75
+  },
+  {
+    "run_id": "bench_hotpath_2s_r1_C_T16_def",
+    "phase": "bench_hotpath_2s",
+    "build": "bench",
+    "diag": true,
+    "perf": false,
+    "perf_stat": true,
+    "perf_delay_s": 0.3,
+    "perf_stat_s": 1.2,
+    "perf_rec_s": null,
+    "round": 1,
+    "arm": "C_T16_def",
+    "arm_short": "C",
+    "affinity_mode": "default",
+    "affinity_layout": {
+      "worker_slots": null,
+      "tokio_slots": null,
+      "bg_cpus": null
+    },
+    "vcpus": 22,
+    "pinned_cpus": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21
+    ],
+    "pinned_cpus_csv": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21",
+    "lanes": 4,
+    "workers": 2,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "tokio_threads": 16,
+    "p_global": 4,
+    "clients": 1024,
+    "segment_bytes": 1073741824,
+    "target_sst_size": 2147483648,
+    "memtable_limit": 8,
+    "spool_bytes": 21474836480,
+    "compaction": "none",
+    "archive_disk": "ssd2",
+    "warmup_secs": 0,
+    "measure_secs": 2,
+    "latency_sample_every": 16,
+    "wal_cpu_attr_sample_every": 256,
+    "archive_max_concurrency": 3,
+    "quiet_s": 0.75
+  },
+  {
+    "run_id": "bench_hotpath_2s_r1_D_T16_sep",
+    "phase": "bench_hotpath_2s",
+    "build": "bench",
+    "diag": true,
+    "perf": false,
+    "perf_stat": true,
+    "perf_delay_s": 0.3,
+    "perf_stat_s": 1.2,
+    "perf_rec_s": null,
+    "round": 1,
+    "arm": "D_T16_sep",
+    "arm_short": "D",
+    "affinity_mode": "separated",
+    "affinity_layout": {
+      "worker_slots": [
+        [
+          0
+        ],
+        [
+          11
+        ]
+      ],
+      "tokio_slots": [
+        [
+          1
+        ],
+        [
+          12
+        ],
+        [
+          2
+        ],
+        [
+          13
+        ],
+        [
+          3
+        ],
+        [
+          14
+        ],
+        [
+          4
+        ],
+        [
+          15
+        ],
+        [
+          5
+        ],
+        [
+          16
+        ],
+        [
+          6
+        ],
+        [
+          17
+        ],
+        [
+          7
+        ],
+        [
+          18
+        ],
+        [
+          8
+        ],
+        [
+          19
+        ]
+      ],
+      "bg_cpus": [
+        9,
+        10,
+        20,
+        21
+      ]
+    },
+    "vcpus": 22,
+    "pinned_cpus": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21
+    ],
+    "pinned_cpus_csv": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21",
+    "lanes": 4,
+    "workers": 2,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "tokio_threads": 16,
+    "p_global": 4,
+    "clients": 1024,
+    "segment_bytes": 1073741824,
+    "target_sst_size": 2147483648,
+    "memtable_limit": 8,
+    "spool_bytes": 21474836480,
+    "compaction": "none",
+    "archive_disk": "ssd2",
+    "warmup_secs": 0,
+    "measure_secs": 2,
+    "latency_sample_every": 16,
+    "wal_cpu_attr_sample_every": 256,
+    "archive_max_concurrency": 3,
+    "quiet_s": 0.75
+  },
+  {
+    "run_id": "bench_hotpath_2s_r1_E_T20_def",
+    "phase": "bench_hotpath_2s",
+    "build": "bench",
+    "diag": true,
+    "perf": false,
+    "perf_stat": true,
+    "perf_delay_s": 0.3,
+    "perf_stat_s": 1.2,
+    "perf_rec_s": null,
+    "round": 1,
+    "arm": "E_T20_def",
+    "arm_short": "E",
+    "affinity_mode": "default",
+    "affinity_layout": {
+      "worker_slots": null,
+      "tokio_slots": null,
+      "bg_cpus": null
+    },
+    "vcpus": 22,
+    "pinned_cpus": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21
+    ],
+    "pinned_cpus_csv": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21",
+    "lanes": 4,
+    "workers": 2,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "tokio_threads": 20,
+    "p_global": 4,
+    "clients": 1024,
+    "segment_bytes": 1073741824,
+    "target_sst_size": 2147483648,
+    "memtable_limit": 8,
+    "spool_bytes": 21474836480,
+    "compaction": "none",
+    "archive_disk": "ssd2",
+    "warmup_secs": 0,
+    "measure_secs": 2,
+    "latency_sample_every": 16,
+    "wal_cpu_attr_sample_every": 256,
+    "archive_max_concurrency": 3,
+    "quiet_s": 0.75
+  },
+  {
+    "run_id": "bench_hotpath_2s_r1_F_T20_pin",
+    "phase": "bench_hotpath_2s",
+    "build": "bench",
+    "diag": true,
+    "perf": false,
+    "perf_stat": true,
+    "perf_delay_s": 0.3,
+    "perf_stat_s": 1.2,
+    "perf_rec_s": null,
+    "round": 1,
+    "arm": "F_T20_pin",
+    "arm_short": "F",
+    "affinity_mode": "pinned_nomig",
+    "affinity_layout": {
+      "worker_slots": [
+        [
+          0
+        ],
+        [
+          11
+        ]
+      ],
+      "tokio_slots": [
+        [
+          1
+        ],
+        [
+          12
+        ],
+        [
+          2
+        ],
+        [
+          13
+        ],
+        [
+          3
+        ],
+        [
+          14
+        ],
+        [
+          4
+        ],
+        [
+          15
+        ],
+        [
+          5
+        ],
+        [
+          16
+        ],
+        [
+          6
+        ],
+        [
+          17
+        ],
+        [
+          7
+        ],
+        [
+          18
+        ],
+        [
+          8
+        ],
+        [
+          19
+        ],
+        [
+          9
+        ],
+        [
+          20
+        ],
+        [
+          10
+        ],
+        [
+          21
+        ]
+      ],
+      "bg_cpus": [
+        8,
+        9,
+        10,
+        19,
+        20,
+        21
+      ]
+    },
+    "vcpus": 22,
+    "pinned_cpus": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21
+    ],
+    "pinned_cpus_csv": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21",
+    "lanes": 4,
+    "workers": 2,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "tokio_threads": 20,
+    "p_global": 4,
+    "clients": 1024,
+    "segment_bytes": 1073741824,
+    "target_sst_size": 2147483648,
+    "memtable_limit": 8,
+    "spool_bytes": 21474836480,
+    "compaction": "none",
+    "archive_disk": "ssd2",
+    "warmup_secs": 0,
+    "measure_secs": 2,
+    "latency_sample_every": 16,
+    "wal_cpu_attr_sample_every": 256,
+    "archive_max_concurrency": 3,
+    "quiet_s": 0.75
+  },
+  {
+    "run_id": "bench_full_45s_r1_A_T10_def",
+    "phase": "bench_full_45s",
+    "build": "bench",
+    "diag": true,
+    "perf": false,
+    "perf_stat": true,
+    "perf_delay_s": 10.0,
+    "perf_stat_s": 20.0,
+    "perf_rec_s": null,
+    "round": 1,
+    "arm": "A_T10_def",
+    "arm_short": "A",
+    "affinity_mode": "default",
+    "affinity_layout": {
+      "worker_slots": null,
+      "tokio_slots": null,
+      "bg_cpus": null
+    },
+    "vcpus": 22,
+    "pinned_cpus": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21
+    ],
+    "pinned_cpus_csv": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21",
+    "lanes": 4,
+    "workers": 2,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "tokio_threads": 10,
+    "p_global": 4,
+    "clients": 1024,
+    "segment_bytes": 1073741824,
+    "target_sst_size": 2147483648,
+    "memtable_limit": 8,
+    "spool_bytes": 21474836480,
+    "compaction": "leveled",
+    "archive_disk": "ssd2",
+    "warmup_secs": 3,
+    "measure_secs": 45,
+    "latency_sample_every": 16,
+    "wal_cpu_attr_sample_every": 4096,
+    "archive_max_concurrency": 3,
+    "quiet_s": 1.5
+  },
+  {
+    "run_id": "bench_full_45s_r1_B_T10_sep",
+    "phase": "bench_full_45s",
+    "build": "bench",
+    "diag": true,
+    "perf": false,
+    "perf_stat": true,
+    "perf_delay_s": 10.0,
+    "perf_stat_s": 20.0,
+    "perf_rec_s": null,
+    "round": 1,
+    "arm": "B_T10_sep",
+    "arm_short": "B",
+    "affinity_mode": "separated",
+    "affinity_layout": {
+      "worker_slots": [
+        [
+          0
+        ],
+        [
+          11
+        ]
+      ],
+      "tokio_slots": [
+        [
+          1
+        ],
+        [
+          2
+        ],
+        [
+          3
+        ],
+        [
+          4
+        ],
+        [
+          5
+        ],
+        [
+          6
+        ],
+        [
+          7
+        ],
+        [
+          8
+        ],
+        [
+          9
+        ],
+        [
+          10
+        ]
+      ],
+      "bg_cpus": [
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21
+      ]
+    },
+    "vcpus": 22,
+    "pinned_cpus": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21
+    ],
+    "pinned_cpus_csv": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21",
+    "lanes": 4,
+    "workers": 2,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "tokio_threads": 10,
+    "p_global": 4,
+    "clients": 1024,
+    "segment_bytes": 1073741824,
+    "target_sst_size": 2147483648,
+    "memtable_limit": 8,
+    "spool_bytes": 21474836480,
+    "compaction": "leveled",
+    "archive_disk": "ssd2",
+    "warmup_secs": 3,
+    "measure_secs": 45,
+    "latency_sample_every": 16,
+    "wal_cpu_attr_sample_every": 4096,
+    "archive_max_concurrency": 3,
+    "quiet_s": 1.5
+  },
+  {
+    "run_id": "bench_full_45s_r1_C_T16_def",
+    "phase": "bench_full_45s",
+    "build": "bench",
+    "diag": true,
+    "perf": false,
+    "perf_stat": true,
+    "perf_delay_s": 10.0,
+    "perf_stat_s": 20.0,
+    "perf_rec_s": null,
+    "round": 1,
+    "arm": "C_T16_def",
+    "arm_short": "C",
+    "affinity_mode": "default",
+    "affinity_layout": {
+      "worker_slots": null,
+      "tokio_slots": null,
+      "bg_cpus": null
+    },
+    "vcpus": 22,
+    "pinned_cpus": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21
+    ],
+    "pinned_cpus_csv": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21",
+    "lanes": 4,
+    "workers": 2,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "tokio_threads": 16,
+    "p_global": 4,
+    "clients": 1024,
+    "segment_bytes": 1073741824,
+    "target_sst_size": 2147483648,
+    "memtable_limit": 8,
+    "spool_bytes": 21474836480,
+    "compaction": "leveled",
+    "archive_disk": "ssd2",
+    "warmup_secs": 3,
+    "measure_secs": 45,
+    "latency_sample_every": 16,
+    "wal_cpu_attr_sample_every": 4096,
+    "archive_max_concurrency": 3,
+    "quiet_s": 1.5
+  },
+  {
+    "run_id": "bench_full_45s_r1_D_T16_sep",
+    "phase": "bench_full_45s",
+    "build": "bench",
+    "diag": true,
+    "perf": false,
+    "perf_stat": true,
+    "perf_delay_s": 10.0,
+    "perf_stat_s": 20.0,
+    "perf_rec_s": null,
+    "round": 1,
+    "arm": "D_T16_sep",
+    "arm_short": "D",
+    "affinity_mode": "separated",
+    "affinity_layout": {
+      "worker_slots": [
+        [
+          0
+        ],
+        [
+          11
+        ]
+      ],
+      "tokio_slots": [
+        [
+          1
+        ],
+        [
+          12
+        ],
+        [
+          2
+        ],
+        [
+          13
+        ],
+        [
+          3
+        ],
+        [
+          14
+        ],
+        [
+          4
+        ],
+        [
+          15
+        ],
+        [
+          5
+        ],
+        [
+          16
+        ],
+        [
+          6
+        ],
+        [
+          17
+        ],
+        [
+          7
+        ],
+        [
+          18
+        ],
+        [
+          8
+        ],
+        [
+          19
+        ]
+      ],
+      "bg_cpus": [
+        9,
+        10,
+        20,
+        21
+      ]
+    },
+    "vcpus": 22,
+    "pinned_cpus": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21
+    ],
+    "pinned_cpus_csv": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21",
+    "lanes": 4,
+    "workers": 2,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "tokio_threads": 16,
+    "p_global": 4,
+    "clients": 1024,
+    "segment_bytes": 1073741824,
+    "target_sst_size": 2147483648,
+    "memtable_limit": 8,
+    "spool_bytes": 21474836480,
+    "compaction": "leveled",
+    "archive_disk": "ssd2",
+    "warmup_secs": 3,
+    "measure_secs": 45,
+    "latency_sample_every": 16,
+    "wal_cpu_attr_sample_every": 4096,
+    "archive_max_concurrency": 3,
+    "quiet_s": 1.5
+  },
+  {
+    "run_id": "bench_full_45s_r1_E_T20_def",
+    "phase": "bench_full_45s",
+    "build": "bench",
+    "diag": true,
+    "perf": false,
+    "perf_stat": true,
+    "perf_delay_s": 10.0,
+    "perf_stat_s": 20.0,
+    "perf_rec_s": null,
+    "round": 1,
+    "arm": "E_T20_def",
+    "arm_short": "E",
+    "affinity_mode": "default",
+    "affinity_layout": {
+      "worker_slots": null,
+      "tokio_slots": null,
+      "bg_cpus": null
+    },
+    "vcpus": 22,
+    "pinned_cpus": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21
+    ],
+    "pinned_cpus_csv": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21",
+    "lanes": 4,
+    "workers": 2,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "tokio_threads": 20,
+    "p_global": 4,
+    "clients": 1024,
+    "segment_bytes": 1073741824,
+    "target_sst_size": 2147483648,
+    "memtable_limit": 8,
+    "spool_bytes": 21474836480,
+    "compaction": "leveled",
+    "archive_disk": "ssd2",
+    "warmup_secs": 3,
+    "measure_secs": 45,
+    "latency_sample_every": 16,
+    "wal_cpu_attr_sample_every": 4096,
+    "archive_max_concurrency": 3,
+    "quiet_s": 1.5
+  },
+  {
+    "run_id": "bench_full_45s_r1_F_T20_pin",
+    "phase": "bench_full_45s",
+    "build": "bench",
+    "diag": true,
+    "perf": false,
+    "perf_stat": true,
+    "perf_delay_s": 10.0,
+    "perf_stat_s": 20.0,
+    "perf_rec_s": null,
+    "round": 1,
+    "arm": "F_T20_pin",
+    "arm_short": "F",
+    "affinity_mode": "pinned_nomig",
+    "affinity_layout": {
+      "worker_slots": [
+        [
+          0
+        ],
+        [
+          11
+        ]
+      ],
+      "tokio_slots": [
+        [
+          1
+        ],
+        [
+          12
+        ],
+        [
+          2
+        ],
+        [
+          13
+        ],
+        [
+          3
+        ],
+        [
+          14
+        ],
+        [
+          4
+        ],
+        [
+          15
+        ],
+        [
+          5
+        ],
+        [
+          16
+        ],
+        [
+          6
+        ],
+        [
+          17
+        ],
+        [
+          7
+        ],
+        [
+          18
+        ],
+        [
+          8
+        ],
+        [
+          19
+        ],
+        [
+          9
+        ],
+        [
+          20
+        ],
+        [
+          10
+        ],
+        [
+          21
+        ]
+      ],
+      "bg_cpus": [
+        8,
+        9,
+        10,
+        19,
+        20,
+        21
+      ]
+    },
+    "vcpus": 22,
+    "pinned_cpus": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21
+    ],
+    "pinned_cpus_csv": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21",
+    "lanes": 4,
+    "workers": 2,
+    "w_per_lane": 256,
+    "w_total": 1024,
+    "tokio_threads": 20,
+    "p_global": 4,
+    "clients": 1024,
+    "segment_bytes": 1073741824,
+    "target_sst_size": 2147483648,
+    "memtable_limit": 8,
+    "spool_bytes": 21474836480,
+    "compaction": "leveled",
+    "archive_disk": "ssd2",
+    "warmup_secs": 3,
+    "measure_secs": 45,
+    "latency_sample_every": 16,
+    "wal_cpu_attr_sample_every": 4096,
+    "archive_max_concurrency": 3,
+    "quiet_s": 1.5
+  }
+]
