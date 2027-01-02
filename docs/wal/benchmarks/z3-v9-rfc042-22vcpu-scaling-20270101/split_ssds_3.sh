@@ -284,7 +284,7 @@ try:
             )
             sys.exit(1)
         raise
-    rc = subprocess.run(["bash", "-euo", "pipefail", "-c", "run_split_ssds"]).returncode
+    rc = subprocess.run(["bash", "-euo", "pipefail", "-c", "run_split_ssds"], pass_fds=(fd,)).returncode
     sys.exit(rc)
 finally:
     os.close(fd)

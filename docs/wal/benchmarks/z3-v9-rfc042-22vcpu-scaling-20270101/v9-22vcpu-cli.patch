@@ -1,5 +1,5 @@
 diff --git a/kv-engine/src/bin/write-perf.rs b/kv-engine/src/bin/write-perf.rs
-index 03deec364c20c198932e51fa6fcf0b87eddf415d..2ebc3b40928b5c2b64a262b19a02b79cec4432e8 100644
+index 03deec364c20c198932e51fa6fcf0b87eddf415d..97871cd2e52576da802c0634f49ee5f43851d946 100644
 --- a/kv-engine/src/bin/write-perf.rs
 +++ b/kv-engine/src/bin/write-perf.rs
 @@ -554,6 +554,8 @@ enum PitrFormatArg {
@@ -105,7 +105,7 @@ index 03deec364c20c198932e51fa6fcf0b87eddf415d..2ebc3b40928b5c2b64a262b19a02b79c
  }
  
  #[derive(Clone, Serialize)]
-@@ -7508,18 +7555,38 @@ fn enable_pitr_for_workload(
+@@ -7508,18 +7555,46 @@ fn enable_pitr_for_workload(
      path: &Path,
      options: LsmStorageOptions,
      batch_size: usize,
@@ -140,6 +140,14 @@ index 03deec364c20c198932e51fa6fcf0b87eddf415d..2ebc3b40928b5c2b64a262b19a02b79c
 +                "refusing to use existing non-empty --pitr-repository path: {}",
 +                repository.display()
 +            );
++            // Remove the verified-empty directory so BackupRepository bootstrap
++            // can create and initialize LOCK via RENAME_NOREPLACE without EEXIST.
++            std::fs::remove_dir(&repository).with_context(|| {
++                format!(
++                    "failed to remove empty --pitr-repository directory before bootstrap: {}",
++                    repository.display()
++                )
++            })?;
 +        }
 +    } else {
 +        let _ = std::fs::remove_dir_all(&repository);
@@ -148,7 +156,7 @@ index 03deec364c20c198932e51fa6fcf0b87eddf415d..2ebc3b40928b5c2b64a262b19a02b79c
      ensure!(
          matches!(
              engine.create_backup(BackupOptions {
-@@ -7561,7 +7628,7 @@ fn enable_pitr_for_workload(
+@@ -7561,7 +7636,7 @@ fn enable_pitr_for_workload(
          }
      }
      #[cfg(target_os = "linux")]
@@ -157,7 +165,7 @@ index 03deec364c20c198932e51fa6fcf0b87eddf415d..2ebc3b40928b5c2b64a262b19a02b79c
          engine.wait_for_pitr_benchmark_maintenance()?;
      }
  
-@@ -7603,10 +7670,10 @@ fn enable_pitr_for_workload(
+@@ -7603,10 +7678,10 @@ fn enable_pitr_for_workload(
              "expected no active V8 DATA backend for PITR v7, but got {:?}",
              actual.v8_data_backend
          );
@@ -170,7 +178,7 @@ index 03deec364c20c198932e51fa6fcf0b87eddf415d..2ebc3b40928b5c2b64a262b19a02b79c
          );
          let env_backend = std::env::var("TOYKV_WAL_V8_DATA_BACKEND")
              .ok()
-@@ -7633,10 +7700,10 @@ fn enable_pitr_for_workload(
+@@ -7633,10 +7708,10 @@ fn enable_pitr_for_workload(
  fn run_wal_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
      let workload = "wal_concurrent";
      let path = prepare_path(cfg, workload)?;
@@ -183,7 +191,7 @@ index 03deec364c20c198932e51fa6fcf0b87eddf415d..2ebc3b40928b5c2b64a262b19a02b79c
      } else {
          (
              KvEngine::open_with_wal_io_mode(&path, options.clone(), cfg.wal_io_mode.into())?,
-@@ -8006,10 +8073,10 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+@@ -8006,10 +8081,10 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
      let workload = "wal_async_point";
      anyhow::ensure!(cfg.tokio_threads > 0, "--tokio-threads must be > 0");
      let path = prepare_path(cfg, workload)?;
@@ -196,7 +204,7 @@ index 03deec364c20c198932e51fa6fcf0b87eddf415d..2ebc3b40928b5c2b64a262b19a02b79c
      } else {
          (
              KvEngine::open_with_wal_io_mode(&path, options.clone(), cfg.wal_io_mode.into())?,
-@@ -8226,7 +8293,43 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+@@ -8226,7 +8301,43 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
              let measure_start = Instant::now();
              #[cfg(feature = "bench")]
              engine.reset_rotation_flush_stall_profile_at(measure_start);
@@ -240,7 +248,7 @@ index 03deec364c20c198932e51fa6fcf0b87eddf415d..2ebc3b40928b5c2b64a262b19a02b79c
              if !measure.is_zero() {
                  tokio::time::sleep(measure).await;
              }
-@@ -8240,6 +8343,26 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+@@ -8240,6 +8351,26 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
              let stop_start = measure_end;
              let cpu_window_end = process_cpu_times();
              let counters_end = collect_counters(&engine)?;
@@ -267,7 +275,7 @@ index 03deec364c20c198932e51fa6fcf0b87eddf415d..2ebc3b40928b5c2b64a262b19a02b79c
  
              let mut agg = TimedPointTaskResult::default();
              tokio::time::timeout(TIMED_DRAIN_TIMEOUT, async {
-@@ -8259,6 +8382,49 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+@@ -8259,6 +8390,49 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
              .context("timed_steady post-deadline drain timed out")??;
              let drain_elapsed = stop_start.elapsed();
  
@@ -317,7 +325,7 @@ index 03deec364c20c198932e51fa6fcf0b87eddf415d..2ebc3b40928b5c2b64a262b19a02b79c
              #[cfg(feature = "bench")]
              let rfs_snap = Some(RotationFlushStallRecord::from(
                  engine.rotation_flush_stall_snapshot(),
-@@ -8458,6 +8624,39 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+@@ -8458,6 +8632,39 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
      let mutex_lock_diagnostics = None;
  
      let counters = collect_counter_delta(&baseline, &window_counters);
@@ -357,7 +365,7 @@ index 03deec364c20c198932e51fa6fcf0b87eddf415d..2ebc3b40928b5c2b64a262b19a02b79c
      runtime.block_on(engine.close_async())?;
      cleanup.finalize()?;
  
-@@ -8509,6 +8708,7 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+@@ -8509,6 +8716,7 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
              wal_rotation_retry_wait_ms,
              rotation_flush_stall,
              wal_pipeline_includes_drain,
@@ -365,7 +373,7 @@ index 03deec364c20c198932e51fa6fcf0b87eddf415d..2ebc3b40928b5c2b64a262b19a02b79c
              ..MeasurementResult::default()
          },
          counters,
-@@ -8530,10 +8730,16 @@ struct WalWriterResult {
+@@ -8530,10 +8738,16 @@ struct WalWriterResult {
  fn run_wal_batch_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
      let workload = "wal_batch_concurrent";
      let path = prepare_path(cfg, workload)?;
@@ -384,7 +392,7 @@ index 03deec364c20c198932e51fa6fcf0b87eddf415d..2ebc3b40928b5c2b64a262b19a02b79c
      } else {
          (
              KvEngine::open_with_wal_io_mode(&path, options.clone(), cfg.wal_io_mode.into())?,
-@@ -8843,10 +9049,10 @@ fn run_wal_mixed_point_batch(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement
+@@ -8843,10 +9057,10 @@ fn run_wal_mixed_point_batch(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement
      let batch_size = cfg.wal_batch_size;
  
      let path = prepare_path(cfg, workload)?;
@@ -397,7 +405,7 @@ index 03deec364c20c198932e51fa6fcf0b87eddf415d..2ebc3b40928b5c2b64a262b19a02b79c
      } else {
          (
              KvEngine::open_with_wal_io_mode(&path, options.clone(), cfg.wal_io_mode.into())?,
-@@ -13540,11 +13746,22 @@ fn prepare_path(cfg: &HarnessConfig, workload: &str) -> Result<PathBuf> {
+@@ -13540,11 +13754,22 @@ fn prepare_path(cfg: &HarnessConfig, workload: &str) -> Result<PathBuf> {
  }
  
  fn finalize_path(cfg: &HarnessConfig, path: &Path) -> Result<()> {
@@ -421,7 +429,7 @@ index 03deec364c20c198932e51fa6fcf0b87eddf415d..2ebc3b40928b5c2b64a262b19a02b79c
              let repository = path.with_extension("pitr-repository");
              remove_path(&repository)?;
              remove_file_if_exists(&incremental_backup_init_lock_path(&repository))?;
-@@ -13557,6 +13774,7 @@ fn finalize_path(cfg: &HarnessConfig, path: &Path) -> Result<()> {
+@@ -13557,6 +13782,7 @@ fn finalize_path(cfg: &HarnessConfig, path: &Path) -> Result<()> {
  struct CleanupPathOnDrop<'a> {
      cfg: &'a HarnessConfig,
      path: &'a Path,
@@ -429,7 +437,7 @@ index 03deec364c20c198932e51fa6fcf0b87eddf415d..2ebc3b40928b5c2b64a262b19a02b79c
      armed: bool,
  }
  
-@@ -13565,12 +13783,21 @@ impl<'a> CleanupPathOnDrop<'a> {
+@@ -13565,12 +13791,21 @@ impl<'a> CleanupPathOnDrop<'a> {
          Self {
              cfg,
              path,
@@ -452,7 +460,7 @@ index 03deec364c20c198932e51fa6fcf0b87eddf415d..2ebc3b40928b5c2b64a262b19a02b79c
          self.armed = result.is_err();
  
          result
-@@ -13580,7 +13807,11 @@ impl<'a> CleanupPathOnDrop<'a> {
+@@ -13580,7 +13815,11 @@ impl<'a> CleanupPathOnDrop<'a> {
  impl Drop for CleanupPathOnDrop<'_> {
      fn drop(&mut self) {
          if self.armed
@@ -465,7 +473,7 @@ index 03deec364c20c198932e51fa6fcf0b87eddf415d..2ebc3b40928b5c2b64a262b19a02b79c
          {
              eprintln!("write-perf cleanup failed: {error:#}");
          }
-@@ -13827,8 +14058,8 @@ fn validate_config(cfg: &HarnessConfig) -> Result<()> {
+@@ -13827,8 +14066,8 @@ fn validate_config(cfg: &HarnessConfig) -> Result<()> {
      );
      if let Some(format) = cfg.pitr_format {
          anyhow::ensure!(cfg.pitr, "--pitr-format requires --pitr");
@@ -476,7 +484,7 @@ index 03deec364c20c198932e51fa6fcf0b87eddf415d..2ebc3b40928b5c2b64a262b19a02b79c
          }
          if format == PitrFormatArg::V6 && cfg.wal_io_mode_explicit {
              anyhow::ensure!(
-@@ -13847,9 +14078,9 @@ fn validate_config(cfg: &HarnessConfig) -> Result<()> {
+@@ -13847,9 +14086,9 @@ fn validate_config(cfg: &HarnessConfig) -> Result<()> {
                  && cfg.wal_io_mode == WalIoModeArg::Parallel
                  && matches!(
                      cfg.pitr_format.unwrap_or(PitrFormatArg::V8),
@@ -488,7 +496,7 @@ index 03deec364c20c198932e51fa6fcf0b87eddf415d..2ebc3b40928b5c2b64a262b19a02b79c
          );
      }
      if cfg.wal_hol_diagnostics {
-@@ -13858,9 +14089,11 @@ fn validate_config(cfg: &HarnessConfig) -> Result<()> {
+@@ -13858,9 +14097,11 @@ fn validate_config(cfg: &HarnessConfig) -> Result<()> {
              "--wal-hol-diagnostics requires a bench build"
          );
          anyhow::ensure!(
@@ -503,7 +511,7 @@ index 03deec364c20c198932e51fa6fcf0b87eddf415d..2ebc3b40928b5c2b64a262b19a02b79c
          );
      }
      if cfg.wal_durability_cycle_trace {
-@@ -13870,9 +14103,12 @@ fn validate_config(cfg: &HarnessConfig) -> Result<()> {
+@@ -13870,9 +14111,12 @@ fn validate_config(cfg: &HarnessConfig) -> Result<()> {
          );
          anyhow::ensure!(
              cfg.pitr
@@ -518,7 +526,7 @@ index 03deec364c20c198932e51fa6fcf0b87eddf415d..2ebc3b40928b5c2b64a262b19a02b79c
          );
          anyhow::ensure!(
              cfg.wal_durability_cycle_client_sample_every > 0,
-@@ -13887,9 +14123,9 @@ fn validate_config(cfg: &HarnessConfig) -> Result<()> {
+@@ -13887,9 +14131,9 @@ fn validate_config(cfg: &HarnessConfig) -> Result<()> {
          anyhow::ensure!(
              matches!(
                  cfg.pitr_format.unwrap_or(PitrFormatArg::V8),
@@ -530,7 +538,7 @@ index 03deec364c20c198932e51fa6fcf0b87eddf415d..2ebc3b40928b5c2b64a262b19a02b79c
          );
      }
      if let Some(sample_every) = cfg.wal_completion_timeline_sample_every {
-@@ -13916,9 +14152,11 @@ fn validate_config(cfg: &HarnessConfig) -> Result<()> {
+@@ -13916,9 +14160,11 @@ fn validate_config(cfg: &HarnessConfig) -> Result<()> {
              "--wal-v8-durability-sample-every requires a bench build"
          );
          anyhow::ensure!(
@@ -545,7 +553,7 @@ index 03deec364c20c198932e51fa6fcf0b87eddf415d..2ebc3b40928b5c2b64a262b19a02b79c
          );
      }
      if let Some(sample_every) = cfg.wal_cpu_attribution_sample_every {
-@@ -13934,10 +14172,10 @@ fn validate_config(cfg: &HarnessConfig) -> Result<()> {
+@@ -13934,10 +14180,10 @@ fn validate_config(cfg: &HarnessConfig) -> Result<()> {
              cfg.pitr
                  && matches!(
                      cfg.pitr_format.unwrap_or(PitrFormatArg::V8),
@@ -558,7 +566,7 @@ index 03deec364c20c198932e51fa6fcf0b87eddf415d..2ebc3b40928b5c2b64a262b19a02b79c
          );
      }
      if cfg.producer_stage_probe_sample_every.is_some() {
-@@ -14546,6 +14784,96 @@ mod tests {
+@@ -14546,6 +14792,125 @@ mod tests {
          assert!(init_lock.exists());
      }
  
@@ -629,6 +637,35 @@ index 03deec364c20c198932e51fa6fcf0b87eddf415d..2ebc3b40928b5c2b64a262b19a02b79c
 +        );
 +    }
 +
++    #[test]
++    fn pitr_enable_accepts_existing_empty_external_repository() {
++        let tmp = tempfile::tempdir().expect("create temporary directory");
++        let db_path = tmp.path().join("wal_async_point");
++        let empty_repo = tmp.path().join("empty-repo");
++        fs::create_dir(&db_path).expect("create benchmark database");
++        fs::create_dir(&empty_repo).expect("create empty external repository");
++
++        let mut cfg = legacy_cfg();
++        cfg.num = 100;
++        cfg.pitr = true;
++        cfg.cleanup = true;
++        cfg.wal_io_mode = WalIoModeArg::Leader;
++        cfg.pitr_repository = Some(empty_repo.clone());
++        let options = cfg.build_options(true, false);
++
++        let mut cleanup = CleanupPathOnDrop::new(&cfg, &db_path);
++        let (engine, _) = enable_pitr_for_workload(&cfg, &db_path, options, 1, &mut cleanup)
++            .expect("empty external repository should be initialized and accepted");
++        assert!(
++            empty_repo.join("LOCK").exists(),
++            "repository should be initialized with LOCK"
++        );
++        engine.close().expect("close engine");
++        cleanup.finalize().expect("finalize cleanup");
++        assert!(!db_path.exists(), "database dir should be cleaned up");
++        assert!(!empty_repo.exists(), "empty repo should be cleaned up");
++    }
++
 +    #[cfg(all(feature = "bench", target_os = "linux"))]
 +    #[test]
 +    fn v9_pitr_diagnostic_flags_pass_validate_config() {
@@ -655,7 +692,7 @@ index 03deec364c20c198932e51fa6fcf0b87eddf415d..2ebc3b40928b5c2b64a262b19a02b79c
      #[test]
      fn pitr_format_controls_select_scheduler_without_relabeling_v7() {
          let cfg = legacy_cfg();
-@@ -16710,6 +17038,8 @@ mod tests {
+@@ -16710,6 +17075,8 @@ mod tests {
              wal_io_mode: WalIoModeArg::Leader,
              wal_io_mode_explicit: false,
              expected_v8_data_backend: None,
@@ -664,7 +701,7 @@ index 03deec364c20c198932e51fa6fcf0b87eddf415d..2ebc3b40928b5c2b64a262b19a02b79c
              wal_sync_diagnostics: false,
              wal_durability_cycle_trace: false,
              wal_durability_cycle_client_sample_every: 16,
-@@ -19666,6 +19996,8 @@ mod tests {
+@@ -19666,6 +20033,8 @@ mod tests {
              wal_io_mode: WalIoModeArg::Leader,
              wal_io_mode_explicit: false,
              expected_v8_data_backend: None,
