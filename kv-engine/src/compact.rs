@@ -1021,8 +1021,18 @@ impl LsmStorageInner {
     }
 
     pub fn force_full_compaction(&self) -> Result<()> {
+        // Serialize against background `trigger_compaction` and other
+        // `force_full_compaction` calls before loading state so L1 SSTs,
+        // level-1 range-only SSTs, and the bottom-level check cannot drift.
+        let _compaction_guard = self.compaction_lock.lock();
         let state = self.state.load_full();
         let ssts_to_compact = (&state.l0_sstables, &state.levels[0].1);
+        let input_range_only_ids = state
+            .range_only_ssts
+            .iter()
+            .find(|(lvl, _)| *lvl == 1)
+            .map(|(_, ids)| ids.clone())
+            .unwrap_or_default();
         let task = CompactionTask::ForceFullCompaction {
             l0_sstables: ssts_to_compact.0.clone(),
             l1_sstables: ssts_to_compact.1.clone(),
@@ -1045,6 +1055,7 @@ impl LsmStorageInner {
 
         let Some(old_range_only_ids) = self.publish_force_full_compaction_result(
             (ssts_to_compact.0.as_slice(), ssts_to_compact.1.as_slice()),
+            &input_range_only_ids,
             task,
             &new_ssts,
             &new_range_only_ssts,
@@ -1338,7 +1349,7 @@ impl LsmStorageInner {
         let state = self.state.load();
 
         match task {
-            CompactionTask::Simple(_) => {
+            CompactionTask::Simple(_) | CompactionTask::ForceFullCompaction { .. } => {
                 let Some(level) = target_level else {
                     return Vec::new();
                 };
@@ -1346,8 +1357,8 @@ impl LsmStorageInner {
                 else {
                     return Vec::new();
                 };
-                // Simple compaction compacts the whole level, so every range-only SST at the
-                // target level is part of the input set.
+                // Simple and ForceFull compactions compact the whole target level,
+                // so every range-only SST at that level is part of the input set.
                 ro_ids.clone()
             }
             CompactionTask::Tiered(t) => t
@@ -1737,9 +1748,11 @@ impl LsmStorageInner {
         Ok(Some(output_metadata))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn publish_force_full_compaction_result(
         &self,
         ssts_to_compact: (&[usize], &[usize]),
+        input_range_only_ids: &[usize],
         task: CompactionTask,
         new_ssts: &[Arc<SsTable>],
         new_range_only_ssts: &[Arc<SsTable>],
@@ -1793,25 +1806,38 @@ impl LsmStorageInner {
             .for_each(|id| {
                 snapshot.sstables.remove(id);
             });
-        // Remove old range-only SSTs from level 1 and drop their table entries.
-        let old_range_only_ids = if let Some((_, ro_ids)) = snapshot
+        // Remove only the level-1 range-only SSTs that were actually captured as inputs.
+        let ro_rm: HashSet<usize> = input_range_only_ids.iter().copied().collect();
+        if let Some((_, ro_ids)) = snapshot
             .range_only_ssts
             .iter_mut()
             .find(|(lvl, _)| *lvl == 1)
         {
-            std::mem::take(ro_ids)
-        } else {
-            Vec::new()
-        };
-        for id in &old_range_only_ids {
+            ro_ids.retain(|id| !ro_rm.contains(id));
+        }
+        snapshot.range_only_ssts.retain(|(_, ids)| !ids.is_empty());
+        for id in input_range_only_ids {
             snapshot.sstables.remove(id);
         }
+        let old_range_only_ids = input_range_only_ids.to_vec();
 
+        // Remove only the L1 SSTs that were actually compacted, then insert and sort outputs.
+        let l1_rm: HashSet<usize> = ssts_to_compact.1.iter().copied().collect();
         let new_sst_ids: Vec<_> = new_ssts.iter().map(|t| t.sst_id()).collect();
-        snapshot.levels[0].1.clone_from(&new_sst_ids);
         for sst in new_ssts.iter().chain(new_range_only_ssts.iter()) {
             snapshot.sstables.insert(sst.sst_id(), sst.clone());
         }
+        snapshot.levels[0].1.retain(|id| !l1_rm.contains(id));
+        snapshot.levels[0].1.extend(new_sst_ids.iter().copied());
+        snapshot.levels[0].1.sort_by(|a, b| {
+            let a_key = snapshot.sstables.get(a).and_then(|sst| sst.first_key());
+            let b_key = snapshot.sstables.get(b).and_then(|sst| sst.first_key());
+
+            match (a_key, b_key) {
+                (Some(ak), Some(bk)) => ak.cmp(bk),
+                _ => a.cmp(b),
+            }
+        });
         // Add range-only SSTs to level 1 (create entry if missing).
         let new_ro_ids: Vec<usize> = new_range_only_ssts.iter().map(|t| t.sst_id()).collect();
         if !new_ro_ids.is_empty() {
@@ -2358,6 +2384,12 @@ impl LsmStorageInner {
     /// Check whether any mixed SSTs have a high enough proportion of
     /// expired TTL entries to justify compaction.
     pub(crate) fn trigger_compaction(&self) -> Result<CompactionTriggerOutcome> {
+        // Defer immediately when another compaction (e.g., `force_full_compaction`)
+        // holds `compaction_lock` so background shutdown never blocks on it.
+        let Some(_compaction_guard) = self.compaction_lock.try_lock() else {
+            return Ok(CompactionTriggerOutcome::Deferred);
+        };
+
         // TTL background scan: drop fully-expired TTL-only SSTs at the
         // bottommost level. Mixed SSTs with expired entries are prioritized
         // by the compaction controller's generate_compaction_task.
@@ -3587,5 +3619,214 @@ mod tests {
             storage.get(b"old:drop").unwrap(),
             Some(Bytes::from_static(b"v1"))
         );
+    }
+
+    #[test]
+    fn force_full_compaction_defers_concurrent_trigger_compaction_and_preserves_new_l0_keys() {
+        use crate::lsm_storage::WriteBatchRecord;
+        use std::{sync::mpsc, time::Duration};
+
+        let dir = tempdir().unwrap();
+        let storage = Arc::new(LsmStorageInner::open(&dir, leveled_test_options()).unwrap());
+
+        storage.put(b"k1", b"v1").unwrap();
+        flush_memtable_for_test(&storage);
+        storage.put(b"k2", b"v2").unwrap();
+        flush_memtable_for_test(&storage);
+
+        let (hashed_tx, hashed_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let hashed_tx = Arc::new(parking_lot::Mutex::new(Some(hashed_tx)));
+        let resume_rx = Arc::new(parking_lot::Mutex::new(Some(resume_rx)));
+        *storage.compaction_pre_publish_hash_hook.lock() = Some(Arc::new(move || {
+            if let Some(tx) = hashed_tx.lock().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = resume_rx.lock().take() {
+                rx.recv_timeout(Duration::from_secs(5))
+                    .expect("timed out waiting to resume force_full_compaction");
+            }
+        }));
+
+        let worker_storage = Arc::clone(&storage);
+        let worker = std::thread::spawn(move || worker_storage.force_full_compaction());
+
+        hashed_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("force_full_compaction must enter pre-publish hash hook");
+
+        // Flush new L0 SSTs and a range delete while force_full_compaction is paused.
+        storage.put(b"k3", b"v3").unwrap();
+        flush_memtable_for_test(&storage);
+        storage.put(b"k4", b"v4").unwrap();
+        storage
+            .write_batch(&[WriteBatchRecord::DelRange(b"k1", b"k2")])
+            .unwrap();
+        flush_memtable_for_test(&storage);
+
+        assert_eq!(
+            storage.trigger_compaction().unwrap(),
+            CompactionTriggerOutcome::Deferred,
+            "trigger_compaction must defer while force_full_compaction holds compaction_lock"
+        );
+
+        resume_tx.send(()).unwrap();
+        worker.join().unwrap().unwrap();
+        *storage.compaction_pre_publish_hash_hook.lock() = None;
+
+        assert_eq!(
+            storage.trigger_compaction().unwrap(),
+            CompactionTriggerOutcome::Submitted
+        );
+
+        let verify = |s: &LsmStorageInner| {
+            assert_eq!(s.get(b"k1").unwrap(), None);
+            assert_eq!(s.get(b"k2").unwrap(), Some(Bytes::from_static(b"v2")));
+            assert_eq!(s.get(b"k3").unwrap(), Some(Bytes::from_static(b"v3")));
+            assert_eq!(s.get(b"k4").unwrap(), Some(Bytes::from_static(b"v4")));
+        };
+        verify(&storage);
+        drop(storage);
+
+        let reopened = LsmStorageInner::open(&dir, leveled_test_options()).unwrap();
+        verify(&reopened);
+    }
+
+    #[test]
+    fn force_full_compaction_waits_for_in_flight_trigger_compaction() {
+        use std::{sync::mpsc, time::Duration};
+
+        let dir = tempdir().unwrap();
+        let storage = Arc::new(LsmStorageInner::open(&dir, leveled_test_options()).unwrap());
+
+        storage.put(b"a1", b"v1").unwrap();
+        flush_memtable_for_test(&storage);
+        storage.put(b"a2", b"v2").unwrap();
+        flush_memtable_for_test(&storage);
+
+        let (trig_tx, trig_rx) = mpsc::channel();
+        let (trig_resume_tx, trig_resume_rx) = mpsc::channel();
+        let (full_tx, full_rx) = mpsc::channel();
+        let trig_tx = Arc::new(parking_lot::Mutex::new(Some(trig_tx)));
+        let trig_resume_rx = Arc::new(parking_lot::Mutex::new(Some(trig_resume_rx)));
+        let full_tx = Arc::new(parking_lot::Mutex::new(Some(full_tx)));
+        let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        *storage.compaction_pre_publish_hash_hook.lock() = Some(Arc::new(move || {
+            if first.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                if let Some(tx) = trig_tx.lock().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = trig_resume_rx.lock().take() {
+                    rx.recv_timeout(Duration::from_secs(5))
+                        .expect("timed out waiting to resume trigger_compaction");
+                }
+            } else if let Some(tx) = full_tx.lock().take() {
+                let _ = tx.send(());
+            }
+        }));
+
+        let trig_storage = Arc::clone(&storage);
+        let trig_worker = std::thread::spawn(move || trig_storage.trigger_compaction());
+
+        trig_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("trigger_compaction must enter pre-publish hash hook");
+
+        let full_storage = Arc::clone(&storage);
+        let full_worker = std::thread::spawn(move || full_storage.force_full_compaction());
+
+        assert!(
+            matches!(
+                full_rx.recv_timeout(Duration::from_millis(100)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "force_full_compaction must wait for in-flight trigger_compaction to release compaction_lock"
+        );
+
+        trig_resume_tx.send(()).unwrap();
+        assert_eq!(
+            trig_worker.join().unwrap().unwrap(),
+            CompactionTriggerOutcome::Submitted
+        );
+        full_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("force_full_compaction should run once trigger_compaction completes");
+        full_worker.join().unwrap().unwrap();
+        *storage.compaction_pre_publish_hash_hook.lock() = None;
+
+        assert_eq!(storage.get(b"a1").unwrap(), Some(Bytes::from_static(b"v1")));
+        assert_eq!(storage.get(b"a2").unwrap(), Some(Bytes::from_static(b"v2")));
+        drop(storage);
+
+        let reopened = LsmStorageInner::open(&dir, leveled_test_options()).unwrap();
+        assert_eq!(
+            reopened.get(b"a1").unwrap(),
+            Some(Bytes::from_static(b"v1"))
+        );
+        assert_eq!(
+            reopened.get(b"a2").unwrap(),
+            Some(Bytes::from_static(b"v2"))
+        );
+    }
+
+    #[test]
+    fn force_full_compaction_reserves_level1_range_only_ssts() {
+        use crate::lsm_storage::WriteBatchRecord;
+
+        let dir = tempdir().unwrap();
+        let storage = Arc::new(LsmStorageInner::open(&dir, leveled_test_options()).unwrap());
+
+        storage.put(b"a", b"1").unwrap();
+        flush_memtable_for_test(&storage);
+        storage
+            .write_batch(&[WriteBatchRecord::DelRange(b"m", b"z")])
+            .unwrap();
+        flush_memtable_for_test(&storage);
+        storage.force_full_compaction().unwrap();
+
+        let ro_id = storage
+            .state
+            .load()
+            .range_only_ssts
+            .iter()
+            .find(|(lvl, _)| *lvl == 1)
+            .and_then(|(_, ids)| ids.first().copied())
+            .expect("expected level-1 range-only SST after force_full_compaction");
+
+        assert!(storage.try_reserve_ssts(&[ro_id]));
+        // Even with a new L0 SST present, force_full_compaction must defer while
+        // the level-1 range-only SST is reserved.
+        storage.put(b"b", b"2").unwrap();
+        flush_memtable_for_test(&storage);
+        storage.force_full_compaction().unwrap();
+
+        {
+            let state = storage.state.load();
+            assert!(
+                state
+                    .range_only_ssts
+                    .iter()
+                    .find(|(lvl, _)| *lvl == 1)
+                    .is_some_and(|(_, ids)| ids.contains(&ro_id)),
+                "reserved level-1 range-only SST {ro_id} must be preserved"
+            );
+            assert!(state.sstables.contains_key(&ro_id));
+            assert!(
+                !state.l0_sstables.is_empty(),
+                "force_full_compaction should not have compacted while range-only SST was reserved"
+            );
+        }
+
+        storage.release_reserved_ssts(&[ro_id]);
+        storage.force_full_compaction().unwrap();
+
+        let state = storage.state.load();
+        assert!(
+            state.l0_sstables.is_empty(),
+            "force_full_compaction should succeed once range-only SST is released"
+        );
+        drop(state);
+        assert_eq!(storage.get(b"a").unwrap(), Some(Bytes::from_static(b"1")));
+        assert_eq!(storage.get(b"b").unwrap(), Some(Bytes::from_static(b"2")));
     }
 }
