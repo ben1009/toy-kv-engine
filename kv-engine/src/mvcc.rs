@@ -645,7 +645,6 @@ pub(crate) struct LsmMvccInner {
     recorded_at_high_water: Mutex<Option<crate::pitr::RecordedAt>>,
     publication: CachePadded<Mutex<PublicationState>>,
     publication_condvar: Condvar,
-    async_publication_changed: CachePadded<tokio::sync::Notify>,
     /// Mirror of `publication.{admission_open, poisoned_at}`, so the write path
     /// can reject a reservation without taking the publication lock.
     ///
@@ -696,6 +695,10 @@ struct PublicationState {
     /// assigned `commit_ts` so frontier advancement / poison only notifies the
     /// covered publishers.
     parked_publishers: BTreeMap<u64, Arc<PublicationSignal>>,
+    /// Asynchronous publishers waiting for their `commit_ts` to become visible
+    /// (or poisoned), keyed by `commit_ts` for targeted wakeup outside
+    /// `self.publication`.
+    parked_async_publishers: BTreeMap<u64, std::task::Waker>,
     /// Exact counters for asynchronous MVCC publication in benchmark builds.
     #[cfg(feature = "bench")]
     async_counters: AsyncMvccPublicationCounters,
@@ -726,34 +729,220 @@ impl PublicationSignal {
     }
 }
 
-enum PublicationWakeups {
+enum SyncPublicationWakeups {
     None,
     One(Arc<PublicationSignal>),
     Many(Vec<Arc<PublicationSignal>>),
 }
 
+struct PublicationWakeups {
+    sync: SyncPublicationWakeups,
+    async_wakers: smallvec::SmallVec<[std::task::Waker; 16]>,
+}
+
 impl PublicationWakeups {
+    fn none() -> Self {
+        Self {
+            sync: SyncPublicationWakeups::None,
+            async_wakers: smallvec::SmallVec::new(),
+        }
+    }
+
     fn push(&mut self, thread: Arc<PublicationSignal>) {
-        match std::mem::replace(self, Self::None) {
-            Self::None => *self = Self::One(thread),
-            Self::One(first) => *self = Self::Many(vec![first, thread]),
-            Self::Many(mut list) => {
+        match std::mem::replace(&mut self.sync, SyncPublicationWakeups::None) {
+            SyncPublicationWakeups::None => self.sync = SyncPublicationWakeups::One(thread),
+            SyncPublicationWakeups::One(first) => {
+                self.sync = SyncPublicationWakeups::Many(vec![first, thread]);
+            }
+            SyncPublicationWakeups::Many(mut list) => {
                 list.push(thread);
-                *self = Self::Many(list);
+                self.sync = SyncPublicationWakeups::Many(list);
             }
         }
     }
 
+    fn push_async(&mut self, waker: std::task::Waker) {
+        self.async_wakers.push(waker);
+    }
+
     fn notify_all(self) {
-        match self {
-            Self::None => {}
-            Self::One(thread) => thread.notify(),
-            Self::Many(list) => {
+        match self.sync {
+            SyncPublicationWakeups::None => {}
+            SyncPublicationWakeups::One(thread) => thread.notify(),
+            SyncPublicationWakeups::Many(list) => {
                 for thread in list {
                     thread.notify();
                 }
             }
         }
+        for waker in self.async_wakers {
+            waker.wake();
+        }
+    }
+}
+
+pub(crate) struct PublishCommitTsFuture<'a> {
+    mvcc: &'a LsmMvccInner,
+    commit_ts: u64,
+    registered: bool,
+    completed: bool,
+}
+
+impl Drop for PublishCommitTsFuture<'_> {
+    fn drop(&mut self) {
+        if self.registered && !self.completed {
+            self.mvcc
+                .publication
+                .lock()
+                .parked_async_publishers
+                .remove(&self.commit_ts);
+        }
+    }
+}
+
+impl std::future::Future for PublishCommitTsFuture<'_> {
+    type Output = anyhow::Result<()>;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let this = self.get_mut();
+        debug_assert!(
+            !this.completed,
+            "PublishCommitTsFuture polled after completion"
+        );
+        let (_publication_lock_timer, mut publication) = crate::wal::mutex_diagnostics::lock(
+            &*this.mvcc.publication,
+            crate::wal::mutex_diagnostics::MutexLockKind::MvccPublication,
+        );
+        #[cfg(feature = "bench")]
+        {
+            publication.async_counters.lock_acquisitions = publication
+                .async_counters
+                .lock_acquisitions
+                .saturating_add(1);
+        }
+        if !this.registered {
+            #[cfg(feature = "bench")]
+            {
+                publication.async_counters.calls =
+                    publication.async_counters.calls.saturating_add(1);
+            }
+            if publication
+                .poisoned_at
+                .is_some_and(|poison| this.commit_ts >= poison)
+            {
+                this.completed = true;
+                return std::task::Poll::Ready(Err(anyhow::anyhow!(
+                    "commit sequencer requires recovery after unknown WAL durability"
+                )));
+            }
+            if this.commit_ts < publication.next_to_publish {
+                #[cfg(feature = "bench")]
+                {
+                    publication.async_counters.fast_path_already_published = publication
+                        .async_counters
+                        .fast_path_already_published
+                        .saturating_add(1);
+                }
+                this.mvcc.finish_publication_locked(&publication);
+                this.completed = true;
+                return std::task::Poll::Ready(Ok(()));
+            }
+            if this.commit_ts == publication.next_to_publish {
+                this.mvcc
+                    .current_ts
+                    .store(this.commit_ts, Ordering::Release);
+                publication.next_to_publish = this.commit_ts.saturating_add(1);
+            } else {
+                let inserted = publication.ready.insert(this.commit_ts);
+                debug_assert!(inserted, "commit publication is registered once");
+            }
+            let wake_threads = this.mvcc.advance_ready_publications(&mut publication);
+            if publication.next_to_publish > this.commit_ts {
+                #[cfg(feature = "bench")]
+                {
+                    publication.async_counters.fast_path_in_order = publication
+                        .async_counters
+                        .fast_path_in_order
+                        .saturating_add(1);
+                }
+                this.mvcc.finish_publication_locked(&publication);
+                this.completed = true;
+                drop(publication);
+                drop(_publication_lock_timer);
+                wake_threads.notify_all();
+                return std::task::Poll::Ready(Ok(()));
+            }
+            let replaced = publication
+                .parked_async_publishers
+                .insert(this.commit_ts, cx.waker().clone());
+            debug_assert!(replaced.is_none(), "async commit waiter registered once");
+            this.registered = true;
+            #[cfg(feature = "bench")]
+            {
+                publication.async_counters.slow_path_entries = publication
+                    .async_counters
+                    .slow_path_entries
+                    .saturating_add(1);
+                publication.async_counters.notification_waits = publication
+                    .async_counters
+                    .notification_waits
+                    .saturating_add(1);
+            }
+            drop(publication);
+            drop(_publication_lock_timer);
+            wake_threads.notify_all();
+            return std::task::Poll::Pending;
+        }
+
+        // Subsequent poll after targeted wakeup (or spurious runtime re-poll).
+        #[cfg(feature = "bench")]
+        {
+            publication.async_counters.repeat_lock_acquisitions = publication
+                .async_counters
+                .repeat_lock_acquisitions
+                .saturating_add(1);
+        }
+        if publication.next_to_publish > this.commit_ts {
+            publication.parked_async_publishers.remove(&this.commit_ts);
+            this.mvcc.finish_publication_locked(&publication);
+            this.completed = true;
+            return std::task::Poll::Ready(Ok(()));
+        }
+        if publication
+            .poisoned_at
+            .is_some_and(|poison| this.commit_ts >= poison)
+        {
+            publication.parked_async_publishers.remove(&this.commit_ts);
+            this.completed = true;
+            return std::task::Poll::Ready(Err(anyhow::anyhow!(
+                "commit sequencer requires recovery after unknown WAL durability"
+            )));
+        }
+        match publication.parked_async_publishers.entry(this.commit_ts) {
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                if !entry.get().will_wake(cx.waker()) {
+                    entry.insert(cx.waker().clone());
+                }
+            }
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(cx.waker().clone());
+            }
+        }
+        #[cfg(feature = "bench")]
+        {
+            publication.async_counters.spurious_wakeups = publication
+                .async_counters
+                .spurious_wakeups
+                .saturating_add(1);
+            publication.async_counters.notification_waits = publication
+                .async_counters
+                .notification_waits
+                .saturating_add(1);
+        }
+        std::task::Poll::Pending
     }
 }
 
@@ -1083,7 +1272,6 @@ impl LsmMvccInner {
             // The gate stays closed: a poisoned sequencer refuses writes until
             // the database is reopened, whether or not the barrier was armed.
             self.publication_condvar.notify_all();
-            self.async_publication_changed.notify_waiters();
             anyhow::bail!("commit publication barrier requires recovery");
         }
         // Every commit admitted so far has now published or been retired, so
@@ -1116,7 +1304,6 @@ impl LsmMvccInner {
             self.commit_gate.store(false, Ordering::SeqCst);
         }
         self.publication_condvar.notify_all();
-        self.async_publication_changed.notify_waiters();
     }
 
     pub(crate) fn closed_admission_generation(&self) -> Option<u64> {
@@ -1136,7 +1323,6 @@ impl LsmMvccInner {
         publication.admission_open = true;
         self.commit_gate.store(false, Ordering::SeqCst);
         self.publication_condvar.notify_all();
-        self.async_publication_changed.notify_waiters();
 
         true
     }
@@ -1224,6 +1410,7 @@ impl LsmMvccInner {
                 poisoned_at: None,
                 waiters: 0,
                 parked_publishers: BTreeMap::new(),
+                parked_async_publishers: BTreeMap::new(),
                 #[cfg(feature = "bench")]
                 async_counters: AsyncMvccPublicationCounters::default(),
             })),
@@ -1231,7 +1418,6 @@ impl LsmMvccInner {
             frontier: CachePadded::new(AtomicU64::new(initial_ts.saturating_add(1))),
             in_flight: CachePadded::new(AtomicU64::new(0)),
             publication_condvar: Condvar::new(),
-            async_publication_changed: CachePadded::new(tokio::sync::Notify::new()),
             #[cfg(feature = "bench")]
             publication_diagnostics: PublicationDiagnostics::default(),
             watermark: Watermark::new(),
@@ -1289,7 +1475,6 @@ impl LsmMvccInner {
 
         if publication.waiters > 0 {
             self.publication_condvar.notify_all();
-            self.async_publication_changed.notify_waiters();
         }
 
         true
@@ -1380,7 +1565,6 @@ impl LsmMvccInner {
         // visible by another publisher but whose calls have not yet finished.
         if publication.waiters > 0 && !publication.admission_open {
             self.publication_condvar.notify_all();
-            self.async_publication_changed.notify_waiters();
         }
     }
 
@@ -1681,7 +1865,7 @@ impl LsmMvccInner {
             self.current_ts.store(timestamp, Ordering::Release);
         }
         self.publish_frontier(publication);
-        let mut wake_threads = PublicationWakeups::None;
+        let mut wake_threads = PublicationWakeups::none();
         if publication.next_to_publish != previous_frontier {
             while publication
                 .parked_publishers
@@ -1692,7 +1876,15 @@ impl LsmMvccInner {
                     wake_threads.push(thread);
                 }
             }
-            self.async_publication_changed.notify_waiters();
+            while publication
+                .parked_async_publishers
+                .first_key_value()
+                .is_some_and(|(&ts, _)| ts < publication.next_to_publish)
+            {
+                if let Some((_, waker)) = publication.parked_async_publishers.pop_first() {
+                    wake_threads.push_async(waker);
+                }
+            }
             if publication.waiters > 0 {
                 self.publication_condvar.notify_all();
             }
@@ -1826,7 +2018,7 @@ impl LsmMvccInner {
         // Writes must fail closed from here on, including the ones that would
         // otherwise take the lock-free reservation path.
         self.commit_gate.store(true, Ordering::SeqCst);
-        let mut wake_threads = PublicationWakeups::None;
+        let mut wake_threads = PublicationWakeups::none();
         while publication
             .parked_publishers
             .last_key_value()
@@ -1836,8 +2028,16 @@ impl LsmMvccInner {
                 wake_threads.push(thread);
             }
         }
+        while publication
+            .parked_async_publishers
+            .last_key_value()
+            .is_some_and(|(&ts, _)| ts >= poisoned)
+        {
+            if let Some((_, waker)) = publication.parked_async_publishers.pop_last() {
+                wake_threads.push_async(waker);
+            }
+        }
         self.publication_condvar.notify_all();
-        self.async_publication_changed.notify_waiters();
         wake_threads
     }
 
@@ -1848,127 +2048,12 @@ impl LsmMvccInner {
         wake_threads.notify_all();
     }
 
-    pub(crate) async fn publish_commit_ts_async(&self, commit_ts: u64) -> anyhow::Result<()> {
-        let mut notification = {
-            let (_publication_lock_timer, mut publication) = crate::wal::mutex_diagnostics::lock(
-                &*self.publication,
-                crate::wal::mutex_diagnostics::MutexLockKind::MvccPublication,
-            );
-            #[cfg(feature = "bench")]
-            {
-                publication.async_counters.calls =
-                    publication.async_counters.calls.saturating_add(1);
-                publication.async_counters.lock_acquisitions = publication
-                    .async_counters
-                    .lock_acquisitions
-                    .saturating_add(1);
-            }
-            anyhow::ensure!(
-                !publication
-                    .poisoned_at
-                    .is_some_and(|poison| commit_ts >= poison),
-                "commit sequencer requires recovery after unknown WAL durability"
-            );
-            if commit_ts < publication.next_to_publish {
-                #[cfg(feature = "bench")]
-                {
-                    publication.async_counters.fast_path_already_published = publication
-                        .async_counters
-                        .fast_path_already_published
-                        .saturating_add(1);
-                }
-                self.finish_publication_locked(&publication);
-                return Ok(());
-            }
-            if commit_ts == publication.next_to_publish {
-                self.current_ts.store(commit_ts, Ordering::Release);
-                publication.next_to_publish = commit_ts.saturating_add(1);
-            } else {
-                let inserted = publication.ready.insert(commit_ts);
-                debug_assert!(inserted, "commit publication is registered once");
-            }
-            let wake_threads = self.advance_ready_publications(&mut publication);
-            if publication.next_to_publish > commit_ts {
-                #[cfg(feature = "bench")]
-                {
-                    publication.async_counters.fast_path_in_order = publication
-                        .async_counters
-                        .fast_path_in_order
-                        .saturating_add(1);
-                }
-                self.finish_publication_locked(&publication);
-                drop(publication);
-                drop(_publication_lock_timer);
-                wake_threads.notify_all();
-                return Ok(());
-            }
-            // Capture the `notify_waiters()` generation only on the slow path
-            // while holding `self.publication`. Fast paths avoid the `SeqCst`
-            // load in `Notify::notified()`, and because every notifier calls
-            // `notify_waiters()` under `self.publication`, any subsequent
-            // broadcast wakes this `Notified` even before its first poll
-            // without calling `enable()` or nesting `Notify`'s waiter lock.
-            let notification = self.async_publication_changed.notified();
-            #[cfg(feature = "bench")]
-            {
-                publication.async_counters.slow_path_entries = publication
-                    .async_counters
-                    .slow_path_entries
-                    .saturating_add(1);
-                publication.async_counters.notification_waits = publication
-                    .async_counters
-                    .notification_waits
-                    .saturating_add(1);
-            }
-            drop(publication);
-            drop(_publication_lock_timer);
-            wake_threads.notify_all();
-            notification
-        };
-
-        loop {
-            notification.await;
-            notification = {
-                #[cfg_attr(not(feature = "bench"), allow(unused_mut))]
-                let (_publication_lock_timer, mut publication) =
-                    crate::wal::mutex_diagnostics::lock(
-                        &*self.publication,
-                        crate::wal::mutex_diagnostics::MutexLockKind::MvccPublication,
-                    );
-                #[cfg(feature = "bench")]
-                {
-                    publication.async_counters.lock_acquisitions = publication
-                        .async_counters
-                        .lock_acquisitions
-                        .saturating_add(1);
-                    publication.async_counters.repeat_lock_acquisitions = publication
-                        .async_counters
-                        .repeat_lock_acquisitions
-                        .saturating_add(1);
-                }
-                if publication.next_to_publish > commit_ts {
-                    self.finish_publication_locked(&publication);
-                    return Ok(());
-                }
-                anyhow::ensure!(
-                    !publication
-                        .poisoned_at
-                        .is_some_and(|poison| commit_ts >= poison),
-                    "commit sequencer requires recovery after unknown WAL durability"
-                );
-                #[cfg(feature = "bench")]
-                {
-                    publication.async_counters.spurious_wakeups = publication
-                        .async_counters
-                        .spurious_wakeups
-                        .saturating_add(1);
-                    publication.async_counters.notification_waits = publication
-                        .async_counters
-                        .notification_waits
-                        .saturating_add(1);
-                }
-                self.async_publication_changed.notified()
-            };
+    pub(crate) fn publish_commit_ts_async(&self, commit_ts: u64) -> PublishCommitTsFuture<'_> {
+        PublishCommitTsFuture {
+            mvcc: self,
+            commit_ts,
+            registered: false,
+            completed: false,
         }
     }
 
@@ -1980,8 +2065,7 @@ impl LsmMvccInner {
         let wake_threads = if commit_ts < publication.next_to_publish {
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
             self.publication_condvar.notify_all();
-            self.async_publication_changed.notify_waiters();
-            PublicationWakeups::None
+            PublicationWakeups::none()
         } else {
             self.poison_publication_locked(&mut publication, commit_ts)
         };
@@ -5393,7 +5477,6 @@ impl LsmMvccInner {
 
         if publication.waiters > 0 {
             self.publication_condvar.notify_all();
-            self.async_publication_changed.notify_waiters();
         }
 
         true
@@ -6764,133 +6847,236 @@ mod native_async_tests {
         }
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn native_async_publication_notified_captured_under_lock_survives_pre_poll_broadcast() {
-        let mvcc = LsmMvccInner::new(0);
-        assert_eq!(mvcc.reserve_commit_ts().unwrap(), 1);
+    struct TrackingWaker {
+        mvcc: Arc<LsmMvccInner>,
+        wakes: std::sync::atomic::AtomicUsize,
+    }
 
-        let guard = mvcc.publication.lock();
-        let notification = mvcc.async_publication_changed.notified();
-        drop(guard);
+    impl TrackingWaker {
+        fn new(mvcc: &Arc<LsmMvccInner>) -> (std::task::Waker, Arc<Self>) {
+            let state = Arc::new(Self {
+                mvcc: Arc::clone(mvcc),
+                wakes: std::sync::atomic::AtomicUsize::new(0),
+            });
+            (std::task::Waker::from(Arc::clone(&state)), state)
+        }
 
-        // Broadcast via notify_waiters() before `notification` is ever polled.
-        mvcc.publish_commit_ts(1).unwrap();
-        assert_eq!(mvcc.latest_commit_ts(), 1);
+        fn count(&self) -> usize {
+            self.wakes.load(Ordering::SeqCst)
+        }
+    }
 
-        tokio::pin!(notification);
-        poll_fn(|cx| {
+    impl std::task::Wake for TrackingWaker {
+        fn wake(self: Arc<Self>) {
             assert!(
-                notification.as_mut().poll(cx).is_ready(),
-                "Notified captured under publication lock must observe subsequent notify_waiters()"
+                self.mvcc.publication.try_lock().is_some(),
+                "async Waker::wake() must execute outside self.publication"
             );
-            Poll::Ready(())
-        })
-        .await;
+            self.wakes.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            assert!(
+                self.mvcc.publication.try_lock().is_some(),
+                "async Waker::wake_by_ref() must execute outside self.publication"
+            );
+            self.wakes.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     #[test]
-    fn native_async_publication_broadcast_during_lock_wait_does_not_spuriously_wake() {
+    fn native_async_publication_targeted_wakeup_isolates_uncovered_waiters_and_wakes_outside_lock()
+    {
+        let mvcc = Arc::new(LsmMvccInner::new(0));
+        #[cfg(feature = "bench")]
+        mvcc.set_benchmark_publication_sample_every(1);
+
+        for expected in 1..=5 {
+            assert_eq!(mvcc.reserve_commit_ts().unwrap(), expected);
+        }
+
+        let (waker_3, state_3) = TrackingWaker::new(&mvcc);
+        let (waker_5, state_5) = TrackingWaker::new(&mvcc);
+        let mut cx_3 = std::task::Context::from_waker(&waker_3);
+        let mut cx_5 = std::task::Context::from_waker(&waker_5);
+
+        let mut publish_3 = mvcc.publish_commit_ts_async(3);
+        let mut publish_5 = mvcc.publish_commit_ts_async(5);
+        assert!(
+            std::pin::Pin::new(&mut publish_3)
+                .poll(&mut cx_3)
+                .is_pending()
+        );
+        assert!(
+            std::pin::Pin::new(&mut publish_5)
+                .poll(&mut cx_5)
+                .is_pending()
+        );
+
+        // Publishing ts=1 advances frontier to 2: neither ts=3 nor ts=5 is covered.
+        mvcc.publish_commit_ts(1).unwrap();
+        assert_eq!(mvcc.latest_commit_ts(), 1);
+        assert_eq!(state_3.count(), 0);
+        assert_eq!(state_5.count(), 0);
+
+        // Publishing ts=2 advances frontier past ts=3 (to 4): ONLY ts=3 wakes (outside lock).
+        mvcc.publish_commit_ts(2).unwrap();
+        assert_eq!(mvcc.latest_commit_ts(), 3);
+        assert_eq!(state_3.count(), 1);
+        assert_eq!(state_5.count(), 0);
+
+        match std::pin::Pin::new(&mut publish_3).poll(&mut cx_3) {
+            Poll::Ready(Ok(())) => {}
+            other => panic!("expected ts=3 completion, got {other:?}"),
+        }
+        assert_eq!(state_5.count(), 0);
+
+        #[cfg(feature = "bench")]
+        {
+            let counters = mvcc.benchmark_publication_diagnostics().async_counters;
+            assert_eq!(
+                counters,
+                AsyncMvccPublicationCounters {
+                    calls: 2,
+                    fast_path_already_published: 0,
+                    fast_path_in_order: 0,
+                    slow_path_entries: 2,
+                    lock_acquisitions: 3,
+                    repeat_lock_acquisitions: 1,
+                    notification_waits: 2,
+                    spurious_wakeups: 0,
+                }
+            );
+        }
+
+        // Publishing ts=4 advances frontier past ts=5 (to 6): ts=5 wakes once outside lock.
+        mvcc.publish_commit_ts(4).unwrap();
+        assert_eq!(mvcc.latest_commit_ts(), 5);
+        assert_eq!(state_5.count(), 1);
+
+        match std::pin::Pin::new(&mut publish_5).poll(&mut cx_5) {
+            Poll::Ready(Ok(())) => {}
+            other => panic!("expected ts=5 completion, got {other:?}"),
+        }
+        assert_eq!(mvcc.in_flight.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn native_async_publication_spurious_repoll_replaces_waker_and_drop_cleans_up_waiter() {
         let mvcc = Arc::new(LsmMvccInner::new(0));
         #[cfg(feature = "bench")]
         mvcc.set_benchmark_publication_sample_every(1);
 
         assert_eq!(mvcc.reserve_commit_ts().unwrap(), 1);
         assert_eq!(mvcc.reserve_commit_ts().unwrap(), 2);
-        assert_eq!(mvcc.reserve_commit_ts().unwrap(), 3);
 
-        let pub_guard = mvcc.publication.lock();
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let (registered_tx, registered_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (waker_a, state_a) = TrackingWaker::new(&mvcc);
+        let (waker_b, state_b) = TrackingWaker::new(&mvcc);
+        let mut cx_a = std::task::Context::from_waker(&waker_a);
+        let mut cx_b = std::task::Context::from_waker(&waker_b);
 
-        let mvcc_worker = Arc::clone(&mvcc);
-        let worker = std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            rt.block_on(async move {
-                let before = crate::wal::mutex_diagnostics::test_thread_acquisition_count(
-                    crate::wal::mutex_diagnostics::MutexLockKind::MvccPublication,
-                );
-                let publish_3 = mvcc_worker.publish_commit_ts_async(3);
-                tokio::pin!(publish_3);
-                entered_tx.send(()).unwrap();
-                poll_fn(|cx| {
-                    assert!(publish_3.as_mut().poll(cx).is_pending());
-                    Poll::Ready(())
-                })
-                .await;
-                let after_register = crate::wal::mutex_diagnostics::test_thread_acquisition_count(
-                    crate::wal::mutex_diagnostics::MutexLockKind::MvccPublication,
-                );
-                assert_eq!(after_register - before, 1);
-                registered_tx.send(()).unwrap();
+        let mut publish_2 = mvcc.publish_commit_ts_async(2);
+        assert!(
+            std::pin::Pin::new(&mut publish_2)
+                .poll(&mut cx_a)
+                .is_pending()
+        );
+        // Simulate a spurious runtime re-poll with a new waker.
+        assert!(
+            std::pin::Pin::new(&mut publish_2)
+                .poll(&mut cx_b)
+                .is_pending()
+        );
 
-                release_rx.recv().unwrap();
-                poll_fn(|cx| {
-                    match publish_3.as_mut().poll(cx) {
-                        Poll::Ready(Ok(())) => {}
-                        other => panic!("expected ts=3 completion after ts=1..=2, got {other:?}"),
-                    }
-                    Poll::Ready(())
-                })
-                .await;
-                let after_complete = crate::wal::mutex_diagnostics::test_thread_acquisition_count(
-                    crate::wal::mutex_diagnostics::MutexLockKind::MvccPublication,
-                );
-                assert_eq!(after_complete - after_register, 1);
-            });
-        });
-
-        entered_rx.recv().unwrap();
-        std::thread::yield_now();
-        // Broadcast while holding `self.publication` before the waiter acquires it.
-        mvcc.async_publication_changed.notify_waiters();
-        drop(pub_guard);
-
-        registered_rx.recv().unwrap();
         #[cfg(feature = "bench")]
-        {
-            let counters = mvcc.benchmark_publication_diagnostics().async_counters;
-            assert_eq!(
-                counters,
-                AsyncMvccPublicationCounters {
-                    calls: 1,
-                    fast_path_already_published: 0,
-                    fast_path_in_order: 0,
-                    slow_path_entries: 1,
-                    lock_acquisitions: 1,
-                    repeat_lock_acquisitions: 0,
-                    notification_waits: 1,
-                    spurious_wakeups: 0,
-                }
-            );
-        }
+        assert_eq!(
+            mvcc.benchmark_publication_diagnostics()
+                .async_counters
+                .spurious_wakeups,
+            1
+        );
 
         mvcc.publish_commit_ts(1).unwrap();
-        mvcc.publish_commit_ts(2).unwrap();
-        release_tx.send(()).unwrap();
-        worker.join().unwrap();
-
-        assert_eq!(mvcc.latest_commit_ts(), 3);
+        assert_eq!(state_a.count(), 0);
+        assert_eq!(state_b.count(), 1);
+        match std::pin::Pin::new(&mut publish_2).poll(&mut cx_b) {
+            Poll::Ready(Ok(())) => {}
+            other => panic!("expected ts=2 completion, got {other:?}"),
+        }
         assert_eq!(mvcc.in_flight.load(Ordering::Acquire), 0);
-        #[cfg(feature = "bench")]
+
+        // Subcase 2: dropping a parked future removes its waiter entry so it is never woken.
+        assert_eq!(mvcc.reserve_commit_ts().unwrap(), 3);
+        assert_eq!(mvcc.reserve_commit_ts().unwrap(), 4);
+        let (waker_c, state_c) = TrackingWaker::new(&mvcc);
+        let mut cx_c = std::task::Context::from_waker(&waker_c);
         {
-            let counters = mvcc.benchmark_publication_diagnostics().async_counters;
-            assert_eq!(
-                counters,
-                AsyncMvccPublicationCounters {
-                    calls: 1,
-                    fast_path_already_published: 0,
-                    fast_path_in_order: 0,
-                    slow_path_entries: 1,
-                    lock_acquisitions: 2,
-                    repeat_lock_acquisitions: 1,
-                    notification_waits: 1,
-                    spurious_wakeups: 0,
-                }
+            let mut publish_4 = mvcc.publish_commit_ts_async(4);
+            assert!(
+                std::pin::Pin::new(&mut publish_4)
+                    .poll(&mut cx_c)
+                    .is_pending()
             );
+            assert!(
+                mvcc.publication
+                    .lock()
+                    .parked_async_publishers
+                    .contains_key(&4)
+            );
+        }
+        assert!(
+            !mvcc
+                .publication
+                .lock()
+                .parked_async_publishers
+                .contains_key(&4)
+        );
+        mvcc.publish_commit_ts(3).unwrap();
+        assert_eq!(state_c.count(), 0);
+        assert_eq!(mvcc.latest_commit_ts(), 4);
+    }
+
+    #[test]
+    fn native_async_publication_poison_wakes_only_covered_async_waiters_outside_lock() {
+        let mvcc = Arc::new(LsmMvccInner::new(0));
+        for expected in 1..=4 {
+            assert_eq!(mvcc.reserve_commit_ts().unwrap(), expected);
+        }
+
+        let (waker_2, state_2) = TrackingWaker::new(&mvcc);
+        let (waker_4, state_4) = TrackingWaker::new(&mvcc);
+        let mut cx_2 = std::task::Context::from_waker(&waker_2);
+        let mut cx_4 = std::task::Context::from_waker(&waker_4);
+
+        let mut publish_2 = mvcc.publish_commit_ts_async(2);
+        let mut publish_4 = mvcc.publish_commit_ts_async(4);
+        assert!(
+            std::pin::Pin::new(&mut publish_2)
+                .poll(&mut cx_2)
+                .is_pending()
+        );
+        assert!(
+            std::pin::Pin::new(&mut publish_4)
+                .poll(&mut cx_4)
+                .is_pending()
+        );
+
+        // Poison at ts=3 (via cancel_admitted_commit): ts=4 wakes outside lock; ts=2 stays parked.
+        mvcc.cancel_admitted_commit(3);
+        assert_eq!(state_2.count(), 0);
+        assert_eq!(state_4.count(), 1);
+        match std::pin::Pin::new(&mut publish_4).poll(&mut cx_4) {
+            Poll::Ready(Err(_)) => {}
+            other => panic!("expected Err for poisoned ts=4, got {other:?}"),
+        }
+
+        // Publishing ts=1 advances the healthy prefix through ts=2 and wakes ts=2 outside lock.
+        mvcc.publish_commit_ts(1).unwrap();
+        assert_eq!(mvcc.latest_commit_ts(), 2);
+        assert_eq!(state_2.count(), 1);
+        match std::pin::Pin::new(&mut publish_2).poll(&mut cx_2) {
+            Poll::Ready(Ok(())) => {}
+            other => panic!("expected Ok for healthy ts=2, got {other:?}"),
         }
     }
 
@@ -8428,7 +8614,7 @@ mod v8_native_async_tests {
         let mvcc = super::LsmMvccInner::new(0);
         let pad = super::MVCC_CACHE_LINE_PAD;
 
-        let hot_fields: [(&str, usize, usize); 9] = [
+        let hot_fields: [(&str, usize, usize); 8] = [
             (
                 "write_lock",
                 std::mem::offset_of!(super::LsmMvccInner, write_lock),
@@ -8453,11 +8639,6 @@ mod v8_native_async_tests {
                 "publication",
                 std::mem::offset_of!(super::LsmMvccInner, publication),
                 std::mem::size_of_val(&mvcc.publication),
-            ),
-            (
-                "async_publication_changed",
-                std::mem::offset_of!(super::LsmMvccInner, async_publication_changed),
-                std::mem::size_of_val(&mvcc.async_publication_changed),
             ),
             (
                 "commit_gate",
