@@ -505,6 +505,8 @@ struct DirectTokioPointSequencer {
     max_batch_size: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     before_follower_await: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    #[cfg(test)]
+    after_leader_drain: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
 struct DirectTokioSequencerLeaderGuard {
@@ -2491,6 +2493,14 @@ impl LsmMvccInner {
     }
 
     #[cfg(test)]
+    pub(crate) fn set_v8_direct_tokio_after_leader_drain(
+        &self,
+        tx: tokio::sync::oneshot::Sender<()>,
+    ) {
+        *self.v8_direct_tokio_sequencer.after_leader_drain.lock() = Some(tx);
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_fail_next_pitr_recorded_at(&self, count: usize) {
         self.fail_next_pitr_recorded_at
             .store(count, Ordering::SeqCst);
@@ -2789,6 +2799,15 @@ impl LsmMvccInner {
         self.v8_direct_tokio_sequencer
             .max_batch_size
             .fetch_max(batch_len, Ordering::SeqCst);
+        #[cfg(test)]
+        if let Some(tx) = self
+            .v8_direct_tokio_sequencer
+            .after_leader_drain
+            .lock()
+            .take()
+        {
+            let _ = tx.send(());
+        }
         #[cfg(feature = "bench")]
         let seq_wait_started = std::time::Instant::now();
         let (base_ts, recorded_at, outcomes) = {

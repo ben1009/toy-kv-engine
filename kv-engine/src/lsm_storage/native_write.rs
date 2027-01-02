@@ -5658,17 +5658,15 @@ mod tests {
         // Hold `write_lock` while a leader task is active, enqueue a follower, then abort
         // the follower before `write_lock` is released so it cancels pre-drain without poison.
         let leader_engine = Arc::clone(&engine);
+        let (drain_tx, drain_rx) = tokio::sync::oneshot::channel();
+        mvcc.set_v8_direct_tokio_after_leader_drain(drain_tx);
         let write_guard = mvcc.write_lock.lock();
         let leader =
             tokio::spawn(async move { leader_engine.put_async(b"leader-k", b"leader-v").await });
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !mvcc.v8_direct_tokio_sequencer_state().0 {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "leader did not become active in sequencer"
-            );
-            tokio::task::yield_now().await;
-        }
+        tokio::time::timeout(Duration::from_secs(5), drain_rx)
+            .await
+            .expect("leader did not complete initial drain")
+            .expect("leader drain sync sender dropped");
 
         let follower_engine = Arc::clone(&engine);
         let follower_mvcc = Arc::clone(&mvcc);
@@ -5760,22 +5758,18 @@ mod tests {
         // to B upon finishing; aborting B drops `BecomeLeader { leader_guard }` unconsumed,
         // which must automatically hand off leadership to C without leaving `active = true`.
         let leader_engine = Arc::clone(&engine);
+        let (drain_tx, drain_rx) = tokio::sync::oneshot::channel();
+        mvcc.set_v8_direct_tokio_after_leader_drain(drain_tx);
         let write_guard = mvcc.write_lock.lock();
         let leader_a = tokio::spawn(async move {
             leader_engine
                 .put_async(b"handoff-a-k", b"handoff-a-v")
                 .await
         });
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !(mvcc.v8_direct_tokio_sequencer_state().0
-            && mvcc.v8_direct_tokio_sequencer_max_batch_size() >= 1)
-        {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "leader A did not complete initial drain"
-            );
-            tokio::task::yield_now().await;
-        }
+        tokio::time::timeout(Duration::from_secs(5), drain_rx)
+            .await
+            .expect("leader A did not complete initial drain")
+            .expect("leader A drain sync sender dropped");
 
         let b_engine = Arc::clone(&engine);
         let b_mvcc = Arc::clone(&mvcc);
@@ -5890,22 +5884,18 @@ mod tests {
         let admission = Arc::new(engine.inner.lifecycle.admit_write().unwrap());
 
         let leader_engine = Arc::clone(&engine);
+        let (drain_tx, drain_rx) = tokio::sync::oneshot::channel();
+        mvcc.set_v8_direct_tokio_after_leader_drain(drain_tx);
         let write_guard = mvcc.write_lock.lock();
         let leader_a = tokio::spawn(async move {
             leader_engine
                 .put_async(b"assigned-leader-a-k", b"assigned-leader-a-v")
                 .await
         });
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !(mvcc.v8_direct_tokio_sequencer_state().0
-            && mvcc.v8_direct_tokio_sequencer_max_batch_size() >= 1)
-        {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "leader A did not complete initial drain"
-            );
-            tokio::task::yield_now().await;
-        }
+        tokio::time::timeout(Duration::from_secs(5), drain_rx)
+            .await
+            .expect("leader A did not complete initial drain")
+            .expect("leader A drain sync sender dropped");
 
         let b_engine = Arc::clone(&engine);
         let leader_b = tokio::spawn(async move {
@@ -6020,22 +6010,18 @@ mod tests {
         };
         let mvcc = engine.inner.mvcc.as_ref().unwrap().clone();
 
+        let (drain_tx, drain_rx) = tokio::sync::oneshot::channel();
+        mvcc.set_v8_direct_tokio_after_leader_drain(drain_tx);
         let write_guard = mvcc.write_lock.lock();
         let mut handles = Vec::with_capacity(4);
         let leader_engine = Arc::clone(&engine);
         handles.push(tokio::spawn(async move {
             leader_engine.put_async(b"rec-fail-0", b"val").await
         }));
-        let active_deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !(mvcc.v8_direct_tokio_sequencer_state().0
-            && mvcc.v8_direct_tokio_sequencer_max_batch_size() >= 1)
-        {
-            assert!(
-                std::time::Instant::now() < active_deadline,
-                "leader did not complete initial drain"
-            );
-            tokio::task::yield_now().await;
-        }
+        tokio::time::timeout(Duration::from_secs(5), drain_rx)
+            .await
+            .expect("leader did not complete initial drain")
+            .expect("leader drain sync sender dropped");
         // Leader has completed its initial drain (0 waiters) and is parked on `write_lock`.
         for idx in 1..4usize {
             let e = Arc::clone(&engine);
