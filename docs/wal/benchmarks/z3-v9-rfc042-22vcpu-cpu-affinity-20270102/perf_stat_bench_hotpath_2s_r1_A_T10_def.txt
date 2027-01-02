@@ -1,0 +1,11 @@
+
+ Performance counter stats for process id '29342':
+
+          12746.27 msec task-clock                                                            
+          12675.52 msec cpu-clock                                                             
+            217019      context-switches                                                      
+              1167      cpu-migrations                                                        
+            142154      page-faults                                                           
+
+       1.203855993 seconds time elapsed
+

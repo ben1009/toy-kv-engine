@@ -1,0 +1,43 @@
+{
+  "release": {
+    "sha": "971c0f3df4195cbf8000ec45ec91a69c6a01c2ac",
+    "key": "release",
+    "path": "/home/tester/bench-work/bins/write-perf-release-971c0f3d",
+    "sha256": "f03d8aa1c5f6da778d1636e5f71eda8403f37bd938b8f5d668a9a6e3111f72e9",
+    "build_secs": 48.52,
+    "feature_args": [
+      "--no-default-features"
+    ],
+    "extra_env": {},
+    "rustc_version": "rustc 1.102.0-nightly (75a3786af 2026-11-30)",
+    "patches": [
+      {
+        "name": "v9-22vcpu-cli.patch",
+        "sha256": "a89a83c23660b9b79b54010be6709e64e88a6fafc174b3b89294a7b8a503fbb9"
+      }
+    ]
+  },
+  "bench": {
+    "sha": "971c0f3df4195cbf8000ec45ec91a69c6a01c2ac",
+    "key": "bench",
+    "path": "/home/tester/bench-work/bins/write-perf-bench-971c0f3d",
+    "sha256": "13630b03ceca9af156c008ab7971af98da51872a131ca0e18b738e9f946627af",
+    "build_secs": 72.22,
+    "feature_args": [
+      "--features",
+      "bench"
+    ],
+    "extra_env": {
+      "CARGO_PROFILE_RELEASE_DEBUG": "true",
+      "CARGO_PROFILE_RELEASE_STRIP": "false",
+      "RUSTFLAGS": "-C force-frame-pointers=yes"
+    },
+    "rustc_version": "rustc 1.102.0-nightly (75a3786af 2026-11-30)",
+    "patches": [
+      {
+        "name": "v9-22vcpu-cli-expa-bench.patch",
+        "sha256": "6ddd95c98b8faee8a74aaa173e2fda31bef6b2af9fa82e8e26b10bc4e129f515"
+      }
+    ]
+  }
+}

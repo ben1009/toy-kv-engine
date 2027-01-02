@@ -1,0 +1,11 @@
+
+ Performance counter stats for process id '35188':
+
+         239622.78 msec task-clock                                                            
+         237351.63 msec cpu-clock                                                             
+           6266185      context-switches                                                      
+            110265      cpu-migrations                                                        
+            585565      page-faults                                                           
+
+      20.005566837 seconds time elapsed
+
