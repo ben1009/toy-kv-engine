@@ -1,0 +1,104 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 23K of event 'cpu-clock'
+# Event count (approx.): 46935871368
+#
+# Overhead  Command          Shared Object              Symbol                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         
+# ........  ...............  .........................  .........................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................
+#
+     3.81%  tokio-rt-worker  write-perf-bench-04a7a95b  [.] _blake3_compress_in_place_avx512
+     3.54%  v8-pitr-archive  write-perf-bench-04a7a95b  [.] sha2::sha256::x86::digest_blocks
+     3.26%  tokio-rt-worker  write-perf-bench-04a7a95b  [.] <crossbeam_skiplist::base::SkipList<bytes::bytes::Bytes, bytes::bytes::Bytes>>::search_position::<bytes::bytes::Bytes>
+     2.94%  tokio-rt-worker  [kernel.kallsyms]          [k] _raw_spin_unlock_irqrestore
+     2.75%  tokio-rt-worker  [kernel.kallsyms]          [k] finish_task_switch.isra.0
+     2.56%  tokio-rt-worker  write-perf-bench-04a7a95b  [.] <kv_engine::lsm_storage::LsmStorageInner>::write_point_put_native_owned::{closure#0}
+     2.54%  v8-pitr-archive  write-perf-bench-04a7a95b  [.] _blake3_hash_many_avx512
+     2.13%  tokio-rt-worker  libc.so.6                  [.] 0x000000000019838d
+     1.92%  tokio-rt-worker  write-perf-bench-04a7a95b  [.] <parking_lot::raw_mutex::RawMutex>::lock_slow
+     1.73%  tokio-rt-worker  write-perf-bench-04a7a95b  [.] <kv_engine::lsm_storage::KvEngine>::put_async::{closure#0}
+     1.67%  tokio-rt-worker  write-perf-bench-04a7a95b  [.] <tokio::sync::notify::NotifiedProject>::poll_notified
+     1.64%  tokio-rt-worker  [kernel.kallsyms]          [k] __schedule
+     1.46%  tokio-rt-worker  [vdso]                     [.] 0x000000000000099a
+     1.33%  tokio-rt-worker  libc.so.6                  [.] malloc
+     1.32%  wal-io-worker    [kernel.kallsyms]          [k] _raw_spin_unlock_irqrestore
+     1.10%  v8-pitr-archive  [kernel.kallsyms]          [k] kernel_init_pages
+     1.06%  tokio-rt-worker  write-perf-bench-04a7a95b  [.] <kv_engine::mvcc::LsmMvccInner>::publish_commit_ts_async::{closure#0}
+     1.06%  v8-pitr-archive  write-perf-bench-04a7a95b  [.] _blake3_compress_in_place_avx512
+     1.05%  tokio-rt-worker  write-perf-bench-04a7a95b  [.] <kv_engine::future_ext::InlineOrDetach<<kv_engine::lsm_storage::KvEngine>::put_async::{closure#0}::{closure#0}> as core::future::future::Future>::poll
+     1.05%  tokio-rt-worker  write-perf-bench-04a7a95b  [.] <std::thread::local::LocalKey<core::cell::RefCell<alloc::vec::Vec<u8>>>>::with::<<kv_engine::mem_table::MemTable>::publish_raw_batch_owned<[(bytes::bytes::Bytes, bytes::bytes::Bytes); 1]>::{closure#0}, ()>
+     1.01%  tokio-rt-worker  write-perf-bench-04a7a95b  [.] <kv_engine::wal::v8::parallel::WalV8AsyncDurabilityWaiter as core::future::future::Future>::poll
+     0.96%  v8-pitr-archive  write-perf-bench-04a7a95b  [.] kv_engine::wal::v8::codec::decode_frame_structural_ref
+     0.94%  tokio-rt-worker  write-perf-bench-04a7a95b  [.] <std::sys::sync::mutex::futex::Mutex>::lock_contended
+     0.81%  tokio-rt-worker  write-perf-bench-04a7a95b  [.] <kv_engine::wal::v8::leader::WalV8FrameJob>::finish_with_point_direct_frame_and_phases
+     0.80%  tokio-rt-worker  write-perf-bench-04a7a95b  [.] crc32fast::baseline::update_fast_16
+     0.76%  tokio-rt-worker  [kernel.kallsyms]          [k] do_syscall_64
+     0.66%  v8-pitr-archive  write-perf-bench-04a7a95b  [.] crc32fast::baseline::update_fast_16
+     0.64%  tokio-rt-worker  write-perf-bench-04a7a95b  [.] <kv_engine::wal::v8::multi_lane::MultiLaneV8Wal>::select_lane_from
+     0.62%  tokio-rt-worker  write-perf-bench-04a7a95b  [.] <tokio::sync::batch_semaphore::Acquire as core::future::future::Future>::poll
+     0.60%  wal-io-worker    write-perf-bench-04a7a95b  [.] sha2::sha256::x86::digest_blocks
+     0.57%  tokio-rt-worker  write-perf-bench-04a7a95b  [.] <kv_engine::lsm_storage::write_gate::ActiveMemtableGate>::read_async::{closure#0}
+     0.56%  tokio-rt-worker  libc.so.6                  [.] 0x00000000001a1313
+     0.55%  tokio-rt-worker  write-perf-bench-04a7a95b  [.] <kv_engine::wal::v8::parallel::WalV8ParallelCoordinator>::admit_single_validated_inner::<fn(kv_engine::wal::v8::prepare::WalV8BatchAssignment) -> core::result::Result<(), anyhow::Error>>
+     0.53%  tokio-rt-worker  write-perf-bench-04a7a95b  [.] write_perf::run_wal_async_point::{closure#3}::{closure#0}
+     0.53%  tokio-rt-worker  write-perf-bench-04a7a95b  [.] <tokio::sync::batch_semaphore::Semaphore>::add_permits_locked
+     0.52%  tokio-rt-worker  write-perf-bench-04a7a95b  [.] <tokio::sync::notify::NotifiedProject>::drop_notified
+     0.49%  wal-io-worker    write-perf-bench-04a7a95b  [.] kv_engine::wal::v7::admission::flush_durable_batch
+     0.47%  tokio-rt-worker  [kernel.kallsyms]          [k] do_user_addr_fault
+     0.47%  tokio-rt-worker  libc.so.6                  [.] realloc
+     0.43%  tokio-rt-worker  [kernel.kallsyms]          [k] futex_wake
+     0.41%  tokio-rt-worker  write-perf-bench-04a7a95b  [.] <tokio::runtime::scheduler::multi_thread::worker::Context>::run
+     0.41%  tokio-rt-worker  libc.so.6                  [.] 0x00000000000ab5d5
+     0.40%  tokio-rt-worker  write-perf-bench-04a7a95b  [.] <crossbeam_queue::seg_queue::SegQueue<kv_engine::wal::v8::placement::DeferredDataTicket<kv_engine::wal::v8::leader::WalV8DeferredDataBuffer>>>::push
+     0.39%  tokio-rt-worker  libc.so.6                  [.] __sched_yield
+     0.38%  wal-io-worker    write-perf-bench-04a7a95b  [.] _blake3_compress_in_place_avx512
+     0.37%  v8-pitr-archive  write-perf-bench-04a7a95b  [.] crc32fast::specialized::pclmulqdq::calculate
+     0.37%  tokio-rt-worker  write-perf-bench-04a7a95b  [.] <kv_engine::wal::v8::multi_lane::MultiLaneV8Wal>::check_lane_routable
+     0.36%  wal-io-worker    [kernel.kallsyms]          [k] do_syscall_64
+     0.36%  wal-io-worker    [kernel.kallsyms]          [k] finish_task_switch.isra.0
+     0.33%  tokio-rt-worker  write-perf-bench-04a7a95b  [.] <kv_engine::wal::v8::leader::WalV8ParallelOwner>::prepare_native_point
+     0.31%  tokio-rt-worker  write-perf-bench-04a7a95b  [.] std::sys::env::unix::getenv::{closure#0}
+     0.30%  tokio-rt-worker  write-perf-bench-04a7a95b  [.] <alloc::collections::btree::map::BTreeMap<u64, alloc::collections::btree::set_val::SetValZST>>::insert
+     0.29%  tokio-rt-worker  write-perf-bench-04a7a95b  [.] <kv_engine::wal::v7::admission::WalV7ResourceLedger>::reserve_with_priority
+     0.29%  tokio-rt-worker  write-perf-bench-04a7a95b  [.] <crossbeam_channel::flavors::list::Channel<kv_engine::wal::parallel_worker::WorkerCommand<kv_engine::wal::v8::leader::WalV8DataBuffer>>>::send
+     0.29%  tokio-rt-worker  write-perf-bench-04a7a95b  [.] <kv_engine::mem_table::MemTable>::publish_raw_batch_owned::<[(bytes::bytes::Bytes, bytes::bytes::Bytes); 1]>
+     0.29%  tokio-rt-worker  write-perf-bench-04a7a95b  [.] <kv_engine::mvcc::LsmMvccInner>::advance_ready_publications
+     0.29%  tokio-rt-worker  write-perf-bench-04a7a95b  [.] <tokio::runtime::scheduler::multi_thread::worker::Context>::run_task
+     0.28%  tokio-rt-worker  write-perf-bench-04a7a95b  [.] <kv_engine::wal::v7::admission::WalV7ReservationOwner>::reserve_batch_charge
+     0.28%  wal-io-worker    write-perf-bench-04a7a95b  [.] kv_engine::wal::parallel_worker::run_shared_worker::<kv_engine::wal::v8::leader::WalV8DataBuffer>
+     0.27%  tokio-rt-worker  [kernel.kallsyms]          [k] perf_iterate_ctx
+     0.27%  tokio-rt-worker  write-perf-bench-04a7a95b  [.] <crossbeam_skiplist::map::SkipMap<bytes::bytes::Bytes, bytes::bytes::Bytes>>::insert
+     0.27%  tokio-rt-worker  libc.so.6                  [.] cfree
+     0.27%  v8-pitr-archive  [kernel.kallsyms]          [k] _copy_to_iter
+     0.26%  tokio-rt-worker  write-perf-bench-04a7a95b  [.] <hashbrown::map::HashMap<u64, kv_engine::wal::v7::admission::WalV7ResourceCharge, ahash::random_state::RandomState>>::insert
+     0.26%  wal-io-worker    libc.so.6                  [.] 0x00000000001a1313
+     0.26%  tokio-rt-worker  write-perf-bench-04a7a95b  [.] <tokio::sync::notify::NotifyGuard>::notify_waiters
+     0.25%  tokio-rt-worker  libc.so.6                  [.] __lll_lock_wait_private
+     0.25%  tokio-rt-worker  write-perf-bench-04a7a95b  [.] <tokio::sync::notify::Notify>::notified
+     0.25%  wal-io-worker    write-perf-bench-04a7a95b  [.] crc32fast::baseline::update_fast_16
+     0.24%  tokio-rt-worker  libc.so.6                  [.] 0x00000000000a99dd
+     0.24%  wal-io-worker    write-perf-bench-04a7a95b  [.] crc32fast::specialized::pclmulqdq::calculate
+     0.23%  tokio-rt-worker  write-perf-bench-04a7a95b  [.] <kv_engine::mvcc::LsmMvccInner>::v8_native_preparation_permit::{closure#0}
+     0.23%  tokio-rt-worker  [kernel.kallsyms]          [k] __pv_queued_spin_lock_slowpath
+     0.23%  tokio-rt-worker  libc.so.6                  [.] 0x00000000000ab5ae
+     0.23%  tokio-rt-worker  write-perf-bench-04a7a95b  [.] <kv_engine::wal::v8::multi_lane::MultiLaneV8Wal>::lock_admission
+     0.23%  wal-io-worker    write-perf-bench-04a7a95b  [.] <kv_engine::wal::v7::admission::WalV7OwnedBatchReservation>::retire_durable_batch_with_data_credits_using_scratch::<core::iter::adapters::map::Map<core::iter::adapters::enumerate::Enumerate<alloc::vec::drain::Drain<(kv_engine::wal::v7::admission::WalV7OwnedBatchReservation, bool)>>, <kv_engine::wal::v8::leader::WalV8ParallelWriter>::retire_frontier_resources_from_inner<(), <kv_engine::wal::v8::leader::WalV8WorkerDurabilityHandler>::finish_publish::{closure#1}::{closure#2}, <kv_engine::wal::v8::leader::WalV8ParallelWriter>::retire_frontier_resources_from<<kv_engine::wal::v8::leader::WalV8WorkerDurabilityHandler>::finish_publish::{closure#1}::{closure#2}>::{closure#0}>::{closure#6}>>
+     0.22%  tokio-rt-worker  [kernel.kallsyms]          [k] do_sched_yield
+     0.22%  tokio-rt-worker  write-perf-bench-04a7a95b  [.] kv_engine::wal::mutex_diagnostics::lock::<kv_engine::wal::v7::admission::LedgerState>
+     0.22%  tokio-rt-worker  write-perf-bench-04a7a95b  [.] <blake3::ChunkState>::update
+     0.22%  tokio-rt-worker  write-perf-bench-04a7a95b  [.] <kv_engine::wal::v8::parallel::WalV8AsyncDurabilityWaiter as core::ops::drop::Drop>::drop
+     0.21%  tokio-rt-worker  write-perf-bench-04a7a95b  [.] <kv_engine::wal::v8::parallel::AllocatorStateGuard as core::ops::drop::Drop>::drop
+     0.21%  wal-io-worker    libc.so.6                  [.] 0x00000000000ab22c
+     0.21%  tokio-rt-worker  write-perf-bench-04a7a95b  [.] <alloc::collections::btree::map::entry::VacantEntry<u64, kv_engine::wal::v8::leader::WalV8TicketResources>>::insert_entry
+     0.21%  wal-io-worker    [vdso]                     [.] 0x0000000000000a49
+     0.21%  wal-io-worker    write-perf-bench-04a7a95b  [.] <kv_engine::wal::v8::leader::WalV8WorkerDurabilityHandler>::finish_publish
+     0.20%  tokio-rt-worker  write-perf-bench-04a7a95b  [.] <blake3::Hasher>::update
+     0.20%  v8-pitr-archive  [kernel.kallsyms]          [k] copy_folio_from_iter_atomic
+     0.20%  wal-io-worker    [kernel.kallsyms]          [k] gup_fast
+
+
+#
+# (Cannot load tips.txt file, please install perf!)
+#

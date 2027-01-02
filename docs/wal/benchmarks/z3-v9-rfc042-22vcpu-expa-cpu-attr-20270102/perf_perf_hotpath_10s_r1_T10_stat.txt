@@ -1,0 +1,11 @@
+
+ Performance counter stats for process id '31759':
+
+          21302.70 msec task-clock                                                            
+          21177.46 msec cpu-clock                                                             
+            369818      context-switches                                                      
+              1826      cpu-migrations                                                        
+            232478      page-faults                                                           
+
+       2.003130017 seconds time elapsed
+
