@@ -1,0 +1,11 @@
+
+ Performance counter stats for process id '33993':
+
+         265188.62 msec task-clock                                                            
+         263637.78 msec cpu-clock                                                             
+           4275338      context-switches                                                      
+             49933      cpu-migrations                                                        
+            592873      page-faults                                                           
+
+      20.008315866 seconds time elapsed
+
