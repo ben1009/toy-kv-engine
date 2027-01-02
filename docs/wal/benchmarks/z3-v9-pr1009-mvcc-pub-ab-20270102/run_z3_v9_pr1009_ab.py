@@ -1580,7 +1580,7 @@ def execute_run(
                     "w_per_lane": row["w_per_lane"],
                     "ops_per_sec": None,
                     "p99_ms": None,
-                }, [], [], None, None
+                }, [], [], None, None, None
             raise RuntimeError(f"{run_id} failed with rc={rc}: {stderr_text[:800]}")
 
         if proc_ticks_before is None or proc_ticks_after is None or sample_polls == 0:
@@ -2111,6 +2111,21 @@ def validate_resume_provenance(
         patches = be.get("patches")
         if not isinstance(patches, list) or not patches or patches[0].get("sha256") != exp_patch:
             raise RuntimeError(f"Resume provenance mismatch for builds[{bkey!r}].patches[0].sha256")
+        bin_path_raw = be.get("path")
+        exp_bin_sha = be.get("sha256")
+        if not isinstance(bin_path_raw, str) or not bin_path_raw:
+            raise RuntimeError(f"Resume provenance missing builds[{bkey!r}].path")
+        if not isinstance(exp_bin_sha, str) or not exp_bin_sha:
+            raise RuntimeError(f"Resume provenance missing builds[{bkey!r}].sha256")
+        bin_path = Path(bin_path_raw)
+        if not bin_path.is_file():
+            raise RuntimeError(f"Resume provenance binary missing for builds[{bkey!r}]: {bin_path}")
+        actual_bin_sha = sha256_file(bin_path)
+        if actual_bin_sha != exp_bin_sha:
+            raise RuntimeError(
+                f"Resume provenance mismatch for builds[{bkey!r}].sha256: "
+                f"actual={actual_bin_sha!r} != saved={exp_bin_sha!r}"
+            )
     return expected
 
 

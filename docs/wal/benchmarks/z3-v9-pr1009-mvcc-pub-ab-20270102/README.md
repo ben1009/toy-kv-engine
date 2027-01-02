@@ -30,7 +30,7 @@ It measures both unprofiled Release throughput/latency across 3 interleaved roun
 | --- | --- |
 | Machine / zone | `z3-highmem-22-highlssd` / `us-east1-b` (22 vCPUs, 11 physical cores, 3 independent NVMe SSDs) |
 | CPU / kernel | `Intel(R) Xeon(R) Platinum 8481C CPU @ 2.70GHz` / `7.0.0-1022-gcp` |
-| Rust compiler | `rustc 1.101.0 (4fe83d837 2026-12-22)` |
+| Rust compiler | `rustc 1.102.0-nightly (75a3786af 2026-11-30)` for all 4 builds (via `rust-toolchain`; host default outside checkout: `rustc 1.101.0 (4fe83d837 2026-12-22)`) |
 | Arm A base commit (pre-#1009) | `7fb74e3b886bfaa1e0ad4c191459965a1d5441f8` |
 | Arm B base commit (post-#1009) | `606f36c70c34d452079daa9d2d84455b1142776b` |
 | `release_a` patch | `v9-22vcpu-cli-a.patch` (`a89a83c23660b9b79b54010be6709e64e88a6fafc174b3b89294a7b8a503fbb9`) |
@@ -42,6 +42,8 @@ It measures both unprofiled Release throughput/latency across 3 interleaved roun
 | Archive tarball SHA-256 | `c02a1062dd79fe026cdb72aaf12bdacd8462848815d7e9d676892f1b3a531ec9` (`z3-v9-pr1009-ab.tgz`, `complete: true`, `failed: false`, 32/32 ok) |
 
 Note: Arm B patches (`*-b.patch`) are minimal rebases of the Arm A CLI patches across PR #1009's `mvcc_async_pub_start` context in `write-perf.rs`, keeping `mvcc_async_pub_start` immediately before `phase.store(1, Ordering::Release)` and `mvcc_async_pub_end` immediately after `phase.store(2, Ordering::Release)`.
+
+Note: Post-experiment, two defensive fixes were applied to `run_z3_v9_pr1009_ab.py` (6-tuple return on post-startup `spool_overflow` and binary SHA-256 verification on `--resume`). All 32 benchmark runs completed cleanly without overflow or resume, so the historical archive is unaltered.
 
 ## Unprofiled Release Controls (`rel_hotpath_2s`, `rel_full_45s`)
 
