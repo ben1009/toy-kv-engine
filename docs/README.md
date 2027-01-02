@@ -60,6 +60,7 @@ Native Async durability-pipeline optimization and default-promotion plan.
 
 ## Benchmark reports
 
+- [RFC 042 Z3 22-vCPU 3-SSD V9 Hardware Scaling, Tokio Sweep & 180 s Sustained Benchmark (49 runs, 2027-01-01)](wal/benchmarks/z3-v9-rfc042-22vcpu-scaling-20270101/README.md)
 - [RFC 042 Z3 Dual-SSD V9 Hardware Scaling Benchmark (4/8/16 vCPU & 2L2W/4L2W/4L4W, 30 runs, 2027-01-01)](wal/benchmarks/z3-v9-rfc042-hw-scaling-20270101/README.md)
 - [RFC 042 Z3 Dual-SSD V9 Archive Concurrency Sweep & 180 s Backlog Validation (2027-01-01)](wal/benchmarks/z3-v9-rfc042-archive-concurrency-20270101/README.md)
 - [RFC 042 PR 7/8 Z3 Dual-SSD V9 Lightweight Seal Qualification (2027-01-01)](wal/benchmarks/z3-v9-rfc042-pr7-qualification-20270101/README.md)
