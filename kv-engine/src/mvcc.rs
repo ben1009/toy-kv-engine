@@ -791,11 +791,11 @@ pub(crate) struct PublishCommitTsFuture<'a> {
 impl Drop for PublishCommitTsFuture<'_> {
     fn drop(&mut self) {
         if self.registered && !self.completed {
-            self.mvcc
-                .publication
-                .lock()
-                .parked_async_publishers
-                .remove(&self.commit_ts);
+            let removed = {
+                let mut publication = self.mvcc.publication.lock();
+                publication.parked_async_publishers.remove(&self.commit_ts)
+            };
+            drop(removed);
         }
     }
 }
@@ -893,6 +893,7 @@ impl std::future::Future for PublishCommitTsFuture<'_> {
             }
             drop(publication);
             drop(_publication_lock_timer);
+            drop(replaced);
             wake_threads.notify_all();
             return std::task::Poll::Pending;
         }
@@ -906,7 +907,12 @@ impl std::future::Future for PublishCommitTsFuture<'_> {
                 .saturating_add(1);
         }
         if publication.next_to_publish > this.commit_ts {
-            publication.parked_async_publishers.remove(&this.commit_ts);
+            debug_assert!(
+                !publication
+                    .parked_async_publishers
+                    .contains_key(&this.commit_ts),
+                "frontier advancement must remove covered async waiter"
+            );
             this.mvcc.finish_publication_locked(&publication);
             this.completed = true;
             return std::task::Poll::Ready(Ok(()));
@@ -915,16 +921,22 @@ impl std::future::Future for PublishCommitTsFuture<'_> {
             .poisoned_at
             .is_some_and(|poison| this.commit_ts >= poison)
         {
-            publication.parked_async_publishers.remove(&this.commit_ts);
+            debug_assert!(
+                !publication
+                    .parked_async_publishers
+                    .contains_key(&this.commit_ts),
+                "poisoning must remove affected async waiter"
+            );
             this.completed = true;
             return std::task::Poll::Ready(Err(anyhow::anyhow!(
                 "commit sequencer requires recovery after unknown WAL durability"
             )));
         }
+        let mut replaced_waker = None;
         match publication.parked_async_publishers.entry(this.commit_ts) {
             std::collections::btree_map::Entry::Occupied(mut entry) => {
                 if !entry.get().will_wake(cx.waker()) {
-                    entry.insert(cx.waker().clone());
+                    replaced_waker = Some(entry.insert(cx.waker().clone()));
                 }
             }
             std::collections::btree_map::Entry::Vacant(entry) => {
@@ -942,6 +954,9 @@ impl std::future::Future for PublishCommitTsFuture<'_> {
                 .notification_waits
                 .saturating_add(1);
         }
+        drop(publication);
+        drop(_publication_lock_timer);
+        drop(replaced_waker);
         std::task::Poll::Pending
     }
 }
@@ -7078,6 +7093,116 @@ mod native_async_tests {
             Poll::Ready(Ok(())) => {}
             other => panic!("expected Ok for healthy ts=2, got {other:?}"),
         }
+    }
+
+    struct DropCheckingWaker {
+        mvcc: Arc<LsmMvccInner>,
+        drops: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl DropCheckingWaker {
+        fn waker(
+            mvcc: &Arc<LsmMvccInner>,
+        ) -> (std::task::Waker, Arc<std::sync::atomic::AtomicUsize>) {
+            let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let state = Arc::new(Self {
+                mvcc: Arc::clone(mvcc),
+                drops: Arc::clone(&drops),
+            });
+            (std::task::Waker::from(state), drops)
+        }
+    }
+
+    impl std::task::Wake for DropCheckingWaker {
+        fn wake(self: Arc<Self>) {
+            assert!(
+                self.mvcc.publication.try_lock().is_some(),
+                "async Waker::wake() must execute outside self.publication"
+            );
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            assert!(
+                self.mvcc.publication.try_lock().is_some(),
+                "async Waker::wake_by_ref() must execute outside self.publication"
+            );
+        }
+    }
+
+    impl Drop for DropCheckingWaker {
+        fn drop(&mut self) {
+            assert!(
+                self.mvcc.publication.try_lock().is_some(),
+                "async Waker::drop() must execute outside self.publication"
+            );
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn native_async_publication_waker_drop_runs_outside_publication_lock() {
+        // Subcase 1: future cancellation drops removed Waker outside self.publication.
+        let mvcc_cancel = Arc::new(LsmMvccInner::new(0));
+        assert_eq!(mvcc_cancel.reserve_commit_ts().unwrap(), 1);
+        assert_eq!(mvcc_cancel.reserve_commit_ts().unwrap(), 2);
+
+        let (waker_cancel, drops_cancel) = DropCheckingWaker::waker(&mvcc_cancel);
+        {
+            let mut publish_2 = mvcc_cancel.publish_commit_ts_async(2);
+            {
+                let mut cx = std::task::Context::from_waker(&waker_cancel);
+                assert!(
+                    std::pin::Pin::new(&mut publish_2)
+                        .poll(&mut cx)
+                        .is_pending()
+                );
+            }
+            drop(waker_cancel);
+            assert_eq!(drops_cancel.load(Ordering::SeqCst), 0);
+        }
+        assert_eq!(drops_cancel.load(Ordering::SeqCst), 1);
+
+        // Subcase 2: spurious re-poll replaces Waker and drops old Waker outside self.publication.
+        let mvcc_replace = Arc::new(LsmMvccInner::new(0));
+        assert_eq!(mvcc_replace.reserve_commit_ts().unwrap(), 1);
+        assert_eq!(mvcc_replace.reserve_commit_ts().unwrap(), 2);
+
+        let (waker_a, drops_a) = DropCheckingWaker::waker(&mvcc_replace);
+        let (waker_b, drops_b) = DropCheckingWaker::waker(&mvcc_replace);
+        let mut publish_2 = mvcc_replace.publish_commit_ts_async(2);
+        {
+            let mut cx_a = std::task::Context::from_waker(&waker_a);
+            assert!(
+                std::pin::Pin::new(&mut publish_2)
+                    .poll(&mut cx_a)
+                    .is_pending()
+            );
+        }
+        drop(waker_a);
+        assert_eq!(drops_a.load(Ordering::SeqCst), 0);
+
+        {
+            let mut cx_b = std::task::Context::from_waker(&waker_b);
+            assert!(
+                std::pin::Pin::new(&mut publish_2)
+                    .poll(&mut cx_b)
+                    .is_pending()
+            );
+        }
+        assert_eq!(drops_a.load(Ordering::SeqCst), 1);
+        drop(waker_b);
+        assert_eq!(drops_b.load(Ordering::SeqCst), 0);
+
+        mvcc_replace.publish_commit_ts(1).unwrap();
+        assert_eq!(drops_b.load(Ordering::SeqCst), 1);
+
+        let noop = std::task::Waker::noop();
+        let mut cx_done = std::task::Context::from_waker(noop);
+        match std::pin::Pin::new(&mut publish_2).poll(&mut cx_done) {
+            Poll::Ready(Ok(())) => {}
+            other => panic!("expected ts=2 completion, got {other:?}"),
+        }
+        assert_eq!(mvcc_replace.in_flight.load(Ordering::Acquire), 0);
     }
 
     #[tokio::test(flavor = "current_thread")]
