@@ -58,6 +58,16 @@ impl LeveledCompactionController {
         size
     }
 
+    fn level_is_empty(snapshot: &LsmStorageState, level_idx: usize) -> bool {
+        let level_num = snapshot.levels[level_idx].0;
+        let has_range_only = snapshot
+            .range_only_ssts
+            .iter()
+            .any(|(lvl, ids)| *lvl == level_num && !ids.is_empty());
+
+        snapshot.levels[level_idx].1.is_empty() && !has_range_only
+    }
+
     fn find_overlapping_ssts(
         &self,
         snapshot: &LsmStorageState,
@@ -65,16 +75,21 @@ impl LeveledCompactionController {
         in_level: usize,
     ) -> Vec<usize> {
         // Filter out range-only SSTs (no point data) when computing key range.
-        let Some(first_key) = sst_ids
+        // Compare decoded user keys rather than internal keys: same user key
+        // with a newer MVCC timestamp sorts before an older version because of
+        // the inverted `!ts` suffix.
+        let Some(first_key_user) = sst_ids
             .iter()
             .filter_map(|id| snapshot.sstables[id].first_key())
+            .map(|k| k.decode_user_key_cow())
             .min()
         else {
             return vec![];
         };
-        let Some(last_key) = sst_ids
+        let Some(last_key_user) = sst_ids
             .iter()
             .filter_map(|id| snapshot.sstables[id].last_key())
+            .map(|k| k.decode_user_key_cow())
             .max()
         else {
             return vec![];
@@ -87,19 +102,19 @@ impl LeveledCompactionController {
             let (Some(fk), Some(lk)) = (sst.first_key(), sst.last_key()) else {
                 continue;
             };
-            if !(fk > last_key || lk < first_key) {
+            if fk.decode_user_key_cow() <= last_key_user
+                && lk.decode_user_key_cow() >= first_key_user
+            {
                 ret.push(*sst_id);
             }
         }
 
         // Also include range-only SSTs whose tombstone range overlaps the key range.
-        // Tombstone boundaries are raw user keys from delete_range, so decode
-        // the internal keys to raw form for comparison.
-        // The point range is [first_key, last_key] (inclusive). The tombstone
+        // Tombstone boundaries are raw user keys from delete_range, so compare
+        // against the decoded user key bounds above.
+        // The point range is [first_key_user, last_key_user] (inclusive). The tombstone
         // range is [ts_start, ts_end) (half-open). They overlap iff
-        // ts_start <= last_key AND ts_end > first_key.
-        let first_key_user = first_key.decode_user_key_cow();
-        let last_key_user = last_key.decode_user_key_cow();
+        // ts_start <= last_key_user AND ts_end > first_key_user.
 
         if let Some((_, ro_ids)) = snapshot
             .range_only_ssts
@@ -135,12 +150,15 @@ impl LeveledCompactionController {
         }
         // l0 first
         if snapshot.l0_sstables.len() >= self.options.level0_file_num_compaction_trigger {
-            let mut lower_level = 0;
-            for (i, item) in target_sizes.iter().enumerate() {
-                if *item > 0 {
-                    lower_level = i;
-                    break;
-                }
+            let mut lower_level = target_sizes.iter().position(|&size| size > 0).unwrap_or(0);
+            // Never compact L0 beneath a non-empty upper level (including
+            // levels holding only range-only SSTs): skipping it can move newer
+            // puts or tombstones below older versions and allow premature
+            // bottom-level GC.
+            if let Some(first_non_empty) =
+                (0..snapshot.levels.len()).find(|&i| !Self::level_is_empty(snapshot, i))
+            {
+                lower_level = lower_level.min(first_non_empty);
             }
 
             let lower_level_sst_ids =
