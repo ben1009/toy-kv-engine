@@ -19694,6 +19694,18 @@ impl KvEngine {
     }
 
     #[cfg(feature = "bench")]
+    /// Snapshot exact counters from asynchronous MVCC publication without
+    /// cloning synchronous sample buffers.
+    pub fn mvcc_async_publication_counters(
+        &self,
+    ) -> Option<crate::mvcc::AsyncMvccPublicationCounters> {
+        self.inner
+            .mvcc
+            .as_deref()
+            .map(crate::mvcc::LsmMvccInner::benchmark_async_publication_counters)
+    }
+
+    #[cfg(feature = "bench")]
     /// Snapshot bounded samples from synchronous MVCC publication.
     pub fn mvcc_publication_diagnostics(
         &self,

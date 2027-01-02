@@ -3011,6 +3011,38 @@ struct WalV8AckRecord {
     wal_return_to_put_return_ns: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+struct AsyncMvccPublicationCountersRecord {
+    calls: u64,
+    fast_path_already_published: u64,
+    fast_path_in_order: u64,
+    slow_path_entries: u64,
+    lock_acquisitions: u64,
+    repeat_lock_acquisitions: u64,
+    notification_waits: u64,
+    /// Counts ineffective logical notifications observed upon re-checking under
+    /// `self.publication` (not OS thread wakeups).
+    spurious_wakeups: u64,
+}
+
+#[cfg(feature = "bench")]
+impl From<kv_engine_wrapper::mvcc::AsyncMvccPublicationCounters>
+    for AsyncMvccPublicationCountersRecord
+{
+    fn from(counters: kv_engine_wrapper::mvcc::AsyncMvccPublicationCounters) -> Self {
+        Self {
+            calls: counters.calls,
+            fast_path_already_published: counters.fast_path_already_published,
+            fast_path_in_order: counters.fast_path_in_order,
+            slow_path_entries: counters.slow_path_entries,
+            lock_acquisitions: counters.lock_acquisitions,
+            repeat_lock_acquisitions: counters.repeat_lock_acquisitions,
+            notification_waits: counters.notification_waits,
+            spurious_wakeups: counters.spurious_wakeups,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 struct MvccPublicationDiagnosticsRunRecord {
     sample_every: u64,
@@ -3018,6 +3050,7 @@ struct MvccPublicationDiagnosticsRunRecord {
     dropped_samples: u64,
     thread_cpu_time_supported: bool,
     samples: Vec<MvccPublicationRecord>,
+    async_counters: AsyncMvccPublicationCountersRecord,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
@@ -4264,6 +4297,7 @@ fn wal_pipeline_record(
             dropped_samples: diagnostics.dropped_samples,
             thread_cpu_time_supported: cfg!(target_os = "linux"),
             samples: diagnostics.samples.into_iter().map(Into::into).collect(),
+            async_counters: diagnostics.async_counters.into(),
         });
     let commit_order_trace_snapshot = engine.commit_order_trace_snapshot();
     let commit_order_trace =
@@ -8226,6 +8260,8 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
             let measure_start = Instant::now();
             #[cfg(feature = "bench")]
             engine.reset_rotation_flush_stall_profile_at(measure_start);
+            #[cfg(feature = "bench")]
+            let mvcc_async_pub_start = engine.mvcc_async_publication_counters();
             phase.store(1, Ordering::Release);
             if !measure.is_zero() {
                 tokio::time::sleep(measure).await;
@@ -8237,6 +8273,12 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
             let window_elapsed = measure_end.duration_since(measure_start);
             #[cfg(feature = "bench")]
             engine.freeze_rotation_flush_stall_window_at(measure_end);
+            #[cfg(feature = "bench")]
+            let mvcc_async_pub_end = engine.mvcc_async_publication_counters();
+            #[cfg(feature = "bench")]
+            let mvcc_async_pub_delta = mvcc_async_pub_start
+                .zip(mvcc_async_pub_end)
+                .map(|(start, end)| end.saturating_sub(start));
             let stop_start = measure_end;
             let cpu_window_end = process_cpu_times();
             let counters_end = collect_counters(&engine)?;
@@ -8290,6 +8332,12 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
                         acquisitions: blocking.acquisitions,
                         avg_active_on_acquire,
                     });
+                    if let (Some(diag), Some(delta)) = (
+                        pipeline.mvcc_publication_diagnostics.as_mut(),
+                        mvcc_async_pub_delta,
+                    ) {
+                        diag.async_counters = delta.into();
+                    }
                 }
                 wp
             };
@@ -20396,5 +20444,44 @@ mod tests {
         assert!(overflow_corr.cycle_t1_to_t2_attribution_overflow);
         assert_eq!(overflow_corr.cycle_wait_coalesce_ns, None);
         assert_eq!(overflow_corr.cycle_t5_to_t6_ns, Some(20_000));
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn async_mvcc_publication_counters_record_preserves_window_delta() {
+        let start = kv_engine_wrapper::mvcc::AsyncMvccPublicationCounters {
+            calls: 100,
+            fast_path_already_published: 5,
+            fast_path_in_order: 70,
+            slow_path_entries: 25,
+            lock_acquisitions: 160,
+            repeat_lock_acquisitions: 60,
+            notification_waits: 35,
+            spurious_wakeups: 10,
+        };
+        let end = kv_engine_wrapper::mvcc::AsyncMvccPublicationCounters {
+            calls: 350,
+            fast_path_already_published: 12,
+            fast_path_in_order: 245,
+            slow_path_entries: 93,
+            lock_acquisitions: 550,
+            repeat_lock_acquisitions: 200,
+            notification_waits: 112,
+            spurious_wakeups: 19,
+        };
+        let record = AsyncMvccPublicationCountersRecord::from(end.saturating_sub(start));
+        assert_eq!(
+            record,
+            AsyncMvccPublicationCountersRecord {
+                calls: 250,
+                fast_path_already_published: 7,
+                fast_path_in_order: 175,
+                slow_path_entries: 68,
+                lock_acquisitions: 390,
+                repeat_lock_acquisitions: 140,
+                notification_waits: 77,
+                spurious_wakeups: 9,
+            }
+        );
     }
 }
