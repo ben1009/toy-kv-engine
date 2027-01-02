@@ -1,0 +1,11 @@
+
+ Performance counter stats for process id '32279':
+
+          28213.19 msec task-clock                                                            
+          27796.97 msec cpu-clock                                                             
+           1048605      context-switches                                                      
+            104520      cpu-migrations                                                        
+            183847      page-faults                                                           
+
+       2.003832329 seconds time elapsed
+
