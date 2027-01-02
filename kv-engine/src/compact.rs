@@ -4032,4 +4032,211 @@ mod tests {
         );
         assert_eq!(dump_all(), expected);
     }
+
+    #[test]
+    fn leveled_overlap_matches_single_key_ssts_with_different_timestamps() {
+        let dir = tempdir().unwrap();
+        let leveled_opts = LeveledCompactionOptions {
+            level_size_multiplier: 2,
+            level0_file_num_compaction_trigger: 1,
+            max_levels: 4,
+            base_level_size_mb: 1,
+        };
+        let options = LsmStorageOptions {
+            compaction_options: CompactionOptions::Leveled(leveled_opts.clone()),
+            ..LsmStorageOptions::default_for_test()
+        };
+        let storage = LsmStorageInner::open(&dir, options).unwrap();
+        let controller = LeveledCompactionController::new(leveled_opts);
+
+        let make_single_sst = |key: &[u8], ts: u64, val: &[u8]| {
+            let id = storage.next_sst_id();
+            let mut builder = SsTableBuilder::new(storage.options.block_size);
+            builder
+                .add(
+                    KeySlice::for_testing_from_slice_with_ts(key, ts).as_key_slice(),
+                    val,
+                )
+                .unwrap();
+            let sst = Arc::new(builder.build(id, None, storage.path_of_sst(id)).unwrap());
+            (id, sst)
+        };
+
+        // Internal key `k@200` sorts strictly BEFORE `k@100` because of `!ts`.
+        let (l0_id, l0_sst) = make_single_sst(b"k", 200, b"");
+        let (l4_id, l4_sst) = make_single_sst(b"k", 100, b"old");
+        assert!(l0_sst.last_key().unwrap() < l4_sst.first_key().unwrap());
+
+        let mut snapshot = storage.state.load().as_ref().clone();
+        snapshot.l0_sstables = vec![l0_id];
+        snapshot.levels[3].1 = vec![l4_id];
+        snapshot.sstables.insert(l0_id, l0_sst);
+        snapshot.sstables.insert(l4_id, l4_sst);
+
+        let task = controller
+            .generate_compaction_task(&snapshot)
+            .expect("expected leveled L0 compaction task");
+        assert_eq!(task.lower_level, 4);
+        assert!(task.is_lower_level_bottom_level);
+        assert_eq!(task.lower_level_sst_ids, vec![l4_id]);
+    }
+
+    #[test]
+    fn leveled_overlap_matches_shared_boundary_user_key_across_timestamps() {
+        let dir = tempdir().unwrap();
+        let leveled_opts = LeveledCompactionOptions {
+            level_size_multiplier: 2,
+            level0_file_num_compaction_trigger: 1,
+            max_levels: 4,
+            base_level_size_mb: 1,
+        };
+        let options = LsmStorageOptions {
+            compaction_options: CompactionOptions::Leveled(leveled_opts.clone()),
+            ..LsmStorageOptions::default_for_test()
+        };
+        let storage = LsmStorageInner::open(&dir, options).unwrap();
+        let controller = LeveledCompactionController::new(leveled_opts);
+
+        let make_range_sst = |first: &[u8], last: &[u8], ts: u64| {
+            let id = storage.next_sst_id();
+            let mut builder = SsTableBuilder::new(storage.options.block_size);
+            builder
+                .add(
+                    KeySlice::for_testing_from_slice_with_ts(first, ts).as_key_slice(),
+                    b"v1",
+                )
+                .unwrap();
+            builder
+                .add(
+                    KeySlice::for_testing_from_slice_with_ts(last, ts).as_key_slice(),
+                    b"v2",
+                )
+                .unwrap();
+            let sst = Arc::new(builder.build(id, None, storage.path_of_sst(id)).unwrap());
+            (id, sst)
+        };
+
+        // Case 1: upper ["a"@200, "m"@200] shares upper boundary "m" with lower ["m"@100, "y"@100].
+        let (u1_id, u1_sst) = make_range_sst(b"a", b"m", 200);
+        let (l1_lo, l1_lo_sst) = make_range_sst(b"0", b"0z", 100);
+        let (l1_hit, l1_hit_sst) = make_range_sst(b"m", b"y", 100);
+        let (l1_hi, l1_hi_sst) = make_range_sst(b"z", b"zz", 100);
+        assert!(u1_sst.last_key().unwrap() < l1_hit_sst.first_key().unwrap());
+
+        let mut s1 = storage.state.load().as_ref().clone();
+        s1.l0_sstables = vec![u1_id];
+        s1.levels[3].1 = vec![l1_lo, l1_hit, l1_hi];
+        for (id, sst) in [
+            (u1_id, u1_sst),
+            (l1_lo, l1_lo_sst),
+            (l1_hit, l1_hit_sst),
+            (l1_hi, l1_hi_sst),
+        ] {
+            s1.sstables.insert(id, sst);
+        }
+        let t1 = controller
+            .generate_compaction_task(&s1)
+            .expect("expected compaction task for upper-boundary overlap");
+        assert_eq!(t1.lower_level, 4);
+        assert_eq!(t1.lower_level_sst_ids, vec![l1_hit]);
+
+        // Case 2: upper ["m"@100, "y"@100] shares lower boundary "m" with lower ["a"@200, "m"@200].
+        let (u2_id, u2_sst) = make_range_sst(b"m", b"y", 100);
+        let (l2_lo, l2_lo_sst) = make_range_sst(b"0", b"0z", 200);
+        let (l2_hit, l2_hit_sst) = make_range_sst(b"a", b"m", 200);
+        let (l2_hi, l2_hi_sst) = make_range_sst(b"z", b"zz", 200);
+        assert!(l2_hit_sst.last_key().unwrap() < u2_sst.first_key().unwrap());
+
+        let mut s2 = storage.state.load().as_ref().clone();
+        s2.l0_sstables = vec![u2_id];
+        s2.levels[3].1 = vec![l2_lo, l2_hit, l2_hi];
+        for (id, sst) in [
+            (u2_id, u2_sst),
+            (l2_lo, l2_lo_sst),
+            (l2_hit, l2_hit_sst),
+            (l2_hi, l2_hi_sst),
+        ] {
+            s2.sstables.insert(id, sst);
+        }
+        let t2 = controller
+            .generate_compaction_task(&s2)
+            .expect("expected compaction task for lower-boundary overlap");
+        assert_eq!(t2.lower_level, 4);
+        assert_eq!(t2.lower_level_sst_ids, vec![l2_hit]);
+    }
+
+    #[test]
+    fn leveled_bottom_level_delete_same_user_key_does_not_resurrect_across_get_scan_and_reopen() {
+        use crate::iterators::StorageIterator;
+
+        let dir = tempdir().unwrap();
+        let options = LsmStorageOptions {
+            enable_wal: true,
+            compaction_options: CompactionOptions::Leveled(LeveledCompactionOptions {
+                level_size_multiplier: 2,
+                level0_file_num_compaction_trigger: 1,
+                max_levels: 4,
+                base_level_size_mb: 1,
+            }),
+            ..LsmStorageOptions::default_for_test()
+        };
+        let storage = LsmStorageInner::open(&dir, options.clone()).unwrap();
+
+        storage.put(b"k", b"old_value").unwrap();
+        flush_memtable_for_test(&storage);
+        for _ in 0..8 {
+            if storage.state.load().levels[3].1.len() == 1
+                && storage.state.load().l0_sstables.is_empty()
+                && storage.state.load().levels[..3]
+                    .iter()
+                    .all(|(_, ids)| ids.is_empty())
+            {
+                break;
+            }
+            storage.trigger_compaction().unwrap();
+        }
+        let l4_id = {
+            let state = storage.state.load();
+            assert!(state.l0_sstables.is_empty());
+            assert!(state.levels[..3].iter().all(|(_, ids)| ids.is_empty()));
+            assert_eq!(state.levels[3].1.len(), 1);
+            state.levels[3].1[0]
+        };
+
+        // Write a newer single-key tombstone in L0 for the exact same user key.
+        storage.delete(b"k").unwrap();
+        flush_memtable_for_test(&storage);
+        let task = storage
+            .compaction_controller
+            .generate_compaction_task(storage.state.load().as_ref())
+            .expect("expected leveled bottom-level compaction task");
+        match &task {
+            CompactionTask::Leveled(t) => {
+                assert_eq!(t.lower_level, 4);
+                assert!(t.is_lower_level_bottom_level);
+                assert_eq!(t.lower_level_sst_ids, vec![l4_id]);
+            }
+            other => panic!("expected Leveled compaction task, got {other:?}"),
+        }
+
+        assert!(matches!(
+            storage.trigger_compaction().unwrap(),
+            CompactionTriggerOutcome::Submitted
+        ));
+
+        let assert_empty = |s: &LsmStorageInner| {
+            assert_eq!(s.get(b"k").unwrap(), None);
+            let mut iter = s
+                .scan(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded)
+                .unwrap();
+            assert!(!iter.is_valid(), "deleted key must not resurrect in scan");
+            iter.next().unwrap();
+            assert!(!iter.is_valid());
+        };
+        assert_empty(&storage);
+        drop(storage);
+
+        let reopened = LsmStorageInner::open(&dir, options).unwrap();
+        assert_empty(&reopened);
+    }
 }

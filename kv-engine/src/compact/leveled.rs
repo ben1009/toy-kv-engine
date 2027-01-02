@@ -75,16 +75,21 @@ impl LeveledCompactionController {
         in_level: usize,
     ) -> Vec<usize> {
         // Filter out range-only SSTs (no point data) when computing key range.
-        let Some(first_key) = sst_ids
+        // Compare decoded user keys rather than internal keys: same user key
+        // with a newer MVCC timestamp sorts before an older version because of
+        // the inverted `!ts` suffix.
+        let Some(first_key_user) = sst_ids
             .iter()
             .filter_map(|id| snapshot.sstables[id].first_key())
+            .map(|k| k.decode_user_key_cow())
             .min()
         else {
             return vec![];
         };
-        let Some(last_key) = sst_ids
+        let Some(last_key_user) = sst_ids
             .iter()
             .filter_map(|id| snapshot.sstables[id].last_key())
+            .map(|k| k.decode_user_key_cow())
             .max()
         else {
             return vec![];
@@ -97,19 +102,19 @@ impl LeveledCompactionController {
             let (Some(fk), Some(lk)) = (sst.first_key(), sst.last_key()) else {
                 continue;
             };
-            if !(fk > last_key || lk < first_key) {
+            if fk.decode_user_key_cow() <= last_key_user
+                && lk.decode_user_key_cow() >= first_key_user
+            {
                 ret.push(*sst_id);
             }
         }
 
         // Also include range-only SSTs whose tombstone range overlaps the key range.
-        // Tombstone boundaries are raw user keys from delete_range, so decode
-        // the internal keys to raw form for comparison.
-        // The point range is [first_key, last_key] (inclusive). The tombstone
+        // Tombstone boundaries are raw user keys from delete_range, so compare
+        // against the decoded user key bounds above.
+        // The point range is [first_key_user, last_key_user] (inclusive). The tombstone
         // range is [ts_start, ts_end) (half-open). They overlap iff
-        // ts_start <= last_key AND ts_end > first_key.
-        let first_key_user = first_key.decode_user_key_cow();
-        let last_key_user = last_key.decode_user_key_cow();
+        // ts_start <= last_key_user AND ts_end > first_key_user.
 
         if let Some((_, ro_ids)) = snapshot
             .range_only_ssts
