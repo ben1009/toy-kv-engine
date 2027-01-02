@@ -13,8 +13,8 @@ Experiment A reproduces the PR #1004 `T=10 -> T=20` regression cleanly on uninst
 - **`rel_hotpath_2s`** (`0s+2s`, no compaction): **`421,366 -> 368,379 -> 348,750 TPS` (`-17.23%`)**, Tokio CPU/op **`20.16 -> 30.88 -> 35.28 µs/op` (`+15.12 µs/op`, `+74.99%`)**, P99 **`4.27 -> 5.87 -> 6.52 ms`**.
 - **`rel_full_45s`** (`3s+45s`, leveled compaction + V9 archive `C=3`): **`332,882 -> 309,059 -> 300,706 TPS` (`-9.67%`)**, Tokio CPU/op **`26.78 -> 35.07 -> 37.22 µs/op` (`+10.43 µs/op`, `+38.96%`)**, P99 **`6.90 -> 8.07 -> 8.11 ms`**.
 
-**Root cause (high confidence across 4 independent telemetry sources)**:
-**90.5% (hotpath) / 83.4% (full_45s) of the extra Tokio CPU/op from `T=10` to `T=20` occurs *outside* `WalCpuAttributionObservation`**, and is dominated by a **lock-contention + kernel scheduler/wakeup + cross-core migration storm**, not by BLAKE3 or WAL serialization work:
+**Root cause (supported by full-window `perf stat`, `/proc` telemetry, and `mutex_lock_summary.csv`; early-window producer subtraction is an estimate only)**:
+From `T=10` to `T=20`, Tokio CPU/op jumps **`+15.12 µs/op` (hotpath)** / **`+10.43 µs/op` (full_45s)** on unprofiled Release controls. Comparing full-window Tokio CPU/op against the early-window `WalCpuAttributionObservation` mean yields an **estimate** that roughly **90.5% (hotpath) / 83.4% (full_45s)** of the extra CPU falls *outside* the producer scope (see P0 Section 1 for the 4,096-sample retention cap disclosure). Independently of that subtraction, full-window telemetry points consistently to a **lock-contention + kernel scheduler/wakeup + cross-core migration storm**, not BLAKE3 or WAL serialization work:
 
 1. **Kernel scheduler, wakeup & CPU migration amplification (P0, largest contributor)**:
    - `perf stat` `context-switches/op`: `0.502 -> 1.019 -> 1.743` (`3.47x`, `perf_hotpath_10s`); `0.545 -> 1.162 -> 1.420` (`2.61x`, `perf_full_30s`).
@@ -44,9 +44,13 @@ Experiment A reproduces the PR #1004 `T=10 -> T=20` regression cleanly on uninst
 | Upfront 3-SSD `fio` gate | **PASS** (`ssd0=1336.21 MiB/s / 15.93 µs`, `ssd1=1324.13 MiB/s / 15.22 µs`, `ssd2=1348.61 MiB/s / 15.13 µs`, `bw_diff=1.82%`) |
 | Archive tarball SHA-256 | `342bbfd8c5b6252160ac3d2ed37aaedb8cc8dbcf85ff707cd3866628aae336bd` (`z3-v9-expa-cpu-attr.tgz`) |
 
-> **Virtualized PMU limitation**: On Z3 Sapphire Rapids VMs, hardware PMU events (`cycles`, `instructions`, `cache-references`, `cache-misses`, `LLC-loads`, `LLC-load-misses`) are not exposed to `perf stat`. Supported events probed and collected: `task-clock,cpu-clock,context-switches,cpu-migrations,page-faults`. `perf record -F 499 -e cpu-clock -g --call-graph fp` succeeded cleanly with `23K–72K` samples and `0` lost samples per run.
+> **Virtualized PMU & `perf record` attach disclosure**: On Z3 Sapphire Rapids VMs, hardware PMU events (`cycles`, `instructions`, `cache-references`, `cache-misses`, `LLC-loads`, `LLC-load-misses`) are not exposed to `perf stat`. Supported events probed and collected: `task-clock,cpu-clock,context-switches,cpu-migrations,page-faults`.
+>
+> `perf record -F 499 -e cpu-clock -g --call-graph fp` reported `23K–72K` samples and `0` lost samples per run, with **0 attach warnings** on all three `perf_hotpath_10s` runs (`T10`, `T16`, `T20`) and `perf_full_30s_r1_T16`, but logged **5 ignored open failures each** on `perf_full_30s_r1_T10` (`pids 32769, 32772, 32775, 32777, 32782`) and `perf_full_30s_r1_T20` (`pids 34533, 34534, 34535, 34536, 34728`). Because the archive does not map failed PIDs to thread names, the unattached threads are not identified directly, but in `perf_full_30s_r1_T20` `wal-io-worker` drops to `0.18%` flat (`1.94%` inclusive) vs `4.54%` flat (`10.53%` inclusive) at `T16` and `6.39%` flat (`13.44%` inclusive) at `T10`, even though `/proc` `thread_telemetry.csv` shows similar worker CPU across all three (`163.68%` / `145.69%` / `143.03%`, ~10% of process CPU). Missing worker samples inflate remaining threads' percentages (and therefore converted `µs/op`) by roughly ~10% in `perf_full_30s_r1_T20`. Headline conclusions rely primarily on the clean `perf_hotpath_10s` captures (0 attach failures), `/proc` telemetry, `perf stat`, and `mutex_lock_summary.csv`.
 
-> **`bench` patch note**: `v9-22vcpu-cli-expa-bench.patch` extends `v9-22vcpu-cli.patch` solely to allow `PitrFormatArg::V9` alongside `V8` in `write-perf.rs` CLI validation checks (`--mutex-lock-sample-every`, `--wal-cpu-attribution-sample-every` with `wal_async_point`, `--producer-stage-probe`, `--commit-order-trace-limit`, and `validate_v8_extent_preparation`). No engine runtime code differs from `04a7a95b`.
+> **Patch provenance note**: `v9-22vcpu-cli.patch` modifies both `kv-engine/src/bin/write-perf.rs` and `kv-engine/src/lsm_storage.rs` (adding V9 backlog sampling and archive-worker initialization, identical to Experiment B). `v9-22vcpu-cli-expa-bench.patch` extends `v9-22vcpu-cli.patch` solely in `kv-engine/src/bin/write-perf.rs` to allow `PitrFormatArg::V9` alongside `V8` in CLI validation checks (`--mutex-lock-sample-every`, `--wal-cpu-attribution-sample-every` with `wal_async_point`, `--producer-stage-probe`, `--commit-order-trace-limit`, and `validate_v8_extent_preparation`), with no additional `lsm_storage.rs` changes beyond `v9-22vcpu-cli.patch`.
+
+> **Post-experiment runner updates**: After the archived `.tgz` was produced, `run_z3_v9_expa_cpu_attr.py` was hardened for future runs with: (1) adaptive `--wal-cpu-attribution-sample-every` (`256` for 2 s hotpath, `4096` for 45 s full), (2) separate per-build patch flags (`--bench-patch-path` / `--bench-patch-sha256`) with clean git reset between builds, (3) `perf-result.json` persistence and reload on `--resume` plus fail-closed `perf_summary.json` completeness validation, and (4) replacing prior failed rows for the same `run_id` on retry. The archived raw `.tgz` and CSV/JSON results reflect the original experiment run unchanged.
 
 ## Unprofiled Release Controls vs Diagnostic Perturbation
 
@@ -83,23 +87,34 @@ Experiment A reproduces the PR #1004 `T=10 -> T=20` regression cleanly on uninst
 | `bench_full_45s` vs `rel_full_45s` | T10 | -4.09% | +2.94% | +6.74% | +8.01% | Same duration (45 s) |
 | `bench_full_45s` vs `rel_full_45s` | T16 | -6.54% | +4.73% | +6.66% | +7.07% | Same duration (45 s) |
 | `bench_full_45s` vs `rel_full_45s` | T20 | -7.42% | +4.09% | +7.23% | +8.95% | Same duration (45 s) |
-| `perf_hotpath_10s` vs `rel_hotpath_2s` | T10 / T16 / T20 | -12.76% / -5.32% / -13.92% | +19.00% / +18.81% / +18.66% | +26.13% / +12.77% / +18.76% | +15.51% / +6.40% / +13.67% | Duration differs (10 s triggers V9 archive `1.89–2.64 µs/op`) |
-| `perf_full_30s` vs `rel_full_45s` | T10 / T16 / T20 | -0.66% / -3.05% / -1.09% | -7.62% / +0.67% / -0.05% | +3.85% / +6.07% / +5.27% | +2.18% / +6.25% / +6.34% | Duration differs (30 s vs 45 s) |
+| `perf_hotpath_10s` vs `rel_hotpath_2s` | T10 / T16 / T20 | -12.76% / -5.32% / -13.92% | +19.00% / +18.81% / +18.66% | +26.13% / +12.77% / +18.76% | +15.51% / +6.40% / +13.67% | Sub-window differs: 10 s run (`perf_delay=1 s`, `stat=2 s`, `record=4 s`) triggers V9 archive (`1.89–2.64 µs/op`) vs pure 2 s (`0.00`) |
+| `perf_full_30s` vs `rel_full_45s` | T10 / T16 / T20 | -0.66% / -3.05% / -1.09% | -7.62% / +0.67% / -0.05% | +3.85% / +6.07% / +5.27% | +2.18% / +6.25% / +6.34% | Sub-window differs: 30 s run (`perf_delay=6 s`, `stat=4 s`, `record=10 s`) vs 45 s |
 
-All diagnostic phases preserve the exact monotonic `T10 > T16 > T20` TPS ordering and Tokio CPU/op ramp of unprofiled Release, with `bench_full_45s` overhead bounded to `+6.7%–+7.2%` CPU/op and `perf_full_30s` to `+3.9%–+6.1%` CPU/op.
+Do not equate `perf_hotpath_10s` or `perf_full_30s` captures 1:1 with the 2 s / 45 s unprofiled controls because both total run duration and `perf stat`/`perf record` capture windows differ (`perf_hotpath_10s` already triggers V9 archiving). All diagnostic phases still preserve the exact monotonic `T10 > T16 > T20` TPS ordering and Tokio CPU/op ramp of unprofiled Release, with same-duration `bench_full_45s` overhead bounded to `+6.7%–+7.2%` CPU/op.
 
 ## P0 Attribution: Where the Extra Tokio CPU Goes
 
-### 1. Inside vs Outside `WalCpuAttributionObservation`
+### 1. Inside vs Outside `WalCpuAttributionObservation` (Early-Window Estimate Only)
 
-| Phase | Metric (µs/op) | T10 | T16 | T20 | Δ (`T20 - T10`) | Share of Tokio Δ |
+> **Sampling coverage caveat**: The producer sampler keeps only the first `4,096` selected observations and drops the rest (`kv-engine/src/mem_table.rs:2903-2921`). At `--wal-cpu-attribution-sample-every 64`, the retained samples cover only the first `~0.68–0.94 s` of each run — **1.8%–2.1%** of `bench_full_45s` and **33.9%–41.4%** of `bench_hotpath_2s`. Subtracting that early-window mean from the full-window Tokio CPU/op below is therefore an **estimate**, not full-run attribution. Future runs use `sample_every=256` (2 s) and `4096` (45 s) in the updated runner.
+
+| Run | Kept | Dropped | Retained % | Measure Window | Est. Covered Window |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `bench_hotpath_2s_r1_T10` | 4,096 | 7,982 | 33.91% | 2.0 s | ~0.68 s (34.0%) |
+| `bench_hotpath_2s_r1_T16` | 4,096 | 7,266 | 36.05% | 2.0 s | ~0.72 s (36.1%) |
+| `bench_hotpath_2s_r1_T20` | 4,096 | 5,809 | 41.35% | 2.0 s | ~0.83 s (41.5%) |
+| `bench_full_45s_r1_T10` | 4,096 | 220,547 | 1.82% | 45.0 s | ~0.82 s (1.8%) |
+| `bench_full_45s_r1_T16` | 4,096 | 199,125 | 2.02% | 45.0 s | ~0.91 s (2.0%) |
+| `bench_full_45s_r1_T20` | 4,096 | 191,782 | 2.09% | 45.0 s | ~0.94 s (2.1%) |
+
+| Phase | Metric (µs/op) | T10 | T16 | T20 | Δ (`T20 - T10`) | Est. Share of Tokio Δ |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| `bench_hotpath_2s` | `tokio_cpu_us_per_op` | 22.47 | 32.37 | 39.59 | **+17.12** | 100.0% |
-| `bench_hotpath_2s` | `producer_total_cpu_us` | 20.41 | 21.34 | 22.03 | +1.62 | 9.5% |
-| `bench_hotpath_2s` | **Outside producer scope** | 2.06 | 11.03 | 17.56 | **+15.50** | **90.5%** |
-| `bench_full_45s` | `tokio_cpu_us_per_op` | 28.93 | 37.55 | 40.55 | **+11.62** | 100.0% |
-| `bench_full_45s` | `producer_total_cpu_us` | 20.57 | 22.25 | 22.50 | +1.93 | 16.6% |
-| `bench_full_45s` | **Outside producer scope** | 8.36 | 15.30 | 18.05 | **+9.69** | **83.4%** |
+| `bench_hotpath_2s` | `tokio_cpu_us_per_op` (full window) | 22.47 | 32.37 | 39.59 | **+17.12** | 100.0% |
+| `bench_hotpath_2s` | `producer_total_cpu_us` (early ~0.68–0.83 s) | 20.41 | 21.34 | 22.03 | +1.62 | ~9.5% (est.) |
+| `bench_hotpath_2s` | **Residual outside producer scope** | 2.06 | 11.03 | 17.56 | **+15.50** | **~90.5% (est.)** |
+| `bench_full_45s` | `tokio_cpu_us_per_op` (full window) | 28.93 | 37.55 | 40.55 | **+11.62** | 100.0% |
+| `bench_full_45s` | `producer_total_cpu_us` (early ~0.82–0.94 s) | 20.57 | 22.25 | 22.50 | +1.93 | ~16.6% (est.) |
+| `bench_full_45s` | **Residual outside producer scope** | 8.36 | 15.30 | 18.05 | **+9.69** | **~83.4% (est.)** |
 
 Selected producer substages (`wal_pipeline_summary.csv`, `4,096` completed samples/run, `0.0%` combiner delegate):
 
@@ -156,7 +171,7 @@ In `bench_hotpath_2s`, `mvcc_sequencer` (`199.0 -> 280.4 ns/op`, `+81.4 ns/op`) 
 
 ### 1. Tokio Thread Symbols (`perf record -F 499 -e cpu-clock`, converted to µs/op = `% × proc_cpu_us_per_op`)
 
-| Domain / Symbol | `perf_hotpath_10s` (`T10/T16/T20` µs/op) | Hotpath Δ | `perf_full_30s` (`T10/T16/T20` µs/op) | Full Δ |
+| Domain / Symbol | `perf_hotpath_10s` (`T10/T16/T20` µs/op) | Hotpath Δ | `perf_full_30s` (`T10*/T16/T20*` µs/op) | Full Δ* |
 | --- | ---: | ---: | ---: | ---: |
 | `[k]` `finish_task_switch.isra.0` | 0.87 / 2.02 / 3.76 | **+2.88** | 0.90 / 2.17 / 3.24 | **+2.34** |
 | `[k]` `_raw_spin_unlock_irqrestore` | 0.94 / 2.06 / 3.65 | **+2.71** | 1.43 / 2.47 / 3.26 | **+1.82** |
@@ -175,7 +190,9 @@ In `bench_hotpath_2s`, `mvcc_sequencer` (`199.0 -> 280.4 ns/op`, `+81.4 ns/op`) 
 | `[.]` `std::sys::env::unix::getenv` | 0.10 / 0.16 / 0.12 | +0.02 | 0.14 / 0.17 / 0.21 | +0.06 |
 | `[.]` `__sched_yield` | 0.12 / 0.20 / 0.34 | +0.22 | 0.10 / 0.22 / 0.23 | +0.13 |
 
-Kernel vs userspace DSO share on `tokio-rt-worker*` (% of all process samples, `perf_hotpath_10s`):
+`*` `perf_full_30s_r1_T10` and `perf_full_30s_r1_T20` each logged 5 ignored thread-attach open failures in `perf record` (in T20, `wal-io-worker` fell to `0.18%` flat / `1.94%` inclusive vs `4.54%` / `10.53%` at T16 despite similar `/proc` worker CPU), so their percentages and converted `µs/op` values are **likely inflated** (~10% at T20). All three `perf_hotpath_10s` captures and `perf_full_30s_r1_T16` had 0 attach warnings. Capture sub-windows: `perf_hotpath_10s` (`delay=1 s`, `stat=2 s`, `record=4 s` inside 10 s), `perf_full_30s` (`delay=6 s`, `stat=4 s`, `record=10 s` inside 30 s).
+
+Kernel vs userspace DSO share on `tokio-rt-worker*` (% of all process samples, `perf_hotpath_10s` — 0 attach warnings):
 - `T10`: userspace bin `38.52%`, kernel **`11.14%`**, libc `8.05%`, vdso `1.46%`
 - `T16`: userspace bin `40.23%`, kernel **`18.79%`**, libc `8.70%`, vdso `1.26%`
 - `T20`: userspace bin `38.18%`, kernel **`26.12%`**, libc `7.68%`, vdso `1.18%`

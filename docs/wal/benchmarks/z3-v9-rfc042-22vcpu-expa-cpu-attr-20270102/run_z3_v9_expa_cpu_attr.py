@@ -102,8 +102,8 @@ ROUND_ORDERS_1 = (
 PHASES = (
     {"phase": "rel_hotpath_2s",   "build": "release", "diag": False, "perf": False, "warmup_secs": 0, "measure_secs": 2,  "compaction": "none",    "latency_sample_every": 16, "rounds": ROUND_ORDERS_2, "quiet_s": 0.75},
     {"phase": "rel_full_45s",     "build": "release", "diag": False, "perf": False, "warmup_secs": 3, "measure_secs": 45, "compaction": "leveled", "latency_sample_every": 16, "rounds": ROUND_ORDERS_2, "quiet_s": 1.5},
-    {"phase": "bench_hotpath_2s", "build": "bench",   "diag": True,  "perf": False, "warmup_secs": 0, "measure_secs": 2,  "compaction": "none",    "latency_sample_every": 16, "rounds": ROUND_ORDERS_1, "quiet_s": 0.75},
-    {"phase": "bench_full_45s",   "build": "bench",   "diag": True,  "perf": False, "warmup_secs": 3, "measure_secs": 45, "compaction": "leveled", "latency_sample_every": 16, "rounds": ROUND_ORDERS_1, "quiet_s": 1.5},
+    {"phase": "bench_hotpath_2s", "build": "bench",   "diag": True,  "perf": False, "warmup_secs": 0, "measure_secs": 2,  "compaction": "none",    "latency_sample_every": 16, "wal_cpu_attr_sample_every": 256,  "rounds": ROUND_ORDERS_1, "quiet_s": 0.75},
+    {"phase": "bench_full_45s",   "build": "bench",   "diag": True,  "perf": False, "warmup_secs": 3, "measure_secs": 45, "compaction": "leveled", "latency_sample_every": 16, "wal_cpu_attr_sample_every": 4096, "rounds": ROUND_ORDERS_1, "quiet_s": 1.5},
     {"phase": "perf_hotpath_10s", "build": "bench",   "diag": False, "perf": True,  "warmup_secs": 0, "measure_secs": 10, "compaction": "none",    "latency_sample_every": 16, "rounds": ROUND_ORDERS_1, "quiet_s": 0.75, "perf_delay_s": 1.0, "perf_stat_s": 2, "perf_rec_s": 4},
     {"phase": "perf_full_30s",    "build": "bench",   "diag": False, "perf": True,  "warmup_secs": 3, "measure_secs": 30, "compaction": "leveled", "latency_sample_every": 16, "rounds": ROUND_ORDERS_1, "quiet_s": 1.5, "perf_delay_s": 6.0, "perf_stat_s": 4, "perf_rec_s": 10},
 )
@@ -572,6 +572,7 @@ def build_plan(vcpu_map: dict[int, list[int]]) -> list[dict]:
                         "warmup_secs": ph["warmup_secs"],
                         "measure_secs": ph["measure_secs"],
                         "latency_sample_every": ph["latency_sample_every"],
+                        "wal_cpu_attr_sample_every": ph.get("wal_cpu_attr_sample_every"),
                         "archive_max_concurrency": spec["archive_max_concurrency"],
                         "quiet_s": ph["quiet_s"],
                     }
@@ -579,11 +580,28 @@ def build_plan(vcpu_map: dict[int, list[int]]) -> list[dict]:
     return plan
 
 
+def resolve_build_patches(args) -> dict[str, tuple[Path, str]]:
+    if bool(args.bench_patch_path) != bool(args.bench_patch_sha256):
+        raise RuntimeError("--bench-patch-path and --bench-patch-sha256 must be provided together")
+    rel_path = args.patch_path.resolve(strict=True)
+    rel_sha = sha256_file(rel_path)
+    if rel_sha != args.patch_sha256:
+        raise RuntimeError(f"release patch SHA-256 mismatch: {rel_sha} != {args.patch_sha256}")
+    if args.bench_patch_path is not None:
+        bench_path = args.bench_patch_path.resolve(strict=True)
+        bench_sha = sha256_file(bench_path)
+        if bench_sha != args.bench_patch_sha256:
+            raise RuntimeError(f"bench patch SHA-256 mismatch: {bench_sha} != {args.bench_patch_sha256}")
+    else:
+        bench_path, bench_sha = rel_path, rel_sha
+    return {
+        "release": (rel_path, rel_sha),
+        "bench": (bench_path, bench_sha),
+    }
+
+
 def build_binaries(args) -> dict:
-    p_cli = args.patch_path.resolve(strict=True)
-    actual = sha256_file(p_cli)
-    if actual != args.patch_sha256:
-        raise RuntimeError(f"patch SHA-256 mismatch: {actual} != {args.patch_sha256}")
+    patches = resolve_build_patches(args)
 
     BIN_DIR.mkdir(parents=True, exist_ok=True)
     if REPO_MAIN.exists():
@@ -591,8 +609,6 @@ def build_binaries(args) -> dict:
     run_cmd(["git", "clone", "--no-checkout", REPO_URL, str(REPO_MAIN)], timeout=300.0)
     run_cmd(["git", "checkout", "--force", "--detach", args.main_sha], cwd=REPO_MAIN, timeout=120.0)
     rustc_ver = run_cmd(["rustc", "--version"], cwd=REPO_MAIN, capture=True, timeout=30.0).stdout.strip()
-    run_cmd(["git", "apply", "--check", str(p_cli)], cwd=REPO_MAIN, timeout=60.0)
-    run_cmd(["git", "apply", str(p_cli)], cwd=REPO_MAIN, timeout=60.0)
 
     out: dict = {}
     for key, feature_args, extra_env in (
@@ -607,6 +623,11 @@ def build_binaries(args) -> dict:
             },
         ),
     ):
+        p_cli, p_sha = patches[key]
+        run_cmd(["git", "reset", "--hard", args.main_sha], cwd=REPO_MAIN, timeout=60.0)
+        run_cmd(["git", "clean", "-fdx", "-e", "target"], cwd=REPO_MAIN, timeout=60.0)
+        run_cmd(["git", "apply", "--check", str(p_cli)], cwd=REPO_MAIN, timeout=60.0)
+        run_cmd(["git", "apply", str(p_cli)], cwd=REPO_MAIN, timeout=60.0)
         env = dict(os.environ)
         env.update(extra_env)
         t0 = time.monotonic()
@@ -640,7 +661,7 @@ def build_binaries(args) -> dict:
             "feature_args": feature_args,
             "extra_env": extra_env,
             "rustc_version": rustc_ver,
-            "patches": [{"name": p_cli.name, "sha256": args.patch_sha256}],
+            "patches": [{"name": p_cli.name, "sha256": p_sha}],
         }
     return out
 
@@ -1076,9 +1097,10 @@ def execute_run(
     ]
 
     if row.get("diag"):
+        sample_every = int(row.get("wal_cpu_attr_sample_every") or 64)
         cmd.extend([
             "--mutex-lock-sample-every", "64",
-            "--wal-cpu-attribution-sample-every", "64",
+            "--wal-cpu-attribution-sample-every", str(sample_every),
             "--wal-sync-diagnostics",
         ])
 
@@ -1480,8 +1502,10 @@ def execute_run(
             "v9_observed_max_concurrency": v9_tel.get("max_concurrency"),
             **backlog_stats,
         }
-        if row.get("perf") and perf_result is None:
-            raise RuntimeError(f"{run_id}: perf capture never ran")
+        if row.get("perf"):
+            if perf_result is None:
+                raise RuntimeError(f"{run_id}: perf capture never ran")
+            (out_dir / "perf-result.json").write_text(json.dumps(perf_result, indent=2) + "\n")
         mutex_rows = extract_mutex_rows(row, record, ops) if row.get("diag") else []
         if row.get("diag") and not mutex_rows:
             raise RuntimeError(f"{run_id}: diag=True but mutex_lock_diagnostics was empty")
@@ -1666,6 +1690,8 @@ def main() -> int:
     parser.add_argument("--main-sha", required=True)
     parser.add_argument("--patch-path", type=Path, required=True)
     parser.add_argument("--patch-sha256", required=True)
+    parser.add_argument("--bench-patch-path", type=Path, default=None)
+    parser.add_argument("--bench-patch-sha256", default=None)
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
 
@@ -1685,6 +1711,16 @@ def main() -> int:
         return _run_with_ssd_lock(args, machine_type, zone, aff, cores, vcpu_map)
     finally:
         os.close(ssd_lock_fd)
+
+
+def replace_run_rows(rows: list[dict], run_id: str, new_rows: list[dict]) -> list[dict]:
+    return [r for r in rows if r.get("run_id") != run_id] + new_rows
+
+
+def validate_perf_summary(plan: list[dict], done_ids: set[str], perf_out: dict[str, dict]) -> None:
+    missing = [r["run_id"] for r in plan if r.get("perf") and r["run_id"] in done_ids and r["run_id"] not in perf_out]
+    if missing:
+        raise RuntimeError(f"Completed perf runs missing from perf_summary.json: {missing}")
 
 
 def _run_with_ssd_lock(
@@ -1777,6 +1813,7 @@ def _run_with_ssd_lock(
                 "ssd2": {"source": ssd2_src, "dev": ssd2_dev, "st_dev": ssd2_st_dev},
                 "main_sha": args.main_sha,
                 "patch_sha256": args.patch_sha256,
+                "bench_patch_sha256": args.bench_patch_sha256 or args.patch_sha256,
             }
             (RESULTS_DIR / "host-metadata.json").write_text(json.dumps(host_meta, indent=2) + "\n")
             (RESULTS_DIR / "plan.json").write_text(json.dumps(plan, indent=2) + "\n")
@@ -1824,6 +1861,11 @@ def _run_with_ssd_lock(
                         raise RuntimeError(f"Resume: {row['run_id']} diag=True but wal_pipeline missing")
                     mutex_out.extend(m_rows)
                     wal_pipeline_out.append(wp_row)
+                if row.get("perf"):
+                    perf_res_path = RESULTS_DIR / "runs" / row["run_id"] / "perf-result.json"
+                    if not perf_res_path.is_file():
+                        raise RuntimeError(f"Resume: {row['run_id']} perf=True but perf-result.json missing: {perf_res_path}")
+                    perf_out[row["run_id"]] = json.loads(perf_res_path.read_text())
                 print(f"[SKIP] {row['run_id']} (already ok)", flush=True)
                 continue
             started += 1
@@ -1842,14 +1884,15 @@ def _run_with_ssd_lock(
                 ssd2_st_dev,
                 perf_events=perf_events if row.get("perf") else None,
             )
-            rows_out.append(out_row)
-            telemetry_out.extend(t_rows)
-            mutex_out.extend(m_rows)
+            rows_out = replace_run_rows(rows_out, row["run_id"], [out_row])
+            telemetry_out = replace_run_rows(telemetry_out, row["run_id"], t_rows)
+            mutex_out = replace_run_rows(mutex_out, row["run_id"], m_rows)
             if wp_row is not None:
-                wal_pipeline_out.append(wp_row)
+                wal_pipeline_out = replace_run_rows(wal_pipeline_out, row["run_id"], [wp_row])
             if perf_res is not None:
                 perf_out[row["run_id"]] = perf_res
             if out_row.get("status") == "ok":
+                done_ids.add(row["run_id"])
                 completed += 1
             else:
                 print(
@@ -1859,6 +1902,7 @@ def _run_with_ssd_lock(
             write_csv(RESULTS_DIR / "runs.partial.csv", rows_out)
             write_csv(RESULTS_DIR / "thread_telemetry.partial.csv", telemetry_out)
 
+        validate_perf_summary(plan, done_ids, perf_out)
         scaling_summary = compute_scaling_summary(rows_out)
         write_csv(RESULTS_DIR / "runs.csv", rows_out)
         write_csv(RESULTS_DIR / "thread_telemetry.csv", telemetry_out)
